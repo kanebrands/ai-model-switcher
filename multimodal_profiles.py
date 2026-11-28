@@ -46,6 +46,8 @@ def recommend(hardware, modes, media_ready, worker_enabled, checkpoints=(), curr
                      "orchestration_enabled": False,
                      "asr_model": asr if ident in ("documents", "audio") else "tiny",
                      "asr_models": ["tiny", "base", "small"] if worker_enabled else [],
+                     "tts_model": "espeak-ng",
+                     "tts_models": ["espeak-ng", "en_US-lessac-medium", "en_US-joe-medium"] if worker_enabled else [],
                      "prefer_ablit": False,
                      "pdf": worker_enabled, "ocr": worker_enabled, "audio": worker_enabled,
                      "image": image, "video": video,
@@ -102,7 +104,8 @@ def profile_rows(rows, library):
 def apply_choices(row, saved):
     for key, choices in (("text_mode", "text_modes"), ("image_checkpoint", "checkpoints"),
                          ("image_edit_checkpoint", "image_edit_checkpoints"),
-                         ("video_model", "video_models"), ("asr_model", "asr_models")):
+                         ("video_model", "video_models"), ("asr_model", "asr_models"),
+                         ("tts_model", "tts_models")):
         if saved.get(key) in row.get(choices, []):
             row[key] = saved[key]
     row["prefer_ablit"] = saved.get("prefer_ablit") is True
@@ -111,7 +114,7 @@ def apply_choices(row, saved):
 
 def selected_choices(row):
     return {key: row[key] for key in ("text_mode", "image_checkpoint", "image_edit_checkpoint",
-                                     "video_model", "asr_model", "prefer_ablit", "orchestration_enabled")}
+                                     "video_model", "asr_model", "tts_model", "prefer_ablit", "orchestration_enabled")}
 
 
 def new_custom_id():
@@ -172,41 +175,50 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
     cards = []
     for row in rows:
         state = "Available" if row["available"] else "Unavailable"
-        checkpoint_choice = (f'<label>Image checkpoint <select name="checkpoint">'
-                             + "".join(f'<option value="{esc(name)}"{" selected" if name == row["image_checkpoint"] else ""}>{esc(name)}</option>'
-                                       for name in row["checkpoints"])
-                             + '</select></label>' if row["checkpoints"] else "")
-        edit_checkpoint_choice = (f'<label>Inpainting checkpoint <select name="edit_checkpoint">'
-                                  + "".join(f'<option value="{esc(name)}"{" selected" if name == row["image_edit_checkpoint"] else ""}>{esc(name)}</option>'
-                                            for name in row["image_edit_checkpoints"])
-                                  + '</select></label>' if row["image"] and row["image_edit_checkpoints"] else "")
-        video_choice = (f'<label>Video model <select name="video_model">'
-                        + "".join(f'<option value="{esc(name)}"{" selected" if name == row["video_model"] else ""}>{esc(name)}</option>'
-                                  for name in row["video_models"])
-                        + '</select></label>' if row["video"] else "")
-        text_choice = (f'<label>Language model <select name="text_mode">' +
-                       "".join(f'<option value="{esc(mode)}"{" selected" if mode == row["text_mode"] else ""}>'
-                               f'{esc(model_info.get("text", {}).get(mode, {}).get("name", mode))}</option>'
-                               for mode in row["text_modes"]) + '</select></label>')
-        asr_choice = (f'<label>Transcription model <select name="asr_model">' +
-                      "".join(f'<option value="{esc(mode)}"{" selected" if mode == row["asr_model"] else ""}>'
-                              f'Whisper {esc(mode)}</option>' for mode in row["asr_models"]) +
-                      '</select></label>') if row["asr_models"] else ""
+        models = (
+            ("Language model", "Chat, coding, document analysis", "text_mode", row["text_modes"],
+             row["text_mode"], lambda mode: model_info.get("text", {}).get(mode, {}).get("name", mode),
+             "Install a language model"),
+            ("Image checkpoint", "Image generation and full-frame edits", "checkpoint", row["checkpoints"],
+             row["image_checkpoint"], str, "Install an SDXL image checkpoint"),
+            ("Inpainting checkpoint", "Object removal and masked edits", "edit_checkpoint",
+             row["image_edit_checkpoints"], row["image_edit_checkpoint"], str,
+             "Install an inpainting checkpoint"),
+            ("Video model", "Text-to-video jobs", "video_model", row["video_models"],
+             row["video_model"], str, "Install a complete Wan video bundle"),
+            ("Transcription model", "Speech-to-text jobs", "asr_model", row["asr_models"],
+             row["asr_model"], lambda mode: "Whisper " + mode, "Enable the audio worker"),
+            ("Speech generation", "Text-to-speech jobs", "tts_model", row["tts_models"],
+             row["tts_model"], lambda mode: "eSpeak NG (built in)" if mode == "espeak-ng" else "Piper " + mode,
+             "Enable the audio worker"),
+        )
+        model_rows = []
+        for label, purpose, name, choices, selected, display, unavailable in models:
+            control = (f'<select name="{esc(name)}" aria-label="{esc(label)}">' +
+                       "".join(f'<option value="{esc(choice)}"{" selected" if choice == selected else ""}>'
+                               f'{esc(display(choice))}</option>' for choice in choices) + '</select>'
+                       if choices else f'<span class="note">{esc(unavailable)}</span>')
+            model_rows.append(f'<tr><th scope="row">{esc(label)}<small>{esc(purpose)}</small></th>'
+                              f'<td>{control}</td></tr>')
+        model_table = ('<table class="profile-model-table"><thead><tr><th>Task</th><th>Selected model</th>'
+                       '</tr></thead><tbody>' + "".join(model_rows) + '</tbody></table>')
         preference = ('<label><input type="checkbox" name="prefer_ablit" value="on"'
                       + (' checked' if row["prefer_ablit"] else '') +
                       '> Prefer abliterated or uncensored models in suggestions; this does not change model behavior.</label>')
-        orchestration = ('<p><label><input type="checkbox" name="orchestration_enabled" value="on"'
+        orchestration = ('<label><input type="checkbox" name="orchestration_enabled" value="on"'
                          + (' checked' if row.get("orchestration_enabled") else '') +
-                         '> Use the always-loaded CPU planner for automatic chat handoff</label></p>')
+                         '> Use the always-loaded CPU planner for automatic chat handoff</label>')
         custom_name = '<label>Copy name <input name="copy_name" maxlength="60" placeholder="My workflow"></label>'
         buttons = ('<button name="action" value="save" type="submit">Save choices</button> '
                    '<button name="action" value="load" type="submit">Load profile</button> '
                    '<button name="action" value="copy" type="submit">Save as copy</button>'
                    + (' <button name="action" value="delete" type="submit">Delete this copy</button>'
                       if row["custom"] else ''))
-        button = (f'<form method="post" action="/profiles/apply"><input type="hidden" name="token" value="{esc(csrf)}">'
-                  f'<input type="hidden" name="profile" value="{esc(row["id"])}">{text_choice}{checkpoint_choice}{edit_checkpoint_choice}{video_choice}{asr_choice}{preference}{orchestration}{custom_name}'
-                  + buttons + '</form>')
+        button = (f'<form class="profile-form" method="post" action="/profiles/apply">'
+                  f'<input type="hidden" name="token" value="{esc(csrf)}">'
+                  f'<input type="hidden" name="profile" value="{esc(row["id"])}">{model_table}'
+                  f'<div class="profile-options">{orchestration}{preference}</div>'
+                  f'<div class="profile-actions">{custom_name}{buttons}</div></form>')
         comparisons = _comparison(esc, "Language models", row["text_modes"], model_info.get("text", {}),
                                   row["text_mode"], row["base"], row["prefer_ablit"])
         if row["image"]:
@@ -220,13 +232,17 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
         if row["asr_models"]:
             comparisons += _comparison(esc, "Transcription", row["asr_models"],
                                        model_info.get("asr", {}), row["asr_model"], row["base"])
+        if row["tts_models"]:
+            comparisons += _comparison(esc, "Speech generation", row["tts_models"],
+                                       model_info.get("tts", {}), row["tts_model"], row["base"])
         cards.append(f'<section class="card"><div class="eyebrow">{esc(state)}</div><h2>{esc(row["name"])}</h2>'
                      f'<p>{esc(row["use"])}</p><p>Language model: {esc(row["text_mode"])} via '
                      '<code>local-llm-api</code>. PDF/OCR and audio run as queued CPU work. '
                      f'Image generation: {"queued on ComfyUI" if row["image_checkpoint"] else "not configured"}. '
                      f'Object removal: {"available" if row["image_edit_checkpoint"] else "install an inpainting checkpoint"}. '
                      f'Video: {esc(row["video_model"] or "not configured")}. '
-                     f'ASR size: {esc(row["asr_model"])}.</p><p>{esc(row["reason"])}</p>{button}'
+                     f'Transcription: Whisper {esc(row["asr_model"])}. '
+                     f'Speech: {esc(row["tts_model"])}.</p><p>{esc(row["reason"])}</p>{button}'
                      f'{comparisons}<p><a href="/models">Download or uninstall models</a> · '
                      '<a href="/benchmarks">Compare benchmarks</a></p></section>')
     current = (f'Active profile: {esc(active["name"])}; language model: {esc(active["text_mode"])}.'
@@ -241,7 +257,8 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
             'they do not download a language or image model.</p><p>Clients continue using the same '
             'OpenAI compatible base URL and <code>local-llm-api</code> for text. '
             'Each profile can assign installed image, video, and transcription models; the selected language model '
-            'handles chat, coding, and document analysis. Image and video jobs automatically load ComfyUI on the GPU '
+            'handles chat, coding, and document analysis. Speech generation can use built-in eSpeak NG or a Piper voice; '
+            'the selected Piper voice downloads on first use. Image and video jobs automatically load ComfyUI on the GPU '
             'and restore the language model afterward. Document, audio, image, and video tasks also have dedicated '
             'paths at the same API base URL.</p>'
             f'<p>CPU planner: <strong>{esc(planner_state)}</strong>. Enable automatic handoff on a profile and '

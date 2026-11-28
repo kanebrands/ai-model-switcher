@@ -14,7 +14,7 @@ import urllib.request
 import uuid
 
 from benchmarks import docker_api, docker_stream_text
-from model_catalog import DOWNLOAD_IMAGE
+from model_catalog import DOWNLOAD_IMAGE, DOWNLOAD_SCRIPT
 
 
 def file(repo, source, destination):
@@ -255,10 +255,11 @@ class MediaManager:
                 stage = os.path.join(self.path, staged_root, item["source"])
                 self._job(job_id, stage=f"downloading {number}/{len(files)}: {os.path.basename(destination)}")
                 name = "local-ai-media-download-" + job_id[:12] + "-" + str(number)
-                config = {"Image": DOWNLOAD_IMAGE, "Entrypoint": ["hf"],
-                          "Cmd": ["download", item["repo"], item["source"], "--revision", item["revision"],
-                                  "--local-dir", "/models/" + staged_root],
-                          "Env": ["HF_HOME=/tmp/hf"],
+                source_url = ("https://huggingface.co/" + urllib.parse.quote(item["repo"], safe="/") +
+                              "/resolve/" + item["revision"])
+                config = {"Image": DOWNLOAD_IMAGE,
+                          "Cmd": ["python", "-c", DOWNLOAD_SCRIPT, source_url,
+                                  "/models/" + staged_root, json.dumps([{"path": item["source"]}])],
                           "HostConfig": {"Binds": [self.host_path + ":/models"], "NetworkMode": "bridge", "Memory": 8 * 2**30}}
                 container = None
                 try:

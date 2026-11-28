@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -14,6 +16,8 @@ import zipfile
 
 MAX_PDF_PAGES = 20
 TIMEOUT = 180
+PIPER_VOICES = {"en_US-lessac-medium", "en_US-joe-medium"}
+PIPER_DOWNLOAD_LOCK = threading.Lock()
 
 
 def run(command, timeout=TIMEOUT):
@@ -72,14 +76,29 @@ def transcription(job, payload):
 def speech(job):
     text = job["request"].get("input", "")
     voice = job["request"].get("voice", "en")
+    model = job["request"].get("model", "espeak-ng")
     if not isinstance(text, str) or not 1 <= len(text) <= 4000:
         raise ValueError("Speech input must have 1–4000 characters")
-    if not isinstance(voice, str) or not voice.replace("-", "").isalpha() or len(voice) > 24:
-        raise ValueError("Invalid speech voice")
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / "speech.wav"
-        run(["espeak-ng", "-v", voice, "-w", str(output), text], timeout=60)
-        return {"voice": voice, "format": "wav"}, output.read_bytes(), "audio/wav"
+        if model == "espeak-ng":
+            if not isinstance(voice, str) or not voice.replace("-", "").isalpha() or len(voice) > 24:
+                raise ValueError("Invalid speech voice")
+            run(["espeak-ng", "-v", voice, "-w", str(output), text], timeout=60)
+        elif model in PIPER_VOICES:
+            cache = Path(os.environ.get("PIPER_VOICE_DIR", "/app/data/multimodal/piper-voices"))
+            cache.mkdir(parents=True, exist_ok=True)
+            voice_file = cache / (model + ".onnx")
+            with PIPER_DOWNLOAD_LOCK:
+                if not voice_file.is_file() or not (cache / (model + ".onnx.json")).is_file():
+                    run([sys.executable, "-m", "piper.download_voices", model,
+                         "--data-dir", str(cache)], timeout=300)
+            run([sys.executable, "-m", "piper", "--model", str(voice_file),
+                 "--output-file", str(output), "--", text], timeout=120)
+            voice = model
+        else:
+            raise ValueError("Select a supported speech generation model")
+        return {"model": model, "voice": voice, "format": "wav"}, output.read_bytes(), "audio/wav"
 
 
 def comfy_request(path, body=None, timeout=30):

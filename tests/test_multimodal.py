@@ -5,11 +5,12 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 import os
+import re
 
 from multimodal_jobs import JobStore, CPU_KINDS, GPU_KINDS
 from multimodal_profiles import recommend, save, load, load_library, save_library, profile_rows, text_fit, page
 from multimodal_task_profile import select_task_models
-from multimodal_workers import wan21_workflow, video, render_workflow
+from multimodal_workers import wan21_workflow, video, render_workflow, speech
 with patch.dict(os.environ, {"BENCHMARK_API_KEY": "multimodal-test-key"}):
     from fairness_gateway import is_media_route
 
@@ -20,6 +21,44 @@ class MultimodalTests(unittest.TestCase):
                         planner_installed=False, planner_state="not created")
         self.assertIn("Download and install CPU planner", rendered)
         self.assertNotIn("{planner_install}", rendered)
+
+    def test_every_profile_has_one_model_control_per_table_row(self):
+        rows = profile_rows(recommend({"ram_gib": 128, "vram_mib": 24576}, ["qwen4b"], True,
+                                      True, ["studioSDXL.safetensors", "studio-inpaint.safetensors"],
+                                      "qwen4b", ["wan2.1_t2v_1.3B_fp16.safetensors"]),
+                            {"saved": {}, "custom": {}})
+        rendered = page(rows, None, {"gpu": "Test GPU", "ram_gib": 128}, "csrf", planner_installed=True)
+        tables = re.findall(r'<table class="profile-model-table">(.*?)</table>', rendered, re.S)
+        self.assertEqual(len(tables), len(rows))
+        for table in tables:
+            self.assertEqual(table.count('<tr>'), 7)  # Header and six task rows.
+            self.assertEqual(table.count('<select '), 6)
+            for name in ("text_mode", "checkpoint", "edit_checkpoint", "video_model", "asr_model", "tts_model"):
+                self.assertEqual(table.count(f'name="{name}"'), 1)
+
+    def test_speech_uses_selected_piper_model(self):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.dict(os.environ, {"PIPER_VOICE_DIR": folder}), \
+             patch("multimodal_workers.run") as run:
+            voice = Path(folder) / "en_US-lessac-medium.onnx"
+            voice.touch()
+            (Path(folder) / "en_US-lessac-medium.onnx.json").touch()
+            def synthesize(command, timeout=180):
+                if "--output-file" in command:
+                    Path(command[command.index("--output-file") + 1]).write_bytes(b"RIFF-test")
+                return b""
+            run.side_effect = synthesize
+            result, audio, mime = speech({"request": {"input": "Hello", "model": "en_US-lessac-medium"}})
+            self.assertEqual((result["model"], audio, mime),
+                             ("en_US-lessac-medium", b"RIFF-test", "audio/wav"))
+            self.assertEqual(run.call_count, 1)
+
+    def test_speech_model_follows_active_profile(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "active_profile.json").write_text(json.dumps(
+                {"id": "audio", "tts_model": "en_US-joe-medium"}))
+            self.assertEqual(select_task_models(root, root)["tts_model"], "en_US-joe-medium")
 
     def test_durable_queue_owner_scope_and_restart(self):
         with tempfile.TemporaryDirectory() as folder:

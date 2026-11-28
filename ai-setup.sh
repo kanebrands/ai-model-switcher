@@ -932,6 +932,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pip install --no-cache-dir 'faster-whisper>=1.1,<2'
 # faster-whisper 1.2.1 still passes metadata_errors to av.open; PyAV 19 removed it.
 RUN pip install --no-cache-dir 'av>=11,<19'
+RUN pip install --no-cache-dir 'piper-tts>=1.3,<2'
 RUN pip install --no-cache-dir torch==2.5.1+cpu torchvision==0.20.1+cpu \
     --index-url https://download.pytorch.org/whl/cpu
 RUN pip install --no-cache-dir 'transformers==4.57.3' 'Pillow>=10,<12'
@@ -1035,7 +1036,13 @@ def profile_model_info(modes=()):
                      "pros": "Balanced size and accuracy", "cons": "Slower than tiny", "rank": 3},
            "small": {"name": "Whisper small", "description": "Speech transcription",
                       "pros": "More capacity for difficult speech", "cons": "Slowest and largest of the three", "rank": 2}}
-    return {"text": text, "image": image, "image_edit": edit, "video": video, "asr": asr}
+    tts = {"espeak-ng": {"name": "eSpeak NG", "description": "Built-in speech synthesis; no model download",
+                         "pros": "Fast, small, works offline", "cons": "Synthetic-sounding voice", "rank": 1},
+           "en_US-lessac-medium": {"name": "Piper Lessac medium", "description": "English US neural speech voice",
+                                   "pros": "Natural-sounding CPU speech", "cons": "Downloads on first use; slower to start", "rank": 3},
+           "en_US-joe-medium": {"name": "Piper Joe medium", "description": "English US neural speech voice",
+                                "pros": "Alternative voice on CPU", "cons": "Downloads on first use; slower to start", "rank": 2}}
+    return {"text": text, "image": image, "image_edit": edit, "video": video, "asr": asr, "tts": tts}
 
 
 def profile_recommendations():
@@ -1492,7 +1499,8 @@ class Handler(BaseHTTPRequestHandler):
                         ("Inpainting", loaded_profile.get("image_edit_checkpoint") if loaded_profile.get("image") else None),
                         ("Video", loaded_profile.get("video_model") if loaded_profile.get("video") else None),
                         ("Transcription", "Whisper " + str(loaded_profile["asr_model"])
-                         if loaded_profile.get("asr_models") and loaded_profile.get("asr_model") else None)]
+                         if loaded_profile.get("asr_models") and loaded_profile.get("asr_model") else None),
+                        ("Speech", loaded_profile.get("tts_model") if loaded_profile.get("tts_models") else "eSpeak NG")]
             assignments = " · ".join(f"{label}: {value}" for label, value in assigned if value)
             routing_note = ("Automatic chat handoff is on: the CPU planner routes short chat, complex text, and supported media jobs. "
                             if loaded_profile.get("orchestration_enabled") else
@@ -2335,6 +2343,11 @@ class Handler(BaseHTTPRequestHandler):
                     if len(asr) != 1 or asr[0] not in selected["asr_models"]:
                         raise ValueError("Select a supported transcription model")
                     selected["asr_model"] = asr[0]
+                if selected["tts_models"]:
+                    tts = fields.get("tts_model", [])
+                    if len(tts) != 1 or tts[0] not in selected["tts_models"]:
+                        raise ValueError("Select a supported speech generation model")
+                    selected["tts_model"] = tts[0]
                 if selected["image"]:
                     checkpoint = fields.get("checkpoint", [])
                     if selected["checkpoints"]:
@@ -3247,6 +3260,20 @@ STYLE = """*{box-sizing:border-box}html{color-scheme:dark}body{font:16px/1.55 sy
 
 
 STYLE += """.section-links{display:flex;gap:.5rem;flex-wrap:wrap;margin:1rem 0 1.5rem}.section-links a{display:inline-block;padding:.48rem .75rem;border:1px solid #435a5a;border-radius:99px;background:#17272a;color:#e9c18b;text-decoration:none;font-size:.88rem;font-weight:650}.section-links a:hover{background:#274044}.overview-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}.overview-grid .card{margin:0}.overview-grid h2{margin:.2rem 0 .7rem}@media(max-width:900px){.overview-grid{grid-template-columns:1fr}}"""
+
+STYLE += """
+.profile-model-table{table-layout:fixed;margin:1.25rem 0}
+.profile-model-table th:first-child{width:17rem}
+.profile-model-table tbody th{background:#17272b;font-size:1rem;letter-spacing:0;color:#ecf4f1}
+.profile-model-table tbody th small{display:block;margin-top:.2rem;font-size:.78rem;line-height:1.35;font-weight:400;color:#afc0bd}
+.profile-model-table td select{display:block;width:100%;min-width:0}
+.profile-options{display:grid;gap:.65rem;margin:1rem 0}
+.profile-options label{font-weight:500;line-height:1.45}
+.profile-options input[type=checkbox]{accent-color:#e9b977;margin-right:.35rem}
+.profile-actions{display:flex;align-items:end;gap:.65rem;flex-wrap:wrap;margin-top:1.1rem}
+.profile-actions label{display:flex;flex-direction:column;gap:.25rem;margin:0}
+@media(max-width:740px){table.profile-model-table{display:table;overflow:visible}.profile-model-table th:first-child{width:8.5rem}.profile-model-table th,.profile-model-table td{padding:.55rem}.profile-model-table tbody th{font-size:.88rem}.profile-model-table tbody th small{font-size:.7rem}.profile-actions button{flex:1 1 9rem}}
+"""
 
 STYLE += """
 .installed-models-table th:last-child,.installed-models-table td:last-child{width:20rem}
@@ -7716,7 +7743,7 @@ import urllib.request
 import uuid
 
 from benchmarks import docker_api, docker_stream_text
-from model_catalog import DOWNLOAD_IMAGE
+from model_catalog import DOWNLOAD_IMAGE, DOWNLOAD_SCRIPT
 
 
 def file(repo, source, destination):
@@ -7957,10 +7984,11 @@ class MediaManager:
                 stage = os.path.join(self.path, staged_root, item["source"])
                 self._job(job_id, stage=f"downloading {number}/{len(files)}: {os.path.basename(destination)}")
                 name = "local-ai-media-download-" + job_id[:12] + "-" + str(number)
-                config = {"Image": DOWNLOAD_IMAGE, "Entrypoint": ["hf"],
-                          "Cmd": ["download", item["repo"], item["source"], "--revision", item["revision"],
-                                  "--local-dir", "/models/" + staged_root],
-                          "Env": ["HF_HOME=/tmp/hf"],
+                source_url = ("https://huggingface.co/" + urllib.parse.quote(item["repo"], safe="/") +
+                              "/resolve/" + item["revision"])
+                config = {"Image": DOWNLOAD_IMAGE,
+                          "Cmd": ["python", "-c", DOWNLOAD_SCRIPT, source_url,
+                                  "/models/" + staged_root, json.dumps([{"path": item["source"]}])],
                           "HostConfig": {"Binds": [self.host_path + ":/models"], "NetworkMode": "bridge", "Memory": 8 * 2**30}}
                 container = None
                 try:
@@ -8247,6 +8275,8 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -8255,6 +8285,8 @@ import zipfile
 
 MAX_PDF_PAGES = 20
 TIMEOUT = 180
+PIPER_VOICES = {"en_US-lessac-medium", "en_US-joe-medium"}
+PIPER_DOWNLOAD_LOCK = threading.Lock()
 
 
 def run(command, timeout=TIMEOUT):
@@ -8313,14 +8345,29 @@ def transcription(job, payload):
 def speech(job):
     text = job["request"].get("input", "")
     voice = job["request"].get("voice", "en")
+    model = job["request"].get("model", "espeak-ng")
     if not isinstance(text, str) or not 1 <= len(text) <= 4000:
         raise ValueError("Speech input must have 1–4000 characters")
-    if not isinstance(voice, str) or not voice.replace("-", "").isalpha() or len(voice) > 24:
-        raise ValueError("Invalid speech voice")
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / "speech.wav"
-        run(["espeak-ng", "-v", voice, "-w", str(output), text], timeout=60)
-        return {"voice": voice, "format": "wav"}, output.read_bytes(), "audio/wav"
+        if model == "espeak-ng":
+            if not isinstance(voice, str) or not voice.replace("-", "").isalpha() or len(voice) > 24:
+                raise ValueError("Invalid speech voice")
+            run(["espeak-ng", "-v", voice, "-w", str(output), text], timeout=60)
+        elif model in PIPER_VOICES:
+            cache = Path(os.environ.get("PIPER_VOICE_DIR", "/app/data/multimodal/piper-voices"))
+            cache.mkdir(parents=True, exist_ok=True)
+            voice_file = cache / (model + ".onnx")
+            with PIPER_DOWNLOAD_LOCK:
+                if not voice_file.is_file() or not (cache / (model + ".onnx.json")).is_file():
+                    run([sys.executable, "-m", "piper.download_voices", model,
+                         "--data-dir", str(cache)], timeout=300)
+            run([sys.executable, "-m", "piper", "--model", str(voice_file),
+                 "--output-file", str(output), "--", text], timeout=120)
+            voice = model
+        else:
+            raise ValueError("Select a supported speech generation model")
+        return {"model": model, "voice": voice, "format": "wav"}, output.read_bytes(), "audio/wav"
 
 
 def comfy_request(path, body=None, timeout=30):
@@ -8701,6 +8748,8 @@ class Handler(BaseHTTPRequestHandler):
             profile = select_task_models(ROOT, os.environ.get("COMFY_MODEL_DIR", "/app/media_models"))
             if kind == "transcription":
                 request.setdefault("model", profile.get("asr_model", "tiny"))
+            if kind == "speech":
+                request.setdefault("model", profile.get("tts_model", "espeak-ng"))
             if kind == "image":
                 if not profile.get("image_checkpoint"):
                     raise ValueError("Install an SDXL image checkpoint and select it in Task profiles")
@@ -8905,8 +8954,11 @@ def select_task_models(data_root, media_root):
                    if active.get("asr_models") else
                    (documents.get("asr_model"), audio.get("asr_model"), active.get("asr_model"), "tiny"))
     asr_model = next((name for name in asr_choices if name in ("tiny", "base", "small")), "tiny")
+    tts_choices = (active.get("tts_model"), audio.get("tts_model"), "espeak-ng")
+    tts_model = next((name for name in tts_choices if name in
+                      ("espeak-ng", "en_US-lessac-medium", "en_US-joe-medium")), "espeak-ng")
     return {"image_checkpoint": base, "image_edit_checkpoint": inpaint,
-            "video_model": video_model, "asr_model": asr_model}
+            "video_model": video_model, "asr_model": asr_model, "tts_model": tts_model}
 MULTIMODAL_TASK_PROFILE
 
 cat > "$INSTALL_DIR/gpu_control/multimodal_profiles.py" <<'MULTIMODAL_PROFILES'
@@ -8958,6 +9010,8 @@ def recommend(hardware, modes, media_ready, worker_enabled, checkpoints=(), curr
                      "orchestration_enabled": False,
                      "asr_model": asr if ident in ("documents", "audio") else "tiny",
                      "asr_models": ["tiny", "base", "small"] if worker_enabled else [],
+                     "tts_model": "espeak-ng",
+                     "tts_models": ["espeak-ng", "en_US-lessac-medium", "en_US-joe-medium"] if worker_enabled else [],
                      "prefer_ablit": False,
                      "pdf": worker_enabled, "ocr": worker_enabled, "audio": worker_enabled,
                      "image": image, "video": video,
@@ -9014,7 +9068,8 @@ def profile_rows(rows, library):
 def apply_choices(row, saved):
     for key, choices in (("text_mode", "text_modes"), ("image_checkpoint", "checkpoints"),
                          ("image_edit_checkpoint", "image_edit_checkpoints"),
-                         ("video_model", "video_models"), ("asr_model", "asr_models")):
+                         ("video_model", "video_models"), ("asr_model", "asr_models"),
+                         ("tts_model", "tts_models")):
         if saved.get(key) in row.get(choices, []):
             row[key] = saved[key]
     row["prefer_ablit"] = saved.get("prefer_ablit") is True
@@ -9023,7 +9078,7 @@ def apply_choices(row, saved):
 
 def selected_choices(row):
     return {key: row[key] for key in ("text_mode", "image_checkpoint", "image_edit_checkpoint",
-                                     "video_model", "asr_model", "prefer_ablit", "orchestration_enabled")}
+                                     "video_model", "asr_model", "tts_model", "prefer_ablit", "orchestration_enabled")}
 
 
 def new_custom_id():
@@ -9084,41 +9139,50 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
     cards = []
     for row in rows:
         state = "Available" if row["available"] else "Unavailable"
-        checkpoint_choice = (f'<label>Image checkpoint <select name="checkpoint">'
-                             + "".join(f'<option value="{esc(name)}"{" selected" if name == row["image_checkpoint"] else ""}>{esc(name)}</option>'
-                                       for name in row["checkpoints"])
-                             + '</select></label>' if row["checkpoints"] else "")
-        edit_checkpoint_choice = (f'<label>Inpainting checkpoint <select name="edit_checkpoint">'
-                                  + "".join(f'<option value="{esc(name)}"{" selected" if name == row["image_edit_checkpoint"] else ""}>{esc(name)}</option>'
-                                            for name in row["image_edit_checkpoints"])
-                                  + '</select></label>' if row["image"] and row["image_edit_checkpoints"] else "")
-        video_choice = (f'<label>Video model <select name="video_model">'
-                        + "".join(f'<option value="{esc(name)}"{" selected" if name == row["video_model"] else ""}>{esc(name)}</option>'
-                                  for name in row["video_models"])
-                        + '</select></label>' if row["video"] else "")
-        text_choice = (f'<label>Language model <select name="text_mode">' +
-                       "".join(f'<option value="{esc(mode)}"{" selected" if mode == row["text_mode"] else ""}>'
-                               f'{esc(model_info.get("text", {}).get(mode, {}).get("name", mode))}</option>'
-                               for mode in row["text_modes"]) + '</select></label>')
-        asr_choice = (f'<label>Transcription model <select name="asr_model">' +
-                      "".join(f'<option value="{esc(mode)}"{" selected" if mode == row["asr_model"] else ""}>'
-                              f'Whisper {esc(mode)}</option>' for mode in row["asr_models"]) +
-                      '</select></label>') if row["asr_models"] else ""
+        models = (
+            ("Language model", "Chat, coding, document analysis", "text_mode", row["text_modes"],
+             row["text_mode"], lambda mode: model_info.get("text", {}).get(mode, {}).get("name", mode),
+             "Install a language model"),
+            ("Image checkpoint", "Image generation and full-frame edits", "checkpoint", row["checkpoints"],
+             row["image_checkpoint"], str, "Install an SDXL image checkpoint"),
+            ("Inpainting checkpoint", "Object removal and masked edits", "edit_checkpoint",
+             row["image_edit_checkpoints"], row["image_edit_checkpoint"], str,
+             "Install an inpainting checkpoint"),
+            ("Video model", "Text-to-video jobs", "video_model", row["video_models"],
+             row["video_model"], str, "Install a complete Wan video bundle"),
+            ("Transcription model", "Speech-to-text jobs", "asr_model", row["asr_models"],
+             row["asr_model"], lambda mode: "Whisper " + mode, "Enable the audio worker"),
+            ("Speech generation", "Text-to-speech jobs", "tts_model", row["tts_models"],
+             row["tts_model"], lambda mode: "eSpeak NG (built in)" if mode == "espeak-ng" else "Piper " + mode,
+             "Enable the audio worker"),
+        )
+        model_rows = []
+        for label, purpose, name, choices, selected, display, unavailable in models:
+            control = (f'<select name="{esc(name)}" aria-label="{esc(label)}">' +
+                       "".join(f'<option value="{esc(choice)}"{" selected" if choice == selected else ""}>'
+                               f'{esc(display(choice))}</option>' for choice in choices) + '</select>'
+                       if choices else f'<span class="note">{esc(unavailable)}</span>')
+            model_rows.append(f'<tr><th scope="row">{esc(label)}<small>{esc(purpose)}</small></th>'
+                              f'<td>{control}</td></tr>')
+        model_table = ('<table class="profile-model-table"><thead><tr><th>Task</th><th>Selected model</th>'
+                       '</tr></thead><tbody>' + "".join(model_rows) + '</tbody></table>')
         preference = ('<label><input type="checkbox" name="prefer_ablit" value="on"'
                       + (' checked' if row["prefer_ablit"] else '') +
                       '> Prefer abliterated or uncensored models in suggestions; this does not change model behavior.</label>')
-        orchestration = ('<p><label><input type="checkbox" name="orchestration_enabled" value="on"'
+        orchestration = ('<label><input type="checkbox" name="orchestration_enabled" value="on"'
                          + (' checked' if row.get("orchestration_enabled") else '') +
-                         '> Use the always-loaded CPU planner for automatic chat handoff</label></p>')
+                         '> Use the always-loaded CPU planner for automatic chat handoff</label>')
         custom_name = '<label>Copy name <input name="copy_name" maxlength="60" placeholder="My workflow"></label>'
         buttons = ('<button name="action" value="save" type="submit">Save choices</button> '
                    '<button name="action" value="load" type="submit">Load profile</button> '
                    '<button name="action" value="copy" type="submit">Save as copy</button>'
                    + (' <button name="action" value="delete" type="submit">Delete this copy</button>'
                       if row["custom"] else ''))
-        button = (f'<form method="post" action="/profiles/apply"><input type="hidden" name="token" value="{esc(csrf)}">'
-                  f'<input type="hidden" name="profile" value="{esc(row["id"])}">{text_choice}{checkpoint_choice}{edit_checkpoint_choice}{video_choice}{asr_choice}{preference}{orchestration}{custom_name}'
-                  + buttons + '</form>')
+        button = (f'<form class="profile-form" method="post" action="/profiles/apply">'
+                  f'<input type="hidden" name="token" value="{esc(csrf)}">'
+                  f'<input type="hidden" name="profile" value="{esc(row["id"])}">{model_table}'
+                  f'<div class="profile-options">{orchestration}{preference}</div>'
+                  f'<div class="profile-actions">{custom_name}{buttons}</div></form>')
         comparisons = _comparison(esc, "Language models", row["text_modes"], model_info.get("text", {}),
                                   row["text_mode"], row["base"], row["prefer_ablit"])
         if row["image"]:
@@ -9132,13 +9196,17 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
         if row["asr_models"]:
             comparisons += _comparison(esc, "Transcription", row["asr_models"],
                                        model_info.get("asr", {}), row["asr_model"], row["base"])
+        if row["tts_models"]:
+            comparisons += _comparison(esc, "Speech generation", row["tts_models"],
+                                       model_info.get("tts", {}), row["tts_model"], row["base"])
         cards.append(f'<section class="card"><div class="eyebrow">{esc(state)}</div><h2>{esc(row["name"])}</h2>'
                      f'<p>{esc(row["use"])}</p><p>Language model: {esc(row["text_mode"])} via '
                      '<code>local-llm-api</code>. PDF/OCR and audio run as queued CPU work. '
                      f'Image generation: {"queued on ComfyUI" if row["image_checkpoint"] else "not configured"}. '
                      f'Object removal: {"available" if row["image_edit_checkpoint"] else "install an inpainting checkpoint"}. '
                      f'Video: {esc(row["video_model"] or "not configured")}. '
-                     f'ASR size: {esc(row["asr_model"])}.</p><p>{esc(row["reason"])}</p>{button}'
+                     f'Transcription: Whisper {esc(row["asr_model"])}. '
+                     f'Speech: {esc(row["tts_model"])}.</p><p>{esc(row["reason"])}</p>{button}'
                      f'{comparisons}<p><a href="/models">Download or uninstall models</a> · '
                      '<a href="/benchmarks">Compare benchmarks</a></p></section>')
     current = (f'Active profile: {esc(active["name"])}; language model: {esc(active["text_mode"])}.'
@@ -9153,7 +9221,8 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
             'they do not download a language or image model.</p><p>Clients continue using the same '
             'OpenAI compatible base URL and <code>local-llm-api</code> for text. '
             'Each profile can assign installed image, video, and transcription models; the selected language model '
-            'handles chat, coding, and document analysis. Image and video jobs automatically load ComfyUI on the GPU '
+            'handles chat, coding, and document analysis. Speech generation can use built-in eSpeak NG or a Piper voice; '
+            'the selected Piper voice downloads on first use. Image and video jobs automatically load ComfyUI on the GPU '
             'and restore the language model afterward. Document, audio, image, and video tasks also have dedicated '
             'paths at the same API base URL.</p>'
             f'<p>CPU planner: <strong>{esc(planner_state)}</strong>. Enable automatic handoff on a profile and '

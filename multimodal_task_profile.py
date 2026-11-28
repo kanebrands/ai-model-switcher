@@ -52,5 +52,8 @@ def select_task_models(data_root, media_root):
                    if active.get("asr_models") else
                    (documents.get("asr_model"), audio.get("asr_model"), active.get("asr_model"), "tiny"))
     asr_model = next((name for name in asr_choices if name in ("tiny", "base", "small")), "tiny")
+    tts_choices = (active.get("tts_model"), audio.get("tts_model"), "espeak-ng")
+    tts_model = next((name for name in tts_choices if name in
+                      ("espeak-ng", "en_US-lessac-medium", "en_US-joe-medium")), "espeak-ng")
     return {"image_checkpoint": base, "image_edit_checkpoint": inpaint,
-            "video_model": video_model, "asr_model": asr_model}
+            "video_model": video_model, "asr_model": asr_model, "tts_model": tts_model}

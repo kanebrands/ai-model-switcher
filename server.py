@@ -93,7 +93,13 @@ def profile_model_info(modes=()):
                      "pros": "Balanced size and accuracy", "cons": "Slower than tiny", "rank": 3},
            "small": {"name": "Whisper small", "description": "Speech transcription",
                       "pros": "More capacity for difficult speech", "cons": "Slowest and largest of the three", "rank": 2}}
-    return {"text": text, "image": image, "image_edit": edit, "video": video, "asr": asr}
+    tts = {"espeak-ng": {"name": "eSpeak NG", "description": "Built-in speech synthesis; no model download",
+                         "pros": "Fast, small, works offline", "cons": "Synthetic-sounding voice", "rank": 1},
+           "en_US-lessac-medium": {"name": "Piper Lessac medium", "description": "English US neural speech voice",
+                                   "pros": "Natural-sounding CPU speech", "cons": "Downloads on first use; slower to start", "rank": 3},
+           "en_US-joe-medium": {"name": "Piper Joe medium", "description": "English US neural speech voice",
+                                "pros": "Alternative voice on CPU", "cons": "Downloads on first use; slower to start", "rank": 2}}
+    return {"text": text, "image": image, "image_edit": edit, "video": video, "asr": asr, "tts": tts}
 
 
 def profile_recommendations():
@@ -550,7 +556,8 @@ class Handler(BaseHTTPRequestHandler):
                         ("Inpainting", loaded_profile.get("image_edit_checkpoint") if loaded_profile.get("image") else None),
                         ("Video", loaded_profile.get("video_model") if loaded_profile.get("video") else None),
                         ("Transcription", "Whisper " + str(loaded_profile["asr_model"])
-                         if loaded_profile.get("asr_models") and loaded_profile.get("asr_model") else None)]
+                         if loaded_profile.get("asr_models") and loaded_profile.get("asr_model") else None),
+                        ("Speech", loaded_profile.get("tts_model") if loaded_profile.get("tts_models") else "eSpeak NG")]
             assignments = " · ".join(f"{label}: {value}" for label, value in assigned if value)
             routing_note = ("Automatic chat handoff is on: the CPU planner routes short chat, complex text, and supported media jobs. "
                             if loaded_profile.get("orchestration_enabled") else
@@ -1393,6 +1400,11 @@ class Handler(BaseHTTPRequestHandler):
                     if len(asr) != 1 or asr[0] not in selected["asr_models"]:
                         raise ValueError("Select a supported transcription model")
                     selected["asr_model"] = asr[0]
+                if selected["tts_models"]:
+                    tts = fields.get("tts_model", [])
+                    if len(tts) != 1 or tts[0] not in selected["tts_models"]:
+                        raise ValueError("Select a supported speech generation model")
+                    selected["tts_model"] = tts[0]
                 if selected["image"]:
                     checkpoint = fields.get("checkpoint", [])
                     if selected["checkpoints"]:

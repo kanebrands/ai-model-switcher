@@ -18,6 +18,20 @@ STYLE = """*{box-sizing:border-box}html{color-scheme:dark}body{font:16px/1.55 sy
 STYLE += """.section-links{display:flex;gap:.5rem;flex-wrap:wrap;margin:1rem 0 1.5rem}.section-links a{display:inline-block;padding:.48rem .75rem;border:1px solid #435a5a;border-radius:99px;background:#17272a;color:#e9c18b;text-decoration:none;font-size:.88rem;font-weight:650}.section-links a:hover{background:#274044}.overview-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}.overview-grid .card{margin:0}.overview-grid h2{margin:.2rem 0 .7rem}@media(max-width:900px){.overview-grid{grid-template-columns:1fr}}"""
 
 STYLE += """
+.profile-model-table{table-layout:fixed;margin:1.25rem 0}
+.profile-model-table th:first-child{width:17rem}
+.profile-model-table tbody th{background:#17272b;font-size:1rem;letter-spacing:0;color:#ecf4f1}
+.profile-model-table tbody th small{display:block;margin-top:.2rem;font-size:.78rem;line-height:1.35;font-weight:400;color:#afc0bd}
+.profile-model-table td select{display:block;width:100%;min-width:0}
+.profile-options{display:grid;gap:.65rem;margin:1rem 0}
+.profile-options label{font-weight:500;line-height:1.45}
+.profile-options input[type=checkbox]{accent-color:#e9b977;margin-right:.35rem}
+.profile-actions{display:flex;align-items:end;gap:.65rem;flex-wrap:wrap;margin-top:1.1rem}
+.profile-actions label{display:flex;flex-direction:column;gap:.25rem;margin:0}
+@media(max-width:740px){table.profile-model-table{display:table;overflow:visible}.profile-model-table th:first-child{width:8.5rem}.profile-model-table th,.profile-model-table td{padding:.55rem}.profile-model-table tbody th{font-size:.88rem}.profile-model-table tbody th small{font-size:.7rem}.profile-actions button{flex:1 1 9rem}}
+"""
+
+STYLE += """
 .installed-models-table th:last-child,.installed-models-table td:last-child{width:20rem}
 .installed-models-table td:first-child{overflow-wrap:anywhere}
 .model-meta,.model-source{display:block;font-size:.84rem;line-height:1.4;margin-top:.25rem}

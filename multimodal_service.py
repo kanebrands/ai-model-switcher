@@ -148,6 +148,8 @@ class Handler(BaseHTTPRequestHandler):
             profile = select_task_models(ROOT, os.environ.get("COMFY_MODEL_DIR", "/app/media_models"))
             if kind == "transcription":
                 request.setdefault("model", profile.get("asr_model", "tiny"))
+            if kind == "speech":
+                request.setdefault("model", profile.get("tts_model", "espeak-ng"))
             if kind == "image":
                 if not profile.get("image_checkpoint"):
                     raise ValueError("Install an SDXL image checkpoint and select it in Task profiles")
