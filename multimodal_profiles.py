@@ -247,7 +247,7 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
             'handles complex text, and supported media requests queue a worker job. Quick PDF/OCR/transcription '
             'results feed the specialist; binary media returns a job ID to retrieve with the same API key. '
             'Streaming text and tool-calling requests remain '
-            'OpenAI compatible. This is one-step routing, not an autonomous multi-step agent.</p>{planner_install}'
+            f'OpenAI compatible. This is one-step routing, not an autonomous multi-step agent.</p>{planner_install}'
             '<p><a href="/models">Find image and video models</a> · '
             '<a href="/image-edit">Open image editor</a> · <a href="/">Back to switcher</a></p></section>')
     queue = ('<section class="card"><h2>Recent task jobs</h2><p>Jobs stay in the durable queue across worker restarts. '

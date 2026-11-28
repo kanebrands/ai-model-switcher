@@ -6,13 +6,19 @@ from unittest.mock import patch
 import os
 
 from multimodal_jobs import JobStore, CPU_KINDS, GPU_KINDS
-from multimodal_profiles import recommend, save, load, load_library, save_library, profile_rows, text_fit
+from multimodal_profiles import recommend, save, load, load_library, save_library, profile_rows, text_fit, page
 from multimodal_workers import wan21_workflow, video, render_workflow
 with patch.dict(os.environ, {"BENCHMARK_API_KEY": "multimodal-test-key"}):
     from fairness_gateway import is_media_route
 
 
 class MultimodalTests(unittest.TestCase):
+    def test_profile_page_renders_planner_install_control(self):
+        rendered = page([], None, {"gpu": "CPU only", "ram_gib": 16}, "csrf",
+                        planner_installed=False, planner_state="not created")
+        self.assertIn("Download and install CPU planner", rendered)
+        self.assertNotIn("{planner_install}", rendered)
+
     def test_durable_queue_owner_scope_and_restart(self):
         with tempfile.TemporaryDirectory() as folder:
             db = Path(folder) / "jobs.sqlite3"
