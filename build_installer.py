@@ -32,6 +32,12 @@ path = Path(sys.argv[1])
 config = path.read_text()
 original = config
 updates = (
+    ("proxy_pass http://gpu-control:8001/route;",
+     "set $switcher_route gpu-control:8001;\\n            proxy_pass http://$switcher_route/route;"),
+    ("proxy_pass http://open-webui:8080;",
+     "set $webui_upstream open-webui:8080;\\n            proxy_pass http://$webui_upstream;"),
+    ("proxy_pass http://gpu-control:8001;",
+     "set $switcher_upstream gpu-control:8001;\\n            proxy_pass http://$switcher_upstream;"),
     ("auth_request /_active_llm;\\n            auth_request_set $llm_upstream $upstream_http_x_llm_backend;\\n            proxy_pass http://$llm_upstream;",
      "set $api_gateway fairness-gateway:8002;\\n            proxy_pass http://$api_gateway;"),
     ("set $vision_upstream vision:8000;\\n            rewrite ^/vision(/.*)$ $1 break;\\n            proxy_pass http://$vision_upstream;",
@@ -54,10 +60,17 @@ import sys
 path = Path(sys.argv[1])
 if path.exists():
     config = path.read_text()
+    original = config
+    route_old = "proxy_pass http://gpu-control:8001/route;"
+    route_new = "set $switcher_route gpu-control:8001;\\n        proxy_pass http://$switcher_route/route;"
+    if route_old in config:
+        config = config.replace(route_old, route_new, 1)
     old = "auth_request /_iredai_active_llm;\\n        auth_request_set $llm_upstream $upstream_http_x_llm_backend;\\n        proxy_pass http://$llm_upstream;"
     new = "set $api_gateway fairness-gateway:8002;\\n        proxy_pass http://$api_gateway;"
     if old in config:
-        path.write_text(config.replace(old, new, 1))
+        config = config.replace(old, new, 1)
+    if config != original:
+        path.write_text(config)
 PY_TLS_GATEWAY
 '''
 assert source.count("NGINX\nfi\n") == 1

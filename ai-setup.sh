@@ -730,7 +730,8 @@ http {
         client_body_buffer_size 24m;
         location = /_active_llm {
             internal;
-            proxy_pass http://gpu-control:8001/route;
+            set $switcher_route gpu-control:8001;
+            proxy_pass http://$switcher_route/route;
             proxy_pass_request_body off;
             proxy_set_header Content-Length "";
         }
@@ -766,7 +767,8 @@ http {
         server_name _;
         client_max_body_size 16m;
         location / {
-            proxy_pass http://open-webui:8080;
+            set $webui_upstream open-webui:8080;
+            proxy_pass http://$webui_upstream;
             proxy_http_version 1.1;
             proxy_set_header Host $http_host;
             proxy_set_header X-Real-IP $remote_addr;
@@ -795,7 +797,8 @@ http {
             return 503 '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Model Switcher unavailable</title><style>body{margin:0;padding:2rem;background:#0c1418;color:#edf2ef;font:16px/1.55 system-ui,sans-serif}main{max-width:48rem;margin:4rem auto}a{color:#f1bf81}.card{background:#17262a;border:1px solid #344b50;border-radius:.9rem;padding:2rem;box-shadow:0 10px 40px #0002}.eyebrow{color:#e8ba78;font-size:.75rem;letter-spacing:.16em;text-transform:uppercase;font-weight:800}h1{font-size:clamp(2rem,4vw,3rem);line-height:1.1;margin:.6rem 0}p{color:#cbd9d5}</style><main><div class="card"><div class="eyebrow">AI Model Switcher</div><h1>Temporarily unavailable</h1><p>The switcher service did not respond. Wait a moment, then retry. If it continues, check the gpu-control container.</p><a href="/">Retry AI Model Switcher</a></div></main></html>';
         }
         location / {
-            proxy_pass http://gpu-control:8001;
+            set $switcher_upstream gpu-control:8001;
+            proxy_pass http://$switcher_upstream;
             proxy_http_version 1.1;
             proxy_set_header Host $http_host;
             proxy_set_header X-Real-IP $remote_addr;
@@ -841,6 +844,12 @@ path = Path(sys.argv[1])
 config = path.read_text()
 original = config
 updates = (
+    ("proxy_pass http://gpu-control:8001/route;",
+     "set $switcher_route gpu-control:8001;\n            proxy_pass http://$switcher_route/route;"),
+    ("proxy_pass http://open-webui:8080;",
+     "set $webui_upstream open-webui:8080;\n            proxy_pass http://$webui_upstream;"),
+    ("proxy_pass http://gpu-control:8001;",
+     "set $switcher_upstream gpu-control:8001;\n            proxy_pass http://$switcher_upstream;"),
     ("auth_request /_active_llm;\n            auth_request_set $llm_upstream $upstream_http_x_llm_backend;\n            proxy_pass http://$llm_upstream;",
      "set $api_gateway fairness-gateway:8002;\n            proxy_pass http://$api_gateway;"),
     ("set $vision_upstream vision:8000;\n            rewrite ^/vision(/.*)$ $1 break;\n            proxy_pass http://$vision_upstream;",
@@ -863,10 +872,17 @@ import sys
 path = Path(sys.argv[1])
 if path.exists():
     config = path.read_text()
+    original = config
+    route_old = "proxy_pass http://gpu-control:8001/route;"
+    route_new = "set $switcher_route gpu-control:8001;\n        proxy_pass http://$switcher_route/route;"
+    if route_old in config:
+        config = config.replace(route_old, route_new, 1)
     old = "auth_request /_iredai_active_llm;\n        auth_request_set $llm_upstream $upstream_http_x_llm_backend;\n        proxy_pass http://$llm_upstream;"
     new = "set $api_gateway fairness-gateway:8002;\n        proxy_pass http://$api_gateway;"
     if old in config:
-        path.write_text(config.replace(old, new, 1))
+        config = config.replace(old, new, 1)
+    if config != original:
+        path.write_text(config)
 PY_TLS_GATEWAY
 
 if [[ ! -s "$INSTALL_DIR/comfyui/Dockerfile" ]]; then
