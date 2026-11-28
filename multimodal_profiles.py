@@ -40,10 +40,11 @@ def recommend(hardware, modes, media_ready, worker_enabled, checkpoints=(), curr
         video = bool(worker_enabled and media_ready and video_choices and ident == "video")
         image = bool(worker_enabled and media_ready and (image_checkpoints or edit_choices)
                      and ident == "creative")
-        available = bool(worker_enabled and (ident not in ("creative", "video") or
+        available = bool((worker_enabled or ident in ("general", "code")) and (ident not in ("creative", "video") or
                                              (image if ident == "creative" else video)))
         rows.append({"id": ident, "name": label, "use": use, "text_mode": chosen,
                      "text_modes": sorted(modes),
+                     "orchestration_enabled": False,
                      "asr_model": asr if ident in ("documents", "audio") else "tiny",
                      "asr_models": ["tiny", "base", "small"] if ident in ("documents", "audio") else [],
                      "prefer_ablit": False,
@@ -106,11 +107,12 @@ def apply_choices(row, saved):
         if saved.get(key) in row.get(choices, []):
             row[key] = saved[key]
     row["prefer_ablit"] = saved.get("prefer_ablit") is True
+    row["orchestration_enabled"] = saved.get("orchestration_enabled") is True
 
 
 def selected_choices(row):
     return {key: row[key] for key in ("text_mode", "image_checkpoint", "image_edit_checkpoint",
-                                     "video_model", "asr_model", "prefer_ablit")}
+                                     "video_model", "asr_model", "prefer_ablit", "orchestration_enabled")}
 
 
 def new_custom_id():
@@ -164,7 +166,8 @@ def _comparison(esc, title, choices, details, selected, role, prefer_ablit=False
             '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div></details>')
 
 
-def page(rows, active, hardware, csrf, jobs=(), model_info=None):
+def page(rows, active, hardware, csrf, jobs=(), model_info=None,
+         planner_installed=False, planner_state="not created"):
     esc = lambda value: html.escape(str(value), quote=True)
     model_info = model_info or {}
     cards = []
@@ -193,6 +196,9 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None):
         preference = ('<label><input type="checkbox" name="prefer_ablit" value="on"'
                       + (' checked' if row["prefer_ablit"] else '') +
                       '> Prefer abliterated or uncensored models in suggestions; this does not change model behavior.</label>')
+        orchestration = ('<p><label><input type="checkbox" name="orchestration_enabled" value="on"'
+                         + (' checked' if row.get("orchestration_enabled") else '') +
+                         '> Use the always-loaded CPU planner for automatic chat handoff</label></p>')
         custom_name = '<label>Copy name <input name="copy_name" maxlength="60" placeholder="My workflow"></label>'
         buttons = ('<button name="action" value="save" type="submit">Save choices</button> '
                    '<button name="action" value="load" type="submit">Load profile</button> '
@@ -200,7 +206,7 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None):
                    + (' <button name="action" value="delete" type="submit">Delete this copy</button>'
                       if row["custom"] else ''))
         button = (f'<form method="post" action="/profiles/apply"><input type="hidden" name="token" value="{esc(csrf)}">'
-                  f'<input type="hidden" name="profile" value="{esc(row["id"])}">{text_choice}{checkpoint_choice}{edit_checkpoint_choice}{video_choice}{asr_choice}{preference}{custom_name}'
+                  f'<input type="hidden" name="profile" value="{esc(row["id"])}">{text_choice}{checkpoint_choice}{edit_checkpoint_choice}{video_choice}{asr_choice}{preference}{orchestration}{custom_name}'
                   + buttons + '</form>')
         comparisons = _comparison(esc, "Language models", row["text_modes"], model_info.get("text", {}),
                                   row["text_mode"], row["base"], row["prefer_ablit"])
@@ -226,12 +232,22 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None):
                      '<a href="/benchmarks">Compare benchmarks</a></p></section>')
     current = (f'Active profile: {esc(active["name"])}; language model: {esc(active["text_mode"])}.'
                if active else 'No multimodal profile is active.')
+    planner_install = ('' if planner_installed else
+                       f'<form method="post" action="/models/install"><input type="hidden" name="token" value="{esc(csrf)}">'
+                       '<input type="hidden" name="candidate" value="qwen3-06b-planner">'
+                       '<button type="submit">Download and install CPU planner</button></form>')
     body = ('<section class="card"><div class="eyebrow">MULTIMODAL PROFILES</div><h1>Task profiles</h1>'
             f'<p>{current}</p><p>Detected hardware: {esc(hardware.get("gpu") or "CPU only")}; '
             f'{esc(hardware.get("ram_gib"))} GiB RAM. Profiles choose installed models and worker settings; '
             'they do not download a language or image model.</p><p>Clients continue using the same '
             'OpenAI compatible base URL and <code>local-llm-api</code> for text. '
             'Document, audio, and image tasks use dedicated paths at that base URL.</p>'
+            f'<p>CPU planner: <strong>{esc(planner_state)}</strong>. Enable automatic handoff on a profile and '
+            'press <strong>Load profile</strong>. The planner handles short chat, the selected language model '
+            'handles complex text, and supported media requests queue a worker job. Quick PDF/OCR/transcription '
+            'results feed the specialist; binary media returns a job ID to retrieve with the same API key. '
+            'Streaming text and tool-calling requests remain '
+            'OpenAI compatible. This is one-step routing, not an autonomous multi-step agent.</p>{planner_install}'
             '<p><a href="/models">Find image and video models</a> · '
             '<a href="/image-edit">Open image editor</a> · <a href="/">Back to switcher</a></p></section>')
     queue = ('<section class="card"><h2>Recent task jobs</h2><p>Jobs stay in the durable queue across worker restarts. '

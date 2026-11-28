@@ -1,5 +1,16 @@
 name: local-ai
 services:
+  planner:
+    profiles: [planner]
+    image: ghcr.io/ggml-org/llama.cpp:server
+    container_name: local-ai-planner
+    restart: unless-stopped
+    environment:
+      LLAMA_API_KEY: ${AI_API_KEY:?set AI_API_KEY in .env}
+    volumes:
+      - ${AI_MODEL_CACHE:?set AI_MODEL_CACHE in .env}/gguf:/models:ro
+    command: [--model, /models/Qwen3-0.6B-Q8_0.gguf, --alias, local-planner, --host, 0.0.0.0, --port, '8080', --ctx-size, '4096', --threads, '${AI_CPU_THREADS:-4}', --parallel, '2']
+    networks: [ai_internal, control_internal]
   cpu-tiny:
     profiles: [cpu-tiny]
     image: ghcr.io/ggml-org/llama.cpp:server
@@ -438,9 +449,11 @@ services:
     environment:
       BENCHMARK_API_KEY: ${AI_API_KEY:?set AI_API_KEY in .env}
       BENCHMARK_DB: /app/data/benchmarks.sqlite3
+      ORCHESTRATOR_PROFILE: /app/data/multimodal/active_profile.json
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - ./gpu_control/fairness_gateway.py:/app/fairness_gateway.py:ro
+      - ./gpu_control/orchestrator.py:/app/orchestrator.py:ro
       - ./gpu_control/sharing.py:/app/sharing.py:ro
       - ./gpu_control/results:/app/data
     command: [python, /app/fairness_gateway.py]

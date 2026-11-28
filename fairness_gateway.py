@@ -9,9 +9,12 @@ import sqlite3
 import threading
 import time
 import urllib.request
+import urllib.error
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from sharing import SharingManager, FIELDS
+import orchestrator
 
 
 DB_PATH = os.environ.get("BENCHMARK_DB", "/app/data/benchmarks.sqlite3")
@@ -25,6 +28,7 @@ STABLE_MODEL_ID = "local-llm-api"
 MEDIA_POST_ROUTES = {"/v1/documents/parse", "/v1/ocr", "/v1/audio/transcriptions",
                      "/v1/audio/speech", "/v1/images/generations", "/v1/images/edits",
                      "/v1/videos/generations"}
+ORCHESTRATOR_PROFILE = os.environ.get("ORCHESTRATOR_PROFILE", "/app/data/multimodal/active_profile.json")
 
 
 def is_media_route(path, method):
@@ -238,6 +242,60 @@ class GatewayHandler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.forward()
 
+    def chat_receipt(self, job, task, streaming):
+        ident = job["id"]
+        content = (f"Queued {task.replace('_', ' ')} job {ident}. "
+                   f"Check /v1/jobs/{ident} using the same API key. "
+                   + (f"Download the file at /v1/jobs/{ident}/result when complete."
+                      if task in ("image", "image_edit", "video", "speech") else
+                      "The completed text appears in the job status result."))
+        created = int(time.time())
+        if streaming:
+            packet = {"id": "chatcmpl-" + ident, "object": "chat.completion.chunk", "created": created,
+                      "model": STABLE_MODEL_ID,
+                      "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}]}
+            ending = {**packet, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+            data = ("data: " + json.dumps(packet) + "\n\ndata: " + json.dumps(ending) +
+                    "\n\ndata: [DONE]\n\n").encode()
+            mime = "text/event-stream"
+        else:
+            data = json.dumps({"id": "chatcmpl-" + ident, "object": "chat.completion", "created": created,
+                               "model": STABLE_MODEL_ID, "choices": [{"index": 0,
+                               "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                               "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}).encode()
+            mime = "application/json"
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Orchestrator-Decision", task)
+        self.end_headers()
+        self.wfile.write(data)
+
+    @staticmethod
+    def wait_text_task(ident, client_id, private=False, timeout=120):
+        deadline = time.monotonic() + timeout
+        headers = {"X-Internal-Token": LEGACY_KEY, "X-AI-Client-ID": client_id}
+        while time.monotonic() < deadline:
+            request = urllib.request.Request("http://multimodal:8003/v1/jobs/" + ident, headers=headers)
+            with urllib.request.urlopen(request, timeout=15) as response:
+                state = json.load(response)
+            if state.get("status") == "failed":
+                raise ValueError(state.get("error") or "Task failed")
+            if state.get("status") == "completed":
+                result = state.get("result") or {}
+                if private:
+                    try:
+                        request = urllib.request.Request("http://multimodal:8003/v1/jobs/" + ident,
+                                                         method="DELETE", headers=headers)
+                        with urllib.request.urlopen(request, timeout=15):
+                            pass
+                    except OSError:
+                        pass
+                return result.get("text") if isinstance(result, dict) else None
+            time.sleep(2)
+        return None
+
     def forward(self):
         if self.path == "/gateway/health" and self.command == "GET":
             authorization = self.headers.get("Authorization", "")
@@ -269,11 +327,17 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.reply(411, "Content-Length is required")
             return
         length = int(length)
+        profile = (orchestrator.enabled_profile(ORCHESTRATOR_PROFILE)
+                   if self.command == "POST" and self.path.split("?", 1)[0] == "/v1/chat/completions" else None)
+        orchestrated = profile is not None
         media = is_media_route(self.path, self.command)
-        if length > (24 * 1024 * 1024 if media else policy["max_request_kib"] * 1024):
+        if length > (24 * 1024 * 1024 if media or orchestrated else policy["max_request_kib"] * 1024):
             self.reply(413, "Request exceeds the configured size limit")
             return
         raw = self.rfile.read(length) if length else b""
+        if orchestrated and length > policy["max_request_kib"] * 1024 and b"data:" not in raw:
+            self.reply(413, "Text request exceeds the configured size limit")
+            return
         if self.command == "POST" and not health:
             try:
                 raw = cap_output(self.path, raw, self.headers.get("Content-Type", ""), policy["max_output_tokens"])
@@ -293,9 +357,72 @@ class GatewayHandler(BaseHTTPRequestHandler):
         started_clock = time.monotonic()
         try:
             path = self.path
+            decision = None
+            if orchestrated and "application/json" in self.headers.get("Content-Type", "").lower():
+                try:
+                    chat = json.loads(raw)
+                    if (isinstance(chat, dict) and chat.get("model") == STABLE_MODEL_ID and
+                            not chat.get("tools") and not chat.get("tool_choice") and
+                            not chat.get("response_format")):
+                        prompt, attachment = orchestrator.chat_input(chat)
+                        decision = orchestrator.obvious_task(prompt, attachment)
+                        if decision is None:
+                            try:
+                                decision = orchestrator.planner_decision(prompt, LEGACY_KEY)
+                            except (OSError, ValueError, KeyError, TypeError):
+                                decision = "specialist"
+                        if decision in orchestrator.MEDIA:
+                            request_body = orchestrator.task_body(decision, prompt, attachment,
+                                                                     chat.get("private") is True)
+                            task_request = urllib.request.Request(
+                                "http://multimodal:8003" + orchestrator.MEDIA[decision],
+                                data=json.dumps(request_body).encode(),
+                                headers={"Content-Type": "application/json", "X-Internal-Token": LEGACY_KEY,
+                                         "X-AI-Client-ID": client_id})
+                            try:
+                                with urllib.request.urlopen(task_request, timeout=30) as task_response:
+                                    job = json.load(task_response)
+                            except urllib.error.HTTPError as exc:
+                                try:
+                                    message = json.load(exc).get("error", {}).get("message", "Task rejected")
+                                except (ValueError, TypeError):
+                                    message = "Task rejected"
+                                self.reply(exc.code, message)
+                                response_status = exc.code
+                                return
+                            if decision in ("pdf", "ocr", "transcription"):
+                                extracted = self.wait_text_task(job["id"], client_id,
+                                                                chat.get("private") is True)
+                                if isinstance(extracted, str) and extracted.strip():
+                                    chat.pop("private", None)
+                                    chat["messages"] = [{"role": "user", "content":
+                                        (prompt or "Analyze the extracted content") +
+                                        "\n\nExtracted content:\n" + extracted[:12000] +
+                                        ("\n[Additional content omitted]" if len(extracted) > 12000 else "")}]
+                                    raw = json.dumps(chat, separators=(",", ":")).encode()
+                                    decision = "specialist"
+                                else:
+                                    self.chat_receipt(job, decision, chat.get("stream") is True)
+                                    response_status = 200
+                                    return
+                            else:
+                                self.chat_receipt(job, decision, chat.get("stream") is True)
+                                response_status = 200
+                                return
+                        chat.pop("private", None)
+                        if decision == "small":
+                            chat = orchestrator.small_chat(chat)
+                        raw = json.dumps(chat, separators=(",", ":")).encode()
+                except (ValueError, TypeError, KeyError) as exc:
+                    self.reply(400, str(exc))
+                    response_status = 400
+                    return
             if media:
                 target = "multimodal:8003"
                 model_id = None
+            elif decision == "small":
+                target = "planner:8080"
+                model_id = orchestrator.PLANNER_MODEL
             elif path.startswith("/vision/v1/"):
                 target = "vision:8000"
                 model_id = "local-vision"
@@ -336,6 +463,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if response_body is not None:
                 self.send_header("Content-Length", str(len(response_body)))
             self.send_header("X-AI-Client", "shared" if client_id == "legacy" else "dedicated" if client_id != "health" else "health")
+            if decision:
+                self.send_header("X-Orchestrator-Decision", decision)
             self.end_headers()
             if self.command != "HEAD":
                 if response_body is not None:

@@ -63,7 +63,7 @@ fi
 if [[ -d "$INSTALL_DIR/gpu_control/assets" && ! -w "$INSTALL_DIR/gpu_control/assets" ]]; then
   sudo chown "$(id -u):$(id -g)" "$INSTALL_DIR/gpu_control/assets"
 fi
-for generated in docker-compose.yml multimodal/Dockerfile gpu_control/server.py gpu_control/benchmarks.py gpu_control/benchmark_views.py gpu_control/operation_poll.js gpu_control/harness_views.py gpu_control/model_catalog.py gpu_control/model_artifacts.py gpu_control/hybrid_memory.py gpu_control/model_views.py gpu_control/catalog_discovery.py gpu_control/engine_updates.py gpu_control/webui_updates.py gpu_control/sharing.py gpu_control/sharing_views.py gpu_control/fairness_gateway.py gpu_control/gpu_metrics.py gpu_control/parallel_tuning.py gpu_control/install_profile.py gpu_control/install_models.sh gpu_control/context_tuning.py gpu_control/update-engine.sh gpu_control/update-webui.sh gpu_control/tune-parallel.sh gpu_control/tune-context.sh gpu_control/media_catalog.py gpu_control/multimodal_jobs.py gpu_control/multimodal_workers.py gpu_control/multimodal_service.py gpu_control/multimodal_profiles.py gpu_control/image_edit.py gpu_control/comfy_private_nodes.py gpu_control/image_edit_views.py gpu_control/image_edit_poll.js gpu_control/assets/gpu-workstation.webp ai-control.sh start-selected.sh; do
+for generated in docker-compose.yml multimodal/Dockerfile gpu_control/server.py gpu_control/benchmarks.py gpu_control/benchmark_views.py gpu_control/operation_poll.js gpu_control/harness_views.py gpu_control/model_catalog.py gpu_control/model_artifacts.py gpu_control/hybrid_memory.py gpu_control/model_views.py gpu_control/catalog_discovery.py gpu_control/engine_updates.py gpu_control/webui_updates.py gpu_control/sharing.py gpu_control/sharing_views.py gpu_control/fairness_gateway.py gpu_control/orchestrator.py gpu_control/gpu_metrics.py gpu_control/parallel_tuning.py gpu_control/install_profile.py gpu_control/install_models.sh gpu_control/context_tuning.py gpu_control/update-engine.sh gpu_control/update-webui.sh gpu_control/tune-parallel.sh gpu_control/tune-context.sh gpu_control/media_catalog.py gpu_control/multimodal_jobs.py gpu_control/multimodal_workers.py gpu_control/multimodal_service.py gpu_control/multimodal_profiles.py gpu_control/image_edit.py gpu_control/comfy_private_nodes.py gpu_control/image_edit_views.py gpu_control/image_edit_poll.js gpu_control/assets/gpu-workstation.webp ai-control.sh start-selected.sh; do
   if [[ -e "$INSTALL_DIR/$generated" && ! -w "$INSTALL_DIR/$generated" ]]; then
     sudo chown "$(id -u):$(id -g)" "$INSTALL_DIR/$generated"
   fi
@@ -153,6 +153,17 @@ info 'Writing the Compose stack, Open WebUI, and nginx proxy'
 cat > "$INSTALL_DIR/docker-compose.yml" <<'COMPOSE'
 name: local-ai
 services:
+  planner:
+    profiles: [planner]
+    image: ghcr.io/ggml-org/llama.cpp:server
+    container_name: local-ai-planner
+    restart: unless-stopped
+    environment:
+      LLAMA_API_KEY: ${AI_API_KEY:?set AI_API_KEY in .env}
+    volumes:
+      - ${AI_MODEL_CACHE:?set AI_MODEL_CACHE in .env}/gguf:/models:ro
+    command: [--model, /models/Qwen3-0.6B-Q8_0.gguf, --alias, local-planner, --host, 0.0.0.0, --port, '8080', --ctx-size, '4096', --threads, '${AI_CPU_THREADS:-4}', --parallel, '2']
+    networks: [ai_internal, control_internal]
   cpu-tiny:
     profiles: [cpu-tiny]
     image: ghcr.io/ggml-org/llama.cpp:server
@@ -591,9 +602,11 @@ services:
     environment:
       BENCHMARK_API_KEY: ${AI_API_KEY:?set AI_API_KEY in .env}
       BENCHMARK_DB: /app/data/benchmarks.sqlite3
+      ORCHESTRATOR_PROFILE: /app/data/multimodal/active_profile.json
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - ./gpu_control/fairness_gateway.py:/app/fairness_gateway.py:ro
+      - ./gpu_control/orchestrator.py:/app/orchestrator.py:ro
       - ./gpu_control/sharing.py:/app/sharing.py:ro
       - ./gpu_control/results:/app/data
     command: [python, /app/fairness_gateway.py]
@@ -943,6 +956,7 @@ import re
 import socket
 import sqlite3
 import threading
+import time
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -1026,7 +1040,8 @@ def profile_model_info(modes=()):
 def profile_recommendations():
     hardware = MODEL_MANAGER.hardware()
     available = {mode for mode, (_, container) in MODELS.items()
-                 if mode != "media" and workload_state(container) != "not created"}
+                 if mode not in ("media", "hf-qwen3-06b-planner") and
+                 workload_state(container) != "not created"}
     checkpoints = sorted(path.name for path in (Path("/app/media_models") / "checkpoints").glob("*.safetensors"))
     image_checkpoints = [name for name in checkpoints if "inpaint" not in name.lower() and
                          ("xl" in name.lower() or "sdxl" in name.lower())]
@@ -1108,6 +1123,8 @@ QWEN38 = "local-ai-qwen38-ablit"
 GEMMA4 = "local-ai-gemma4-ablit"
 VISION = "local-ai-vision"
 MEDIA = "local-ai-comfyui"
+PLANNER = "local-ai-planner"
+PLANNER_FILENAME = "Qwen3-0.6B-Q8_0.gguf"
 ASSET_PATH = "/app/assets/gpu-workstation.webp"
 ORIGIN = os.environ["CONTROL_ORIGIN"]
 WEB_URL = os.environ["WEB_URL"]
@@ -1238,6 +1255,43 @@ PARALLEL_TUNER = ParallelTuner(BENCHMARKS.path, MODEL_MANAGER, os.environ["BENCH
 def active_mode():
     active = [mode for mode, (_, container) in MODELS.items() if running(container)]
     return active[0] if len(active) == 1 else None
+
+
+def planner_available():
+    return (Path(os.environ["MODEL_DIR"]) / PLANNER_FILENAME).is_file() and \
+        workload_state(PLANNER) != "not created"
+
+
+def configure_planner(enabled):
+    if not enabled:
+        if running(PLANNER):
+            docker("POST", f"/containers/{PLANNER}/stop?t=20")
+        return
+    if not planner_available():
+        raise ValueError("Install the Qwen3 0.6B CPU planner from Task profiles, then enable orchestration")
+    started = False
+    if not running(PLANNER):
+        docker("POST", f"/containers/{PLANNER}/start")
+        started = True
+    try:
+        for _ in range(90):
+            try:
+                request = urllib.request.Request("http://planner:8080/v1/models",
+                    headers={"Authorization": "Bearer " + os.environ["BENCHMARK_API_KEY"]})
+                with urllib.request.urlopen(request, timeout=3) as response:
+                    if any(item.get("id") == "local-planner" for item in json.load(response).get("data", [])):
+                        return
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            time.sleep(2)
+        raise RuntimeError("CPU planner did not become ready within three minutes")
+    except Exception:
+        if started:
+            try:
+                docker("POST", f"/containers/{PLANNER}/stop?t=10")
+            except Exception:
+                pass
+        raise
 
 
 def media_lease(action, job_id):
@@ -1439,13 +1493,15 @@ class Handler(BaseHTTPRequestHandler):
                         ("Transcription", "Whisper " + str(loaded_profile["asr_model"])
                          if loaded_profile.get("asr_models") and loaded_profile.get("asr_model") else None)]
             assignments = " · ".join(f"{label}: {value}" for label, value in assigned if value)
+            routing_note = ("Automatic chat handoff is on: the CPU planner routes short chat, complex text, and supported media jobs. "
+                            if loaded_profile.get("orchestration_enabled") else
+                            "Clients choose a task endpoint; chat does not automatically delegate. ")
             mismatch = (" The current text workload differs from this profile’s saved text model."
                         if snapshot.get("mode") not in (None, loaded_profile.get("text_mode")) and
                         snapshot.get("state") == "ready" else "")
             profile_banner = (f'<div class="profile-summary"><strong>Loaded task profile: '
                               f'<a href="/profiles">{h(str(loaded_profile.get("name") or loaded_profile.get("id") or "Profile"))}</a></strong>'
-                              f'<span>{h(assignments)}</span><small>Clients choose a task endpoint; chat does not '
-                              f'automatically delegate. Only the text model stays loaded. Image and video jobs '
+                              f'<span>{h(assignments)}</span><small>{h(routing_note)}The selected text model stays loaded alongside the CPU planner when enabled. Image and video jobs '
                               f'temporarily use the GPU, then restore text service.{h(mismatch)}</small></div>')
         else:
             profile_banner = ('<div class="profile-summary"><strong>No task profile loaded</strong>'
@@ -1657,7 +1713,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send_html(multimodal_profiles.page(rows, active, hardware, CSRF, jobs,
                                                      profile_model_info({mode for row in rows
-                                                                         for mode in row["text_modes"]})))
+                                                                         for mode in row["text_modes"]}),
+                                                     planner_installed=(Path(os.environ["MODEL_DIR"]) / PLANNER_FILENAME).is_file(),
+                                                     planner_state=workload_state(PLANNER)))
             return
         if path.path == "/assets/operation_poll.js":
             try:
@@ -2270,6 +2328,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Select an installed language model")
                 selected["text_mode"] = text_modes[0]
                 selected["prefer_ablit"] = fields.get("prefer_ablit") == ["on"]
+                selected["orchestration_enabled"] = fields.get("orchestration_enabled") == ["on"]
                 if selected["asr_models"]:
                     asr = fields.get("asr_model", [])
                     if len(asr) != 1 or asr[0] not in selected["asr_models"]:
@@ -2310,9 +2369,11 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("Install the required model files before loading this profile")
                     previous = active_mode()
                     old_profile = multimodal_profiles.load(PROFILE_PATH)
+                    old_planner = running(PLANNER) if workload_state(PLANNER) != "not created" else False
                     if previous != selected["text_mode"]:
                         switch(selected["text_mode"])
                     try:
+                        configure_planner(selected["orchestration_enabled"])
                         multimodal_profiles.save(PROFILE_PATH, selected)
                         if selected["custom"]:
                             library["custom"][selected["id"]]["selection"] = multimodal_profiles.selected_choices(selected)
@@ -2320,6 +2381,10 @@ class Handler(BaseHTTPRequestHandler):
                             library["saved"][selected["id"]] = multimodal_profiles.selected_choices(selected)
                         multimodal_profiles.save_library(PROFILE_LIBRARY_PATH, library)
                     except Exception:
+                        try:
+                            configure_planner(old_planner)
+                        except Exception:
+                            pass
                         if previous and previous != selected["text_mode"]:
                             switch(previous)
                         if old_profile:
@@ -2343,6 +2408,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(400, "Select one model and confirm deletion")
                 return
             try:
+                if candidate[0] == "qwen3-06b-planner" and (running(PLANNER) or
+                    (multimodal_profiles.load(PROFILE_PATH) or {}).get("orchestration_enabled")):
+                    raise RuntimeError("Disable orchestration in the active profile before removing the CPU planner")
                 if any((BENCHMARKS.busy, MEDIA_MANAGER.busy, CONTEXT_TUNER.busy,
                         ENGINE_UPDATES.busy, PARALLEL_TUNER.busy)):
                     raise RuntimeError("Finish the active benchmark, download, or tuning operation first")
@@ -3676,6 +3744,7 @@ from benchmarks import MODELS, docker_api, docker_exec, docker_stream_text
 # These are reviewed GGUF files, not arbitrary user-supplied repositories or code.
 # Features describe intended use, not measured performance on this host.
 CATALOG = (
+    {"id": "qwen3-06b-planner", "name": "Qwen3 0.6B CPU planner", "repo": "ggml-org/Qwen3-0.6B-GGUF", "file": "Qwen3-0.6B-Q8_0.gguf", "active_b": 0.6, "moe": False, "ablit": False, "features": "Always-loaded CPU task routing and short replies", "priority": 20},
     {"id": "huihui-qwen35-9b", "name": "Huihui Qwen3.5 9B abliterated", "repo": "mradermacher/Huihui-Qwen3.5-9B-abliterated-GGUF", "file": "Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf", "active_b": 9, "moe": False, "ablit": True, "features": "Fast email classification, summarization, light coding", "priority": 86},
     {"id": "huihui-qwen35-27b", "name": "Huihui Qwen3.5 27B abliterated", "repo": "mradermacher/Huihui-Qwen3.5-27B-abliterated-GGUF", "file": "Huihui-Qwen3.5-27B-abliterated.Q4_K_M.gguf", "active_b": 27, "moe": False, "ablit": True, "features": "Coding, detailed writing, reasoning", "priority": 82},
     {"id": "huihui-qwen35-35b-a3b", "name": "Huihui Qwen3.5 35B-A3B abliterated", "repo": "mradermacher/Huihui-Qwen3.5-35B-A3B-abliterated-GGUF", "file": "Huihui-Qwen3.5-35B-A3B-abliterated.IQ4_XS.gguf", "active_b": 3, "moe": True, "ablit": True, "features": "MoE reasoning, coding, long documents", "priority": 89},
@@ -6273,9 +6342,12 @@ import sqlite3
 import threading
 import time
 import urllib.request
+import urllib.error
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from sharing import SharingManager, FIELDS
+import orchestrator
 
 
 DB_PATH = os.environ.get("BENCHMARK_DB", "/app/data/benchmarks.sqlite3")
@@ -6289,6 +6361,7 @@ STABLE_MODEL_ID = "local-llm-api"
 MEDIA_POST_ROUTES = {"/v1/documents/parse", "/v1/ocr", "/v1/audio/transcriptions",
                      "/v1/audio/speech", "/v1/images/generations", "/v1/images/edits",
                      "/v1/videos/generations"}
+ORCHESTRATOR_PROFILE = os.environ.get("ORCHESTRATOR_PROFILE", "/app/data/multimodal/active_profile.json")
 
 
 def is_media_route(path, method):
@@ -6502,6 +6575,60 @@ class GatewayHandler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.forward()
 
+    def chat_receipt(self, job, task, streaming):
+        ident = job["id"]
+        content = (f"Queued {task.replace('_', ' ')} job {ident}. "
+                   f"Check /v1/jobs/{ident} using the same API key. "
+                   + (f"Download the file at /v1/jobs/{ident}/result when complete."
+                      if task in ("image", "image_edit", "video", "speech") else
+                      "The completed text appears in the job status result."))
+        created = int(time.time())
+        if streaming:
+            packet = {"id": "chatcmpl-" + ident, "object": "chat.completion.chunk", "created": created,
+                      "model": STABLE_MODEL_ID,
+                      "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}]}
+            ending = {**packet, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+            data = ("data: " + json.dumps(packet) + "\n\ndata: " + json.dumps(ending) +
+                    "\n\ndata: [DONE]\n\n").encode()
+            mime = "text/event-stream"
+        else:
+            data = json.dumps({"id": "chatcmpl-" + ident, "object": "chat.completion", "created": created,
+                               "model": STABLE_MODEL_ID, "choices": [{"index": 0,
+                               "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                               "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}).encode()
+            mime = "application/json"
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Orchestrator-Decision", task)
+        self.end_headers()
+        self.wfile.write(data)
+
+    @staticmethod
+    def wait_text_task(ident, client_id, private=False, timeout=120):
+        deadline = time.monotonic() + timeout
+        headers = {"X-Internal-Token": LEGACY_KEY, "X-AI-Client-ID": client_id}
+        while time.monotonic() < deadline:
+            request = urllib.request.Request("http://multimodal:8003/v1/jobs/" + ident, headers=headers)
+            with urllib.request.urlopen(request, timeout=15) as response:
+                state = json.load(response)
+            if state.get("status") == "failed":
+                raise ValueError(state.get("error") or "Task failed")
+            if state.get("status") == "completed":
+                result = state.get("result") or {}
+                if private:
+                    try:
+                        request = urllib.request.Request("http://multimodal:8003/v1/jobs/" + ident,
+                                                         method="DELETE", headers=headers)
+                        with urllib.request.urlopen(request, timeout=15):
+                            pass
+                    except OSError:
+                        pass
+                return result.get("text") if isinstance(result, dict) else None
+            time.sleep(2)
+        return None
+
     def forward(self):
         if self.path == "/gateway/health" and self.command == "GET":
             authorization = self.headers.get("Authorization", "")
@@ -6533,11 +6660,17 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.reply(411, "Content-Length is required")
             return
         length = int(length)
+        profile = (orchestrator.enabled_profile(ORCHESTRATOR_PROFILE)
+                   if self.command == "POST" and self.path.split("?", 1)[0] == "/v1/chat/completions" else None)
+        orchestrated = profile is not None
         media = is_media_route(self.path, self.command)
-        if length > (24 * 1024 * 1024 if media else policy["max_request_kib"] * 1024):
+        if length > (24 * 1024 * 1024 if media or orchestrated else policy["max_request_kib"] * 1024):
             self.reply(413, "Request exceeds the configured size limit")
             return
         raw = self.rfile.read(length) if length else b""
+        if orchestrated and length > policy["max_request_kib"] * 1024 and b"data:" not in raw:
+            self.reply(413, "Text request exceeds the configured size limit")
+            return
         if self.command == "POST" and not health:
             try:
                 raw = cap_output(self.path, raw, self.headers.get("Content-Type", ""), policy["max_output_tokens"])
@@ -6557,9 +6690,72 @@ class GatewayHandler(BaseHTTPRequestHandler):
         started_clock = time.monotonic()
         try:
             path = self.path
+            decision = None
+            if orchestrated and "application/json" in self.headers.get("Content-Type", "").lower():
+                try:
+                    chat = json.loads(raw)
+                    if (isinstance(chat, dict) and chat.get("model") == STABLE_MODEL_ID and
+                            not chat.get("tools") and not chat.get("tool_choice") and
+                            not chat.get("response_format")):
+                        prompt, attachment = orchestrator.chat_input(chat)
+                        decision = orchestrator.obvious_task(prompt, attachment)
+                        if decision is None:
+                            try:
+                                decision = orchestrator.planner_decision(prompt, LEGACY_KEY)
+                            except (OSError, ValueError, KeyError, TypeError):
+                                decision = "specialist"
+                        if decision in orchestrator.MEDIA:
+                            request_body = orchestrator.task_body(decision, prompt, attachment,
+                                                                     chat.get("private") is True)
+                            task_request = urllib.request.Request(
+                                "http://multimodal:8003" + orchestrator.MEDIA[decision],
+                                data=json.dumps(request_body).encode(),
+                                headers={"Content-Type": "application/json", "X-Internal-Token": LEGACY_KEY,
+                                         "X-AI-Client-ID": client_id})
+                            try:
+                                with urllib.request.urlopen(task_request, timeout=30) as task_response:
+                                    job = json.load(task_response)
+                            except urllib.error.HTTPError as exc:
+                                try:
+                                    message = json.load(exc).get("error", {}).get("message", "Task rejected")
+                                except (ValueError, TypeError):
+                                    message = "Task rejected"
+                                self.reply(exc.code, message)
+                                response_status = exc.code
+                                return
+                            if decision in ("pdf", "ocr", "transcription"):
+                                extracted = self.wait_text_task(job["id"], client_id,
+                                                                chat.get("private") is True)
+                                if isinstance(extracted, str) and extracted.strip():
+                                    chat.pop("private", None)
+                                    chat["messages"] = [{"role": "user", "content":
+                                        (prompt or "Analyze the extracted content") +
+                                        "\n\nExtracted content:\n" + extracted[:12000] +
+                                        ("\n[Additional content omitted]" if len(extracted) > 12000 else "")}]
+                                    raw = json.dumps(chat, separators=(",", ":")).encode()
+                                    decision = "specialist"
+                                else:
+                                    self.chat_receipt(job, decision, chat.get("stream") is True)
+                                    response_status = 200
+                                    return
+                            else:
+                                self.chat_receipt(job, decision, chat.get("stream") is True)
+                                response_status = 200
+                                return
+                        chat.pop("private", None)
+                        if decision == "small":
+                            chat = orchestrator.small_chat(chat)
+                        raw = json.dumps(chat, separators=(",", ":")).encode()
+                except (ValueError, TypeError, KeyError) as exc:
+                    self.reply(400, str(exc))
+                    response_status = 400
+                    return
             if media:
                 target = "multimodal:8003"
                 model_id = None
+            elif decision == "small":
+                target = "planner:8080"
+                model_id = orchestrator.PLANNER_MODEL
             elif path.startswith("/vision/v1/"):
                 target = "vision:8000"
                 model_id = "local-vision"
@@ -6600,6 +6796,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if response_body is not None:
                 self.send_header("Content-Length", str(len(response_body)))
             self.send_header("X-AI-Client", "shared" if client_id == "legacy" else "dedicated" if client_id != "health" else "health")
+            if decision:
+                self.send_header("X-Orchestrator-Decision", decision)
             self.end_headers()
             if self.command != "HEAD":
                 if response_body is not None:
@@ -6638,6 +6836,173 @@ if __name__ == "__main__":
     USAGE = SharingManager(DB_PATH)
     ThreadingHTTPServer(("0.0.0.0", 8002), GatewayHandler).serve_forever()
 FAIRNESS_GATEWAY
+
+cat > "$INSTALL_DIR/gpu_control/orchestrator.py" <<'ORCHESTRATOR'
+"""Bounded chat routing for an opt-in CPU planner and existing task workers."""
+import base64
+import binascii
+import json
+import re
+from pathlib import Path
+import urllib.request
+
+
+PLANNER_MODEL = "local-planner"
+TASKS = {"small", "specialist"}
+MEDIA = {
+    "image": "/v1/images/generations", "image_edit": "/v1/images/edits",
+    "ocr": "/v1/ocr", "pdf": "/v1/documents/parse",
+    "transcription": "/v1/audio/transcriptions", "speech": "/v1/audio/speech",
+    "video": "/v1/videos/generations",
+}
+
+
+def enabled_profile(path):
+    try:
+        profile = json.loads(Path(path).read_text())
+    except (OSError, ValueError, TypeError):
+        return None
+    return profile if isinstance(profile, dict) and profile.get("orchestration_enabled") is True else None
+
+
+def _data_uri(value):
+    if not isinstance(value, str) or not value.startswith("data:") or ";base64," not in value:
+        raise ValueError("Attach local image, PDF, or audio data; remote URLs are not fetched")
+    header, encoded = value.split(",", 1)
+    mime = header[5:].split(";", 1)[0].lower()
+    if mime not in ("image/png", "image/jpeg", "image/webp", "application/pdf",
+                    "audio/wav", "audio/mpeg", "audio/mp4", "audio/webm"):
+        raise ValueError("Unsupported attachment type")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except binascii.Error:
+        raise ValueError("Invalid attachment encoding") from None
+    if not 1 <= len(data) <= 16 * 1024 * 1024:
+        raise ValueError("Attachment must be 1–16 MiB")
+    return mime, base64.b64encode(data).decode("ascii")
+
+
+def chat_input(body):
+    """Take only the last user turn; never fetch arbitrary client-provided URLs."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        raise ValueError("Chat messages must be a list")
+    user = next((entry for entry in reversed(messages)
+                 if isinstance(entry, dict) and entry.get("role") == "user"), None)
+    if user is None:
+        raise ValueError("A user message is required")
+    content = user.get("content")
+    texts, attachments = [], []
+    if isinstance(content, str):
+        texts.append(content)
+    elif isinstance(content, list):
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            if kind in ("text", "input_text") and isinstance(part.get("text"), str):
+                texts.append(part["text"])
+            elif kind == "image_url":
+                value = part.get("image_url")
+                attachments.append(_data_uri(value.get("url") if isinstance(value, dict) else value))
+            elif kind in ("file", "input_file"):
+                value = part.get("file") or part
+                attachments.append(_data_uri(value.get("file_data") if isinstance(value, dict) else None))
+            elif kind == "input_audio":
+                value = part.get("input_audio") or {}
+                if not isinstance(value, dict) or not isinstance(value.get("data"), str):
+                    raise ValueError("Audio input must contain base64 data")
+                fmt = value.get("format", "wav")
+                attachments.append(_data_uri("data:audio/" + str(fmt) + ";base64," + value["data"]))
+    else:
+        raise ValueError("User content must be text or supported attachments")
+    if len(attachments) > 1:
+        raise ValueError("Orchestrated chat accepts one attachment per request")
+    prompt = "\n".join(texts).strip()
+    if len(prompt) > 4000:
+        prompt = prompt[:4000]
+    return prompt, attachments[0] if attachments else None
+
+
+def obvious_task(prompt, attachment):
+    lower = prompt.lower()
+    if attachment:
+        mime = attachment[0]
+        if mime.startswith("image/"):
+            if re.search(r"\b(ocr|read|extract|transcribe)\b.*\b(text|writing|words|image|photo)\b", lower):
+                return "ocr"
+            if re.search(r"\b(edit|remove|erase|delete|add|change|replace|retouch|touch up|airbrush|recolor)\b", lower):
+                return "image_edit"
+            raise ValueError("Image description requires a configured vision model; use the Image editor for edits or ask to read text")
+        if mime == "application/pdf":
+            return "pdf"
+        if mime.startswith("audio/"):
+            return "transcription"
+    if re.search(r"\b(generate|create|draw|make)\b.*\b(image|picture|illustration|artwork|photo)\b", lower):
+        return "image"
+    if re.search(r"\b(generate|create|make)\b.*\b(video|clip|animation)\b", lower):
+        return "video"
+    if (re.search(r"\b(speak|say aloud|read aloud|synthesize speech)\b", lower) or
+            re.search(r"\b(generate|create|make|produce|synthesize)\b.*\b(speech|spoken audio|voice audio)\b", lower)):
+        return "speech"
+    if re.search(r"\b(code|program|debug|refactor|implement|repository|algorithm)\b", lower):
+        return "specialist"
+    return None
+
+
+def planner_decision(prompt, key, timeout=30):
+    instruction = ("Classify the user's request for a local AI system. Reply with only JSON: "
+                   '{"task":"small"} or {"task":"specialist"}. Use specialist for code, long analysis, '
+                   "reasoning, media requests, or uncertainty. Use small only for short everyday conversation. "
+                   "Do not execute the request.")
+    body = {"model": PLANNER_MODEL, "messages": [{"role": "system", "content": instruction},
+             {"role": "user", "content": prompt[:2000] + "\n/no_think"}], "temperature": 0, "max_tokens": 128,
+            "stream": False}
+    request = urllib.request.Request("http://planner:8080/v1/chat/completions",
+                                     data=json.dumps(body).encode(),
+                                     headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        reply = json.load(response)["choices"][0]["message"]["content"]
+    match = re.search(r'\{\s*"task"\s*:\s*"([a-z_]+)"\s*\}', reply or "")
+    task = match.group(1) if match else None
+    return task if task in TASKS else "specialist"
+
+
+def small_chat(body):
+    """Ask Qwen3 to answer directly instead of spending short replies on reasoning tokens."""
+    updated = dict(body)
+    messages = [dict(item) for item in body["messages"]]
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            content = message.get("content")
+            if isinstance(content, str):
+                message["content"] = content + "\n/no_think"
+            elif isinstance(content, list):
+                message["content"] = [*content, {"type": "text", "text": "/no_think"}]
+            break
+    updated["messages"] = messages
+    return updated
+
+
+def task_body(task, prompt, attachment, private=False):
+    body = {"private": private}
+    if task in ("image", "image_edit", "video"):
+        body["prompt"] = prompt
+    if task == "speech":
+        spoken = re.search(r"\b(?:saying|speaking|reading)\s+[\"“]?(.+?)[\"”]?\s*$", prompt, re.I | re.S)
+        body["input"] = spoken.group(1).strip() if spoken else prompt
+    if task in ("image_edit", "ocr", "pdf", "transcription"):
+        expected = {"image_edit": "image/", "ocr": "image/", "pdf": "application/pdf",
+                    "transcription": "audio/"}[task]
+        if attachment is None or not attachment[0].startswith(expected):
+            raise ValueError("Attach the source file required for this task")
+        body["data"] = attachment[1]
+    if task in ("image", "video", "speech") and attachment:
+        raise ValueError("This task does not accept an attachment through chat")
+    if not prompt and task not in ("ocr", "pdf", "transcription"):
+        raise ValueError("Describe the requested task")
+    return body
+ORCHESTRATOR
 
 cat > "$INSTALL_DIR/gpu_control/gpu_metrics.py" <<'GPU_METRICS'
 """Sample NVIDIA GPU counters from an active GPU container and draw a live SVG."""
@@ -8529,10 +8894,11 @@ def recommend(hardware, modes, media_ready, worker_enabled, checkpoints=(), curr
         video = bool(worker_enabled and media_ready and video_choices and ident == "video")
         image = bool(worker_enabled and media_ready and (image_checkpoints or edit_choices)
                      and ident == "creative")
-        available = bool(worker_enabled and (ident not in ("creative", "video") or
+        available = bool((worker_enabled or ident in ("general", "code")) and (ident not in ("creative", "video") or
                                              (image if ident == "creative" else video)))
         rows.append({"id": ident, "name": label, "use": use, "text_mode": chosen,
                      "text_modes": sorted(modes),
+                     "orchestration_enabled": False,
                      "asr_model": asr if ident in ("documents", "audio") else "tiny",
                      "asr_models": ["tiny", "base", "small"] if ident in ("documents", "audio") else [],
                      "prefer_ablit": False,
@@ -8595,11 +8961,12 @@ def apply_choices(row, saved):
         if saved.get(key) in row.get(choices, []):
             row[key] = saved[key]
     row["prefer_ablit"] = saved.get("prefer_ablit") is True
+    row["orchestration_enabled"] = saved.get("orchestration_enabled") is True
 
 
 def selected_choices(row):
     return {key: row[key] for key in ("text_mode", "image_checkpoint", "image_edit_checkpoint",
-                                     "video_model", "asr_model", "prefer_ablit")}
+                                     "video_model", "asr_model", "prefer_ablit", "orchestration_enabled")}
 
 
 def new_custom_id():
@@ -8653,7 +9020,8 @@ def _comparison(esc, title, choices, details, selected, role, prefer_ablit=False
             '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div></details>')
 
 
-def page(rows, active, hardware, csrf, jobs=(), model_info=None):
+def page(rows, active, hardware, csrf, jobs=(), model_info=None,
+         planner_installed=False, planner_state="not created"):
     esc = lambda value: html.escape(str(value), quote=True)
     model_info = model_info or {}
     cards = []
@@ -8682,6 +9050,9 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None):
         preference = ('<label><input type="checkbox" name="prefer_ablit" value="on"'
                       + (' checked' if row["prefer_ablit"] else '') +
                       '> Prefer abliterated or uncensored models in suggestions; this does not change model behavior.</label>')
+        orchestration = ('<p><label><input type="checkbox" name="orchestration_enabled" value="on"'
+                         + (' checked' if row.get("orchestration_enabled") else '') +
+                         '> Use the always-loaded CPU planner for automatic chat handoff</label></p>')
         custom_name = '<label>Copy name <input name="copy_name" maxlength="60" placeholder="My workflow"></label>'
         buttons = ('<button name="action" value="save" type="submit">Save choices</button> '
                    '<button name="action" value="load" type="submit">Load profile</button> '
@@ -8689,7 +9060,7 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None):
                    + (' <button name="action" value="delete" type="submit">Delete this copy</button>'
                       if row["custom"] else ''))
         button = (f'<form method="post" action="/profiles/apply"><input type="hidden" name="token" value="{esc(csrf)}">'
-                  f'<input type="hidden" name="profile" value="{esc(row["id"])}">{text_choice}{checkpoint_choice}{edit_checkpoint_choice}{video_choice}{asr_choice}{preference}{custom_name}'
+                  f'<input type="hidden" name="profile" value="{esc(row["id"])}">{text_choice}{checkpoint_choice}{edit_checkpoint_choice}{video_choice}{asr_choice}{preference}{orchestration}{custom_name}'
                   + buttons + '</form>')
         comparisons = _comparison(esc, "Language models", row["text_modes"], model_info.get("text", {}),
                                   row["text_mode"], row["base"], row["prefer_ablit"])
@@ -8715,12 +9086,22 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None):
                      '<a href="/benchmarks">Compare benchmarks</a></p></section>')
     current = (f'Active profile: {esc(active["name"])}; language model: {esc(active["text_mode"])}.'
                if active else 'No multimodal profile is active.')
+    planner_install = ('' if planner_installed else
+                       f'<form method="post" action="/models/install"><input type="hidden" name="token" value="{esc(csrf)}">'
+                       '<input type="hidden" name="candidate" value="qwen3-06b-planner">'
+                       '<button type="submit">Download and install CPU planner</button></form>')
     body = ('<section class="card"><div class="eyebrow">MULTIMODAL PROFILES</div><h1>Task profiles</h1>'
             f'<p>{current}</p><p>Detected hardware: {esc(hardware.get("gpu") or "CPU only")}; '
             f'{esc(hardware.get("ram_gib"))} GiB RAM. Profiles choose installed models and worker settings; '
             'they do not download a language or image model.</p><p>Clients continue using the same '
             'OpenAI compatible base URL and <code>local-llm-api</code> for text. '
             'Document, audio, and image tasks use dedicated paths at that base URL.</p>'
+            f'<p>CPU planner: <strong>{esc(planner_state)}</strong>. Enable automatic handoff on a profile and '
+            'press <strong>Load profile</strong>. The planner handles short chat, the selected language model '
+            'handles complex text, and supported media requests queue a worker job. Quick PDF/OCR/transcription '
+            'results feed the specialist; binary media returns a job ID to retrieve with the same API key. '
+            'Streaming text and tool-calling requests remain '
+            'OpenAI compatible. This is one-step routing, not an autonomous multi-step agent.</p>{planner_install}'
             '<p><a href="/models">Find image and video models</a> · '
             '<a href="/image-edit">Open image editor</a> · <a href="/">Back to switcher</a></p></section>')
     queue = ('<section class="card"><h2>Recent task jobs</h2><p>Jobs stay in the durable queue across worker restarts. '
@@ -9724,6 +10105,12 @@ IFS=, read -ra models <<< "$selected"
 sudo docker ps -q --filter label=local-ai.model-manager=1 | xargs -r sudo docker stop
 compose "${all_profiles[@]}" stop "${all_services[@]}"
 compose up -d
+compose --profile planner create planner
+if [[ -s gpu_control/results/multimodal/active_profile.json ]] &&
+   python3 -c 'import json; p=json.load(open("gpu_control/results/multimodal/active_profile.json")); raise SystemExit(0 if p.get("orchestration_enabled") is True else 1)' &&
+   [[ -s "$(sed -n 's/^AI_MODEL_CACHE=//p' .env | head -n 1)/gguf/Qwen3-0.6B-Q8_0.gguf" ]]; then
+  compose --profile planner up -d --no-deps planner
+fi
 if grep -qx 'AI_MULTIMODAL_ENABLED=1' .env; then
   compose --profile multimodal build multimodal
   compose --profile multimodal up -d --no-deps multimodal

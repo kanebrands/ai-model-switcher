@@ -38,6 +38,12 @@ IFS=, read -ra models <<< "$selected"
 sudo docker ps -q --filter label=local-ai.model-manager=1 | xargs -r sudo docker stop
 compose "${all_profiles[@]}" stop "${all_services[@]}"
 compose up -d
+compose --profile planner create planner
+if [[ -s gpu_control/results/multimodal/active_profile.json ]] &&
+   python3 -c 'import json; p=json.load(open("gpu_control/results/multimodal/active_profile.json")); raise SystemExit(0 if p.get("orchestration_enabled") is True else 1)' &&
+   [[ -s "$(sed -n 's/^AI_MODEL_CACHE=//p' .env | head -n 1)/gguf/Qwen3-0.6B-Q8_0.gguf" ]]; then
+  compose --profile planner up -d --no-deps planner
+fi
 if grep -qx 'AI_MULTIMODAL_ENABLED=1' .env; then
   compose --profile multimodal build multimodal
   compose --profile multimodal up -d --no-deps multimodal

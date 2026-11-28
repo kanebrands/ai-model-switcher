@@ -24,6 +24,7 @@ from benchmarks import MODELS, docker_api, docker_exec, docker_stream_text
 # These are reviewed GGUF files, not arbitrary user-supplied repositories or code.
 # Features describe intended use, not measured performance on this host.
 CATALOG = (
+    {"id": "qwen3-06b-planner", "name": "Qwen3 0.6B CPU planner", "repo": "ggml-org/Qwen3-0.6B-GGUF", "file": "Qwen3-0.6B-Q8_0.gguf", "active_b": 0.6, "moe": False, "ablit": False, "features": "Always-loaded CPU task routing and short replies", "priority": 20},
     {"id": "huihui-qwen35-9b", "name": "Huihui Qwen3.5 9B abliterated", "repo": "mradermacher/Huihui-Qwen3.5-9B-abliterated-GGUF", "file": "Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf", "active_b": 9, "moe": False, "ablit": True, "features": "Fast email classification, summarization, light coding", "priority": 86},
     {"id": "huihui-qwen35-27b", "name": "Huihui Qwen3.5 27B abliterated", "repo": "mradermacher/Huihui-Qwen3.5-27B-abliterated-GGUF", "file": "Huihui-Qwen3.5-27B-abliterated.Q4_K_M.gguf", "active_b": 27, "moe": False, "ablit": True, "features": "Coding, detailed writing, reasoning", "priority": 82},
     {"id": "huihui-qwen35-35b-a3b", "name": "Huihui Qwen3.5 35B-A3B abliterated", "repo": "mradermacher/Huihui-Qwen3.5-35B-A3B-abliterated-GGUF", "file": "Huihui-Qwen3.5-35B-A3B-abliterated.IQ4_XS.gguf", "active_b": 3, "moe": True, "ablit": True, "features": "MoE reasoning, coding, long documents", "priority": 89},

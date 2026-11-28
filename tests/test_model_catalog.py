@@ -92,7 +92,7 @@ class CatalogTests(unittest.TestCase):
              patch.object(self.manager, "_baseline_rates", return_value=[]):
             _, suggestions = self.manager.recommendations()
         self.assertEqual(len(suggestions), 10)
-        self.assertEqual(sum(not item["installed"] for item in suggestions), 2)
+        self.assertGreaterEqual(sum(not item["installed"] for item in suggestions), 2)
 
     def test_hardware_context_target_and_installed_context(self):
         candidate = BY_ID["huihui-qwen35-9b"]

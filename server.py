@@ -15,6 +15,7 @@ import re
 import socket
 import sqlite3
 import threading
+import time
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -98,7 +99,8 @@ def profile_model_info(modes=()):
 def profile_recommendations():
     hardware = MODEL_MANAGER.hardware()
     available = {mode for mode, (_, container) in MODELS.items()
-                 if mode != "media" and workload_state(container) != "not created"}
+                 if mode not in ("media", "hf-qwen3-06b-planner") and
+                 workload_state(container) != "not created"}
     checkpoints = sorted(path.name for path in (Path("/app/media_models") / "checkpoints").glob("*.safetensors"))
     image_checkpoints = [name for name in checkpoints if "inpaint" not in name.lower() and
                          ("xl" in name.lower() or "sdxl" in name.lower())]
@@ -180,6 +182,8 @@ QWEN38 = "local-ai-qwen38-ablit"
 GEMMA4 = "local-ai-gemma4-ablit"
 VISION = "local-ai-vision"
 MEDIA = "local-ai-comfyui"
+PLANNER = "local-ai-planner"
+PLANNER_FILENAME = "Qwen3-0.6B-Q8_0.gguf"
 ASSET_PATH = "/app/assets/gpu-workstation.webp"
 ORIGIN = os.environ["CONTROL_ORIGIN"]
 WEB_URL = os.environ["WEB_URL"]
@@ -310,6 +314,43 @@ PARALLEL_TUNER = ParallelTuner(BENCHMARKS.path, MODEL_MANAGER, os.environ["BENCH
 def active_mode():
     active = [mode for mode, (_, container) in MODELS.items() if running(container)]
     return active[0] if len(active) == 1 else None
+
+
+def planner_available():
+    return (Path(os.environ["MODEL_DIR"]) / PLANNER_FILENAME).is_file() and \
+        workload_state(PLANNER) != "not created"
+
+
+def configure_planner(enabled):
+    if not enabled:
+        if running(PLANNER):
+            docker("POST", f"/containers/{PLANNER}/stop?t=20")
+        return
+    if not planner_available():
+        raise ValueError("Install the Qwen3 0.6B CPU planner from Task profiles, then enable orchestration")
+    started = False
+    if not running(PLANNER):
+        docker("POST", f"/containers/{PLANNER}/start")
+        started = True
+    try:
+        for _ in range(90):
+            try:
+                request = urllib.request.Request("http://planner:8080/v1/models",
+                    headers={"Authorization": "Bearer " + os.environ["BENCHMARK_API_KEY"]})
+                with urllib.request.urlopen(request, timeout=3) as response:
+                    if any(item.get("id") == "local-planner" for item in json.load(response).get("data", [])):
+                        return
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            time.sleep(2)
+        raise RuntimeError("CPU planner did not become ready within three minutes")
+    except Exception:
+        if started:
+            try:
+                docker("POST", f"/containers/{PLANNER}/stop?t=10")
+            except Exception:
+                pass
+        raise
 
 
 def media_lease(action, job_id):
@@ -511,13 +552,15 @@ class Handler(BaseHTTPRequestHandler):
                         ("Transcription", "Whisper " + str(loaded_profile["asr_model"])
                          if loaded_profile.get("asr_models") and loaded_profile.get("asr_model") else None)]
             assignments = " · ".join(f"{label}: {value}" for label, value in assigned if value)
+            routing_note = ("Automatic chat handoff is on: the CPU planner routes short chat, complex text, and supported media jobs. "
+                            if loaded_profile.get("orchestration_enabled") else
+                            "Clients choose a task endpoint; chat does not automatically delegate. ")
             mismatch = (" The current text workload differs from this profile’s saved text model."
                         if snapshot.get("mode") not in (None, loaded_profile.get("text_mode")) and
                         snapshot.get("state") == "ready" else "")
             profile_banner = (f'<div class="profile-summary"><strong>Loaded task profile: '
                               f'<a href="/profiles">{h(str(loaded_profile.get("name") or loaded_profile.get("id") or "Profile"))}</a></strong>'
-                              f'<span>{h(assignments)}</span><small>Clients choose a task endpoint; chat does not '
-                              f'automatically delegate. Only the text model stays loaded. Image and video jobs '
+                              f'<span>{h(assignments)}</span><small>{h(routing_note)}The selected text model stays loaded alongside the CPU planner when enabled. Image and video jobs '
                               f'temporarily use the GPU, then restore text service.{h(mismatch)}</small></div>')
         else:
             profile_banner = ('<div class="profile-summary"><strong>No task profile loaded</strong>'
@@ -729,7 +772,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send_html(multimodal_profiles.page(rows, active, hardware, CSRF, jobs,
                                                      profile_model_info({mode for row in rows
-                                                                         for mode in row["text_modes"]})))
+                                                                         for mode in row["text_modes"]}),
+                                                     planner_installed=(Path(os.environ["MODEL_DIR"]) / PLANNER_FILENAME).is_file(),
+                                                     planner_state=workload_state(PLANNER)))
             return
         if path.path == "/assets/operation_poll.js":
             try:
@@ -1342,6 +1387,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Select an installed language model")
                 selected["text_mode"] = text_modes[0]
                 selected["prefer_ablit"] = fields.get("prefer_ablit") == ["on"]
+                selected["orchestration_enabled"] = fields.get("orchestration_enabled") == ["on"]
                 if selected["asr_models"]:
                     asr = fields.get("asr_model", [])
                     if len(asr) != 1 or asr[0] not in selected["asr_models"]:
@@ -1382,9 +1428,11 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("Install the required model files before loading this profile")
                     previous = active_mode()
                     old_profile = multimodal_profiles.load(PROFILE_PATH)
+                    old_planner = running(PLANNER) if workload_state(PLANNER) != "not created" else False
                     if previous != selected["text_mode"]:
                         switch(selected["text_mode"])
                     try:
+                        configure_planner(selected["orchestration_enabled"])
                         multimodal_profiles.save(PROFILE_PATH, selected)
                         if selected["custom"]:
                             library["custom"][selected["id"]]["selection"] = multimodal_profiles.selected_choices(selected)
@@ -1392,6 +1440,10 @@ class Handler(BaseHTTPRequestHandler):
                             library["saved"][selected["id"]] = multimodal_profiles.selected_choices(selected)
                         multimodal_profiles.save_library(PROFILE_LIBRARY_PATH, library)
                     except Exception:
+                        try:
+                            configure_planner(old_planner)
+                        except Exception:
+                            pass
                         if previous and previous != selected["text_mode"]:
                             switch(previous)
                         if old_profile:
@@ -1415,6 +1467,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(400, "Select one model and confirm deletion")
                 return
             try:
+                if candidate[0] == "qwen3-06b-planner" and (running(PLANNER) or
+                    (multimodal_profiles.load(PROFILE_PATH) or {}).get("orchestration_enabled")):
+                    raise RuntimeError("Disable orchestration in the active profile before removing the CPU planner")
                 if any((BENCHMARKS.busy, MEDIA_MANAGER.busy, CONTEXT_TUNER.busy,
                         ENGINE_UPDATES.busy, PARALLEL_TUNER.busy)):
                     raise RuntimeError("Finish the active benchmark, download, or tuning operation first")
