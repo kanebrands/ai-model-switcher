@@ -37,7 +37,7 @@ def page(csrf, job_id=None, task="edit"):
                   '<p><label><input type="checkbox" name="private"> Do not retain uploads, prompt, job record, or results. '
                   'Results stay until closed.</label></p>'
                   '<p><button type="submit">Generate image</button></p></form>'
-                  '<p class="note">Requires a Creative studio profile with an installed SDXL-style image checkpoint.</p>'
+                  '<p class="note">Uses the image checkpoint selected in Task profiles. The text model is restored after the image job.</p>'
                   '<p><a href="/profiles">Task profiles</a></p></section>')
     body = ('<section class="card"><div class="eyebrow">PROMPT-GUIDED EDITING</div><h1>Edit an image</h1>'
             '<p>Upload a photo and describe the result you want. Remove a person or object, add a person, '
@@ -66,7 +66,7 @@ def page(csrf, job_id=None, task="edit"):
             '<p><label><input type="checkbox" name="private"> Do not retain uploads, prompt, job record, or results. '
             'Results stay until closed.</label></p>'
             '<p><button type="submit">Edit image</button></p></form>'
-            '<p class="note">Requires a Creative studio profile with an SDXL-style image checkpoint. '
+            '<p class="note">Uses the image and inpainting checkpoints selected in Task profiles. '
             'Automatic removal and masked edits also need an inpainting checkpoint. The first automatic removal '
             'downloads Grounding DINO and SAM into the persistent model cache. Model quality varies; '
             'a dedicated instruction-edit model is better for identity-sensitive changes.</p>'

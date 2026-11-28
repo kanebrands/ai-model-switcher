@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from multimodal_jobs import JobStore, PrivateJobStore, CPU_KINDS, GPU_KINDS
 import multimodal_workers as workers
+from multimodal_task_profile import select_task_models
 
 
 ROOT = os.environ.get("MULTIMODAL_DATA", "/app/data/multimodal")
@@ -144,13 +145,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("private must be true or false")
             if private:
                 request["_private"] = True
-            profile_path = Path(ROOT) / "active_profile.json"
-            profile = json.loads(profile_path.read_text()) if profile_path.is_file() else {}
+            profile = select_task_models(ROOT, os.environ.get("COMFY_MODEL_DIR", "/app/media_models"))
             if kind == "transcription":
                 request.setdefault("model", profile.get("asr_model", "tiny"))
             if kind == "image":
                 if not profile.get("image_checkpoint"):
-                    raise ValueError("Load a Creative studio profile before requesting an image")
+                    raise ValueError("Install an SDXL image checkpoint and select it in Task profiles")
                 request.setdefault("checkpoint", profile.get("image_checkpoint"))
                 has_references = bool(request.get("references")) or request.get("data") is not None
                 request.setdefault("width", None if has_references else 1024)
@@ -158,18 +158,16 @@ class Handler(BaseHTTPRequestHandler):
                 request.setdefault("steps", 20)
                 request.setdefault("reference_strength", 0.55)
             if kind == "image_edit":
-                if not profile.get("image"):
-                    raise ValueError("Load a Creative studio profile before editing an image")
-                checkpoints = Path(os.environ.get("COMFY_MODEL_DIR", "/app/media_models")) / "checkpoints"
-                choices = sorted(path.name for path in checkpoints.glob("*inpaint*.safetensors"))
-                request.setdefault("checkpoint", profile.get("image_edit_checkpoint") or (choices[0] if choices else None))
+                if not profile.get("image_checkpoint"):
+                    raise ValueError("Install an SDXL image checkpoint and select it in Task profiles")
+                request.setdefault("checkpoint", profile.get("image_edit_checkpoint"))
                 request.setdefault("image_checkpoint", profile.get("image_checkpoint"))
                 request.setdefault("mode", "auto")
                 request.setdefault("strength", 0.55)
                 request.setdefault("steps", 22)
             if kind == "video":
-                if not profile.get("video"):
-                    raise ValueError("Load a Video studio profile before requesting a video")
+                if not profile.get("video_model"):
+                    raise ValueError("Install a complete Wan video bundle and select it in Task profiles")
                 request.setdefault("model", profile.get("video_model"))
                 if request["model"] != profile.get("video_model"):
                     raise ValueError("Select the video model in the active profile")

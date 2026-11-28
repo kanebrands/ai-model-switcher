@@ -480,6 +480,7 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - ./gpu_control/multimodal_service.py:/app/multimodal_service.py:ro
+      - ./gpu_control/multimodal_task_profile.py:/app/multimodal_task_profile.py:ro
       - ./gpu_control/multimodal_jobs.py:/app/multimodal_jobs.py:ro
       - ./gpu_control/multimodal_workers.py:/app/multimodal_workers.py:ro
       - ./gpu_control/image_edit.py:/app/image_edit.py:ro

@@ -63,7 +63,7 @@ fi
 if [[ -d "$INSTALL_DIR/gpu_control/assets" && ! -w "$INSTALL_DIR/gpu_control/assets" ]]; then
   sudo chown "$(id -u):$(id -g)" "$INSTALL_DIR/gpu_control/assets"
 fi
-for generated in docker-compose.yml multimodal/Dockerfile gpu_control/server.py gpu_control/benchmarks.py gpu_control/benchmark_views.py gpu_control/operation_poll.js gpu_control/harness_views.py gpu_control/model_catalog.py gpu_control/model_artifacts.py gpu_control/hybrid_memory.py gpu_control/model_views.py gpu_control/catalog_discovery.py gpu_control/engine_updates.py gpu_control/webui_updates.py gpu_control/sharing.py gpu_control/sharing_views.py gpu_control/fairness_gateway.py gpu_control/orchestrator.py gpu_control/gpu_metrics.py gpu_control/parallel_tuning.py gpu_control/install_profile.py gpu_control/install_models.sh gpu_control/context_tuning.py gpu_control/update-engine.sh gpu_control/update-webui.sh gpu_control/tune-parallel.sh gpu_control/tune-context.sh gpu_control/media_catalog.py gpu_control/multimodal_jobs.py gpu_control/multimodal_workers.py gpu_control/multimodal_service.py gpu_control/multimodal_profiles.py gpu_control/image_edit.py gpu_control/comfy_private_nodes.py gpu_control/image_edit_views.py gpu_control/image_edit_poll.js gpu_control/assets/gpu-workstation.webp ai-control.sh start-selected.sh; do
+for generated in docker-compose.yml multimodal/Dockerfile gpu_control/server.py gpu_control/benchmarks.py gpu_control/benchmark_views.py gpu_control/operation_poll.js gpu_control/harness_views.py gpu_control/model_catalog.py gpu_control/model_artifacts.py gpu_control/hybrid_memory.py gpu_control/model_views.py gpu_control/catalog_discovery.py gpu_control/engine_updates.py gpu_control/webui_updates.py gpu_control/sharing.py gpu_control/sharing_views.py gpu_control/fairness_gateway.py gpu_control/orchestrator.py gpu_control/gpu_metrics.py gpu_control/parallel_tuning.py gpu_control/install_profile.py gpu_control/install_models.sh gpu_control/context_tuning.py gpu_control/update-engine.sh gpu_control/update-webui.sh gpu_control/tune-parallel.sh gpu_control/tune-context.sh gpu_control/media_catalog.py gpu_control/multimodal_jobs.py gpu_control/multimodal_workers.py gpu_control/multimodal_service.py gpu_control/multimodal_task_profile.py gpu_control/multimodal_profiles.py gpu_control/image_edit.py gpu_control/comfy_private_nodes.py gpu_control/image_edit_views.py gpu_control/image_edit_poll.js gpu_control/assets/gpu-workstation.webp ai-control.sh start-selected.sh; do
   if [[ -e "$INSTALL_DIR/$generated" && ! -w "$INSTALL_DIR/$generated" ]]; then
     sudo chown "$(id -u):$(id -g)" "$INSTALL_DIR/$generated"
   fi
@@ -633,6 +633,7 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - ./gpu_control/multimodal_service.py:/app/multimodal_service.py:ro
+      - ./gpu_control/multimodal_task_profile.py:/app/multimodal_task_profile.py:ro
       - ./gpu_control/multimodal_jobs.py:/app/multimodal_jobs.py:ro
       - ./gpu_control/multimodal_workers.py:/app/multimodal_workers.py:ro
       - ./gpu_control/image_edit.py:/app/image_edit.py:ro
@@ -8566,6 +8567,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from multimodal_jobs import JobStore, PrivateJobStore, CPU_KINDS, GPU_KINDS
 import multimodal_workers as workers
+from multimodal_task_profile import select_task_models
 
 
 ROOT = os.environ.get("MULTIMODAL_DATA", "/app/data/multimodal")
@@ -8696,13 +8698,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("private must be true or false")
             if private:
                 request["_private"] = True
-            profile_path = Path(ROOT) / "active_profile.json"
-            profile = json.loads(profile_path.read_text()) if profile_path.is_file() else {}
+            profile = select_task_models(ROOT, os.environ.get("COMFY_MODEL_DIR", "/app/media_models"))
             if kind == "transcription":
                 request.setdefault("model", profile.get("asr_model", "tiny"))
             if kind == "image":
                 if not profile.get("image_checkpoint"):
-                    raise ValueError("Load a Creative studio profile before requesting an image")
+                    raise ValueError("Install an SDXL image checkpoint and select it in Task profiles")
                 request.setdefault("checkpoint", profile.get("image_checkpoint"))
                 has_references = bool(request.get("references")) or request.get("data") is not None
                 request.setdefault("width", None if has_references else 1024)
@@ -8710,18 +8711,16 @@ class Handler(BaseHTTPRequestHandler):
                 request.setdefault("steps", 20)
                 request.setdefault("reference_strength", 0.55)
             if kind == "image_edit":
-                if not profile.get("image"):
-                    raise ValueError("Load a Creative studio profile before editing an image")
-                checkpoints = Path(os.environ.get("COMFY_MODEL_DIR", "/app/media_models")) / "checkpoints"
-                choices = sorted(path.name for path in checkpoints.glob("*inpaint*.safetensors"))
-                request.setdefault("checkpoint", profile.get("image_edit_checkpoint") or (choices[0] if choices else None))
+                if not profile.get("image_checkpoint"):
+                    raise ValueError("Install an SDXL image checkpoint and select it in Task profiles")
+                request.setdefault("checkpoint", profile.get("image_edit_checkpoint"))
                 request.setdefault("image_checkpoint", profile.get("image_checkpoint"))
                 request.setdefault("mode", "auto")
                 request.setdefault("strength", 0.55)
                 request.setdefault("steps", 22)
             if kind == "video":
-                if not profile.get("video"):
-                    raise ValueError("Load a Video studio profile before requesting a video")
+                if not profile.get("video_model"):
+                    raise ValueError("Install a complete Wan video bundle and select it in Task profiles")
                 request.setdefault("model", profile.get("video_model"))
                 if request["model"] != profile.get("video_model"):
                     raise ValueError("Select the video model in the active profile")
@@ -8851,6 +8850,65 @@ if __name__ == "__main__":
     ThreadingHTTPServer(("0.0.0.0", 8003), Handler).serve_forever()
 MULTIMODAL_SERVICE
 
+cat > "$INSTALL_DIR/gpu_control/multimodal_task_profile.py" <<'MULTIMODAL_TASK_PROFILE'
+"""Resolve task workers from one active profile, with saved recipe fallback."""
+import json
+from pathlib import Path
+
+
+def _read(path):
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _installed(folder, name):
+    return (isinstance(name, str) and Path(name).name == name and
+            name.endswith(".safetensors") and (folder / name).is_file())
+
+
+def _choice(folder, names, predicate=lambda name: True):
+    for name in names:
+        if _installed(folder, name) and predicate(name):
+            return name
+    return None
+
+
+def select_task_models(data_root, media_root):
+    """Keep text profile active; select installed models for its task workers."""
+    data_root, media_root = Path(data_root), Path(media_root)
+    active = _read(data_root / "active_profile.json")
+    saved = _read(data_root / "profile_library.json").get("saved", {})
+    if not isinstance(saved, dict):
+        saved = {}
+    creative = saved.get("creative") if isinstance(saved.get("creative"), dict) else {}
+    video = saved.get("video") if isinstance(saved.get("video"), dict) else {}
+    documents = saved.get("documents") if isinstance(saved.get("documents"), dict) else {}
+    audio = saved.get("audio") if isinstance(saved.get("audio"), dict) else {}
+    checkpoints = media_root / "checkpoints"
+    diffusion = media_root / "diffusion_models"
+    base = _choice(checkpoints, (active.get("image_checkpoint"), creative.get("image_checkpoint"),
+                                 *sorted(path.name for path in checkpoints.glob("*.safetensors"))),
+                   lambda name: "inpaint" not in name.lower() and
+                   ("xl" in name.lower() or "sdxl" in name.lower()))
+    inpaint = _choice(checkpoints, (active.get("image_edit_checkpoint"), creative.get("image_edit_checkpoint"),
+                                    *sorted(path.name for path in checkpoints.glob("*inpaint*.safetensors"))),
+                      lambda name: "inpaint" in name.lower())
+    complete_video = all((media_root / item).is_file() for item in
+                         ("text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "vae/wan_2.1_vae.safetensors"))
+    video_model = (_choice(diffusion, (active.get("video_model"), video.get("video_model"),
+                                      *sorted(path.name for path in diffusion.glob("wan2.1_t2v_*.safetensors"))),
+                           lambda name: name.lower().startswith("wan2.1_t2v_")) if complete_video else None)
+    asr_choices = ((active.get("asr_model"), documents.get("asr_model"), audio.get("asr_model"), "tiny")
+                   if active.get("asr_models") else
+                   (documents.get("asr_model"), audio.get("asr_model"), active.get("asr_model"), "tiny"))
+    asr_model = next((name for name in asr_choices if name in ("tiny", "base", "small")), "tiny")
+    return {"image_checkpoint": base, "image_edit_checkpoint": inpaint,
+            "video_model": video_model, "asr_model": asr_model}
+MULTIMODAL_TASK_PROFILE
+
 cat > "$INSTALL_DIR/gpu_control/multimodal_profiles.py" <<'MULTIMODAL_PROFILES'
 """Hardware-aware task recipes that preserve the stable text-model API ID."""
 import html
@@ -8862,7 +8920,7 @@ from benchmark_views import shell
 
 
 RECIPES = (
-    ("general", "General assistant", "Chat and document analysis", "base"),
+    ("general", "General assistant", "Chat, coding, documents, audio, images, and video when installed", "base"),
     ("documents", "Document desk", "PDF extraction, OCR, and spoken transcription", "small"),
     ("code", "Code desk", "Code generation and repository work", "tiny"),
     ("creative", "Creative studio", "Text assistance and queued ComfyUI images", "base"),
@@ -8891,25 +8949,24 @@ def recommend(hardware, modes, media_ready, worker_enabled, checkpoints=(), curr
     video_choices = list(video_bundles)
     rows = []
     for ident, label, use, asr in RECIPES:
-        video = bool(worker_enabled and media_ready and video_choices and ident == "video")
-        image = bool(worker_enabled and media_ready and (image_checkpoints or edit_choices)
-                     and ident == "creative")
+        video = bool(worker_enabled and media_ready and video_choices)
+        image = bool(worker_enabled and media_ready and image_checkpoints)
         available = bool((worker_enabled or ident in ("general", "code")) and (ident not in ("creative", "video") or
                                              (image if ident == "creative" else video)))
         rows.append({"id": ident, "name": label, "use": use, "text_mode": chosen,
                      "text_modes": sorted(modes),
                      "orchestration_enabled": False,
                      "asr_model": asr if ident in ("documents", "audio") else "tiny",
-                     "asr_models": ["tiny", "base", "small"] if ident in ("documents", "audio") else [],
+                     "asr_models": ["tiny", "base", "small"] if worker_enabled else [],
                      "prefer_ablit": False,
                      "pdf": worker_enabled, "ocr": worker_enabled, "audio": worker_enabled,
                      "image": image, "video": video,
                      "video_model": video_choices[0] if video else None,
-                     "video_models": video_choices if ident == "video" else [],
-                     "image_checkpoint": image_checkpoints[0] if image_checkpoints and ident == "creative" else None,
-                     "image_edit_checkpoint": edit_choices[0] if edit_choices and ident == "creative" else None,
-                     "image_edit_checkpoints": edit_choices if ident == "creative" else [],
-                     "checkpoints": list(image_checkpoints) if ident == "creative" else [],
+                     "video_models": video_choices,
+                     "image_checkpoint": image_checkpoints[0] if image else None,
+                     "image_edit_checkpoint": edit_choices[0] if image and edit_choices else None,
+                     "image_edit_checkpoints": edit_choices if image else [],
+                     "checkpoints": list(image_checkpoints) if image else [],
                      "available": available,
                      "reason": ("Ready to configure" if available else
                                 "Enable multimodal workers in the installer" if not worker_enabled else
@@ -9095,7 +9152,10 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
             f'{esc(hardware.get("ram_gib"))} GiB RAM. Profiles choose installed models and worker settings; '
             'they do not download a language or image model.</p><p>Clients continue using the same '
             'OpenAI compatible base URL and <code>local-llm-api</code> for text. '
-            'Document, audio, and image tasks use dedicated paths at that base URL.</p>'
+            'Each profile can assign installed image, video, and transcription models; the selected language model '
+            'handles chat, coding, and document analysis. Image and video jobs automatically load ComfyUI on the GPU '
+            'and restore the language model afterward. Document, audio, image, and video tasks also have dedicated '
+            'paths at the same API base URL.</p>'
             f'<p>CPU planner: <strong>{esc(planner_state)}</strong>. Enable automatic handoff on a profile and '
             'press <strong>Load profile</strong>. The planner handles short chat, the selected language model '
             'handles complex text, and supported media requests queue a worker job. Quick PDF/OCR/transcription '
@@ -9587,7 +9647,7 @@ def page(csrf, job_id=None, task="edit"):
                   '<p><label><input type="checkbox" name="private"> Do not retain uploads, prompt, job record, or results. '
                   'Results stay until closed.</label></p>'
                   '<p><button type="submit">Generate image</button></p></form>'
-                  '<p class="note">Requires a Creative studio profile with an installed SDXL-style image checkpoint.</p>'
+                  '<p class="note">Uses the image checkpoint selected in Task profiles. The text model is restored after the image job.</p>'
                   '<p><a href="/profiles">Task profiles</a></p></section>')
     body = ('<section class="card"><div class="eyebrow">PROMPT-GUIDED EDITING</div><h1>Edit an image</h1>'
             '<p>Upload a photo and describe the result you want. Remove a person or object, add a person, '
@@ -9616,7 +9676,7 @@ def page(csrf, job_id=None, task="edit"):
             '<p><label><input type="checkbox" name="private"> Do not retain uploads, prompt, job record, or results. '
             'Results stay until closed.</label></p>'
             '<p><button type="submit">Edit image</button></p></form>'
-            '<p class="note">Requires a Creative studio profile with an SDXL-style image checkpoint. '
+            '<p class="note">Uses the image and inpainting checkpoints selected in Task profiles. '
             'Automatic removal and masked edits also need an inpainting checkpoint. The first automatic removal '
             'downloads Grounding DINO and SAM into the persistent model cache. Model quality varies; '
             'a dedicated instruction-edit model is better for identity-sensitive changes.</p>'

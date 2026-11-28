@@ -1,5 +1,6 @@
 """Queue recovery, ownership, and hardware-based task recipes."""
 import tempfile
+import json
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -7,6 +8,7 @@ import os
 
 from multimodal_jobs import JobStore, CPU_KINDS, GPU_KINDS
 from multimodal_profiles import recommend, save, load, load_library, save_library, profile_rows, text_fit, page
+from multimodal_task_profile import select_task_models
 from multimodal_workers import wan21_workflow, video, render_workflow
 with patch.dict(os.environ, {"BENCHMARK_API_KEY": "multimodal-test-key"}):
     from fairness_gateway import is_media_route
@@ -60,10 +62,41 @@ class MultimodalTests(unittest.TestCase):
         self.assertTrue(creative["available"])
         self.assertEqual(creative["text_mode"], "qwen4b")
         self.assertEqual(creative["image_checkpoint"], "sd_xl_base_1.0.safetensors")
+        general = next(row for row in gpu if row["id"] == "general")
+        self.assertTrue(general["image"])
+        self.assertEqual(general["image_checkpoint"], "sd_xl_base_1.0.safetensors")
+        self.assertEqual(general["asr_models"], ["tiny", "base", "small"])
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "active.json"
             save(target, creative)
             self.assertEqual(load(target)["id"], "creative")
+
+    def test_general_profile_uses_saved_worker_models_without_changing_text(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            data, media = root / "data", root / "models"
+            data.mkdir()
+            for sub in ("checkpoints", "diffusion_models", "text_encoders", "vae"):
+                (media / sub).mkdir(parents=True)
+            for name in ("studioSDXL.safetensors", "otherSDXL.safetensors", "example-inpainting.safetensors"):
+                (media / "checkpoints" / name).touch()
+            (media / "diffusion_models" / "wan2.1_t2v_1.3B_fp16.safetensors").touch()
+            (media / "text_encoders" / "umt5_xxl_fp8_e4m3fn_scaled.safetensors").touch()
+            (media / "vae" / "wan_2.1_vae.safetensors").touch()
+            (data / "active_profile.json").write_text('{"id":"general","text_mode":"deepseek","image":false}')
+            (data / "profile_library.json").write_text(json.dumps({"saved": {
+                "creative": {"image_checkpoint": "studioSDXL.safetensors",
+                             "image_edit_checkpoint": "example-inpainting.safetensors"},
+                "video": {"video_model": "wan2.1_t2v_1.3B_fp16.safetensors"},
+                "documents": {"asr_model": "small"}}}))
+            selected = select_task_models(data, media)
+            self.assertEqual(selected["image_checkpoint"], "studioSDXL.safetensors")
+            self.assertEqual(selected["image_edit_checkpoint"], "example-inpainting.safetensors")
+            self.assertEqual(selected["video_model"], "wan2.1_t2v_1.3B_fp16.safetensors")
+            self.assertEqual(selected["asr_model"], "small")
+            (data / "active_profile.json").write_text('{"id":"general","text_mode":"deepseek",'
+                                                       '"image_checkpoint":"otherSDXL.safetensors"}')
+            self.assertEqual(select_task_models(data, media)["image_checkpoint"], "otherSDXL.safetensors")
 
     def test_profile_library_keeps_task_specific_model_choices(self):
         rows = recommend({"ram_gib": 128, "vram_mib": 24576}, ["cpu-4b", "hf-coder"],

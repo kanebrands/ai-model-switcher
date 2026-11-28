@@ -8,7 +8,7 @@ from benchmark_views import shell
 
 
 RECIPES = (
-    ("general", "General assistant", "Chat and document analysis", "base"),
+    ("general", "General assistant", "Chat, coding, documents, audio, images, and video when installed", "base"),
     ("documents", "Document desk", "PDF extraction, OCR, and spoken transcription", "small"),
     ("code", "Code desk", "Code generation and repository work", "tiny"),
     ("creative", "Creative studio", "Text assistance and queued ComfyUI images", "base"),
@@ -37,25 +37,24 @@ def recommend(hardware, modes, media_ready, worker_enabled, checkpoints=(), curr
     video_choices = list(video_bundles)
     rows = []
     for ident, label, use, asr in RECIPES:
-        video = bool(worker_enabled and media_ready and video_choices and ident == "video")
-        image = bool(worker_enabled and media_ready and (image_checkpoints or edit_choices)
-                     and ident == "creative")
+        video = bool(worker_enabled and media_ready and video_choices)
+        image = bool(worker_enabled and media_ready and image_checkpoints)
         available = bool((worker_enabled or ident in ("general", "code")) and (ident not in ("creative", "video") or
                                              (image if ident == "creative" else video)))
         rows.append({"id": ident, "name": label, "use": use, "text_mode": chosen,
                      "text_modes": sorted(modes),
                      "orchestration_enabled": False,
                      "asr_model": asr if ident in ("documents", "audio") else "tiny",
-                     "asr_models": ["tiny", "base", "small"] if ident in ("documents", "audio") else [],
+                     "asr_models": ["tiny", "base", "small"] if worker_enabled else [],
                      "prefer_ablit": False,
                      "pdf": worker_enabled, "ocr": worker_enabled, "audio": worker_enabled,
                      "image": image, "video": video,
                      "video_model": video_choices[0] if video else None,
-                     "video_models": video_choices if ident == "video" else [],
-                     "image_checkpoint": image_checkpoints[0] if image_checkpoints and ident == "creative" else None,
-                     "image_edit_checkpoint": edit_choices[0] if edit_choices and ident == "creative" else None,
-                     "image_edit_checkpoints": edit_choices if ident == "creative" else [],
-                     "checkpoints": list(image_checkpoints) if ident == "creative" else [],
+                     "video_models": video_choices,
+                     "image_checkpoint": image_checkpoints[0] if image else None,
+                     "image_edit_checkpoint": edit_choices[0] if image and edit_choices else None,
+                     "image_edit_checkpoints": edit_choices if image else [],
+                     "checkpoints": list(image_checkpoints) if image else [],
                      "available": available,
                      "reason": ("Ready to configure" if available else
                                 "Enable multimodal workers in the installer" if not worker_enabled else
@@ -241,7 +240,10 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
             f'{esc(hardware.get("ram_gib"))} GiB RAM. Profiles choose installed models and worker settings; '
             'they do not download a language or image model.</p><p>Clients continue using the same '
             'OpenAI compatible base URL and <code>local-llm-api</code> for text. '
-            'Document, audio, and image tasks use dedicated paths at that base URL.</p>'
+            'Each profile can assign installed image, video, and transcription models; the selected language model '
+            'handles chat, coding, and document analysis. Image and video jobs automatically load ComfyUI on the GPU '
+            'and restore the language model afterward. Document, audio, image, and video tasks also have dedicated '
+            'paths at the same API base URL.</p>'
             f'<p>CPU planner: <strong>{esc(planner_state)}</strong>. Enable automatic handoff on a profile and '
             'press <strong>Load profile</strong>. The planner handles short chat, the selected language model '
             'handles complex text, and supported media requests queue a worker job. Quick PDF/OCR/transcription '
