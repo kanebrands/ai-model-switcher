@@ -163,8 +163,9 @@ class Handler(BaseHTTPRequestHandler):
                 checkpoints = Path(os.environ.get("COMFY_MODEL_DIR", "/app/media_models")) / "checkpoints"
                 choices = sorted(path.name for path in checkpoints.glob("*inpaint*.safetensors"))
                 request.setdefault("checkpoint", profile.get("image_edit_checkpoint") or (choices[0] if choices else None))
-                if request["checkpoint"] not in choices:
-                    raise ValueError("Install and select an inpainting checkpoint in ComfyUI")
+                request.setdefault("image_checkpoint", profile.get("image_checkpoint"))
+                request.setdefault("mode", "auto")
+                request.setdefault("strength", 0.55)
                 request.setdefault("steps", 22)
             if kind == "video":
                 if not profile.get("video"):
@@ -179,7 +180,10 @@ class Handler(BaseHTTPRequestHandler):
                 request.setdefault("steps", 30)
             data = request.pop("data", None)
             references = request.pop("references", None)
+            mask = request.pop("mask", None)
             if kind == "image":
+                if mask is not None:
+                    raise ValueError("Image generation does not accept an edit mask")
                 if data is not None and references is not None:
                     raise ValueError("Use data or references, not both")
                 if data is not None:
@@ -205,6 +209,8 @@ class Handler(BaseHTTPRequestHandler):
                             bundle.writestr(f"reference-{index}.bin", raw)
                 payload = archive.getvalue()
             elif kind in {"pdf", "ocr", "transcription", "image_edit"}:
+                if references is not None:
+                    raise ValueError("This task does not accept reference images")
                 if not isinstance(data, str):
                     raise ValueError("Base64 data field is required")
                 payload = base64.b64decode(data, validate=True)
@@ -212,9 +218,23 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Input must be 1–16 MiB")
                 if kind == "pdf" and not payload.startswith(b"%PDF-"):
                     raise ValueError("Input is not a PDF")
+                if kind == "image_edit" and mask is not None:
+                    if not isinstance(mask, str):
+                        raise ValueError("Mask must be a base64 PNG")
+                    mask_data = base64.b64decode(mask, validate=True)
+                    if not 1 <= len(mask_data) <= 8 * 1024 * 1024 or len(payload) + len(mask_data) > 16 * 1024 * 1024:
+                        raise ValueError("Image and mask must total no more than 16 MiB")
+                    archive = io.BytesIO()
+                    with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+                        bundle.writestr("source.bin", payload)
+                        bundle.writestr("mask.bin", mask_data)
+                    payload = archive.getvalue()
+                    request["_has_mask"] = True
+                elif mask is not None:
+                    raise ValueError("Only image editing accepts a mask")
             else:
                 payload = b""
-                if data is not None or references is not None:
+                if data is not None or references is not None or mask is not None:
                     raise ValueError("This task does not accept uploaded data")
             job = (PRIVATE_STORE if private else STORE).submit(owner, kind, request, payload)
         except (ValueError, binascii.Error, UnicodeDecodeError) as exc:

@@ -1427,6 +1427,29 @@ class Handler(BaseHTTPRequestHandler):
         model_labels = {**{key: value for key, value in BUILTIN_LABELS.items()
                            if available_builtin(key)},
                         **{"hf-" + item["candidate_id"]: model_display_name(item) + " (Hugging Face; API " + item["alias"] + ")" for item in managed}}
+        try:
+            loaded_profile = multimodal_profiles.load(PROFILE_PATH)
+        except (OSError, ValueError, TypeError):
+            loaded_profile = None
+        if loaded_profile:
+            assigned = [("Text", model_labels.get(loaded_profile.get("text_mode"), loaded_profile.get("text_mode"))),
+                        ("Image", loaded_profile.get("image_checkpoint") if loaded_profile.get("image") else None),
+                        ("Inpainting", loaded_profile.get("image_edit_checkpoint") if loaded_profile.get("image") else None),
+                        ("Video", loaded_profile.get("video_model") if loaded_profile.get("video") else None),
+                        ("Transcription", "Whisper " + str(loaded_profile["asr_model"])
+                         if loaded_profile.get("asr_models") and loaded_profile.get("asr_model") else None)]
+            assignments = " · ".join(f"{label}: {value}" for label, value in assigned if value)
+            mismatch = (" The current text workload differs from this profile’s saved text model."
+                        if snapshot.get("mode") not in (None, loaded_profile.get("text_mode")) and
+                        snapshot.get("state") == "ready" else "")
+            profile_banner = (f'<div class="profile-summary"><strong>Loaded task profile: '
+                              f'<a href="/profiles">{h(str(loaded_profile.get("name") or loaded_profile.get("id") or "Profile"))}</a></strong>'
+                              f'<span>{h(assignments)}</span><small>Clients choose a task endpoint; chat does not '
+                              f'automatically delegate. Only the text model stays loaded. Image and video jobs '
+                              f'temporarily use the GPU, then restore text service.{h(mismatch)}</small></div>')
+        else:
+            profile_banner = ('<div class="profile-summary"><strong>No task profile loaded</strong>'
+                              '<span><a href="/profiles">Choose a profile</a> to assign models for text, image, video, and audio tasks.</span></div>')
         model_options = "".join(
             f'<option value="{h(which)}" {"selected" if contexts.get(which, {}).get("running") else ""}>'
             f'{h(label)} · {h(context_text(which))}</option>'
@@ -1523,10 +1546,11 @@ class Handler(BaseHTTPRequestHandler):
         home_style += ".gpu-frame{width:100%;height:345px;border:0;background:#17262a}.gpu-note{font-size:.9rem;color:#b6c6c4}.all-key-usage{margin-top:1.5rem;padding-top:1.2rem;border-top:1px solid #365056}@media(max-width:740px){.gpu-frame{height:440px}}"
         home_style += ".active-caption{font-size:.83rem;font-weight:750;color:#d4e3db}.active-badge:not(.is-ready){background:#443926;border-color:#987445;color:#ffe1ad}.active-badge:not(.is-ready):before{background:#f0b967;box-shadow:0 0 0 3px #f0b96726}.active-badge.is-failed{background:#492a2a;border-color:#a85b55;color:#ffcbc5}.active-badge.is-failed:before{background:#f28b83}.active-detail{margin:.45rem 0;color:#d5e0db}.api-connection{display:flex;gap:.75rem 1.2rem;flex-wrap:wrap;align-items:end;margin-top:.7rem}.api-connection label{display:grid;gap:.2rem;color:#cad9d5;font-size:.82rem}.api-connection input{width:min(100%,22rem);font-family:ui-monospace,SFMono-Regular,monospace;font-size:.88rem}.api-connection .api-base{width:min(100%,28rem)}.api-note{font-size:.84rem;color:#c4d5d0;margin:.45rem 0 0}"
         home_style += ".api-connection{display:grid;grid-template-columns:minmax(0,12rem) minmax(0,1fr);gap:1rem;align-items:start}.api-connection label{min-width:0;margin:0}.api-connection input[type=text]{width:100%;max-width:none}.api-port{display:block;color:#e8ba78;font-size:.78rem;font-weight:700}@media(max-width:680px){.api-connection{grid-template-columns:1fr}}"
+        home_style += ".profile-summary{display:grid;gap:.2rem;margin:.8rem 0;padding:.7rem .9rem;border:1px solid #466066;border-radius:.6rem;background:#102024c9;color:#dce9e4}.profile-summary span{font-size:.88rem;overflow-wrap:anywhere}.profile-summary small{color:#b6c9c3;font-size:.78rem}"
         page = f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AI Model Switcher</title><style>{benchmark_views.STYLE}{home_style}{sharing_views.USAGE_STYLE}</style>
 <main><nav aria-label="Main navigation"><a href="/">AI Model Switcher</a><a href="/models">Find models</a><a href="/benchmarks">Benchmarks</a><a href="/profiles">Task profiles</a><a href="/image-edit">Image editor</a><a href="/sharing">Client sharing</a><a href="/harnesses">Coding harnesses</a></nav>
-<header class="hero"><div class="hero-copy"><div class="eyebrow">Local AI / Control desk</div><h1>AI Model Switcher</h1><p>Manage local workloads and model context from one place.</p><div class="active-line"><span class="active-caption">Active workload</span><span class="active-badge {'is-ready' if snapshot['state'] == 'ready' else 'is-failed' if snapshot['state'] == 'failed' else ''}" data-workload-badge>{h(badge_label)}</span><strong data-workload-label>{h(mode)}</strong></div><p class="active-detail" role="status" data-workload-detail>{h(snapshot['detail'])}</p><div class="api-connection"><label>Stable API model ID<input type="text" readonly value="local-llm-api" data-copy-field aria-label="Copyable stable API model ID"></label><label>OpenAI API base URL<input type="text" class="api-base" readonly value="{h(PUBLIC_API_URL)}" data-copy-field aria-label="Copyable OpenAI API base URL">{api_port_note}</label></div><p class="api-note">Use <code>local-llm-api</code> as the model in your harness to reach the currently loaded language model. Wait for “Ready to use” before sending requests.</p></div></header>
+<header class="hero"><div class="hero-copy"><div class="eyebrow">Local AI / Control desk</div><h1>AI Model Switcher</h1><p>Manage local workloads and model context from one place.</p><div class="active-line"><span class="active-caption">Active workload</span><span class="active-badge {'is-ready' if snapshot['state'] == 'ready' else 'is-failed' if snapshot['state'] == 'failed' else ''}" data-workload-badge>{h(badge_label)}</span><strong data-workload-label>{h(mode)}</strong></div><p class="active-detail" role="status" data-workload-detail>{h(snapshot['detail'])}</p>{profile_banner}<div class="api-connection"><label>Stable API model ID<input type="text" readonly value="local-llm-api" data-copy-field aria-label="Copyable stable API model ID"></label><label>OpenAI API base URL<input type="text" class="api-base" readonly value="{h(PUBLIC_API_URL)}" data-copy-field aria-label="Copyable OpenAI API base URL">{api_port_note}</label></div><p class="api-note">Use <code>local-llm-api</code> as the model in your harness to reach the currently loaded language model. Wait for “Ready to use” before sending requests.</p></div></header>
 <script src="/assets/operation_poll.js?v=workload-status-1" defer></script>
 {'<p class="message" role="status" data-operation-monitor="/operations/status?scope=home">Checking operation status…</p>' if context_status['busy'] or webui_status['checking'] or webui_status['busy'] else ''}
 {webui_card}
@@ -1957,7 +1981,7 @@ class Handler(BaseHTTPRequestHandler):
         fields = {}
         for part in document.iter_parts():
             name = part.get_param("name", header="content-disposition")
-            if name not in ("token", "prompt", "image", "private") or name in fields:
+            if name not in ("token", "prompt", "image", "mask", "mode", "strength", "private") or name in fields:
                 self.send_error(400, "Invalid upload form fields")
                 return
             fields[name] = part.get_payload(decode=True)
@@ -1965,20 +1989,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(403, "Invalid request")
             return
         image_data = fields.get("image", b"")
+        mask_data = fields.get("mask", b"")
         try:
             prompt = fields.get("prompt", b"").decode("utf-8")
+            mode = fields.get("mode", b"auto").decode("ascii")
+            strength = fields.get("strength", b"0.55").decode("ascii")
         except UnicodeDecodeError:
             self.send_error(400, "Instruction must be UTF-8 text")
             return
-        if not 1 <= len(image_data) <= 16 * 1024 * 1024 or not 1 <= len(prompt) <= 1000:
-            self.send_error(400, "Choose an image up to 16 MiB and a short instruction")
+        if not 1 <= len(image_data) <= 16 * 1024 * 1024 or not 1 <= len(prompt) <= 1000 or \
+                len(mask_data) > 8 * 1024 * 1024 or len(image_data) + len(mask_data) > 16 * 1024 * 1024 or \
+                mode not in ("auto", "whole", "masked", "remove") or strength not in ("0.35", "0.55", "0.75"):
+            self.send_error(400, "Choose an image, a short instruction, and valid edit settings")
             return
         if fields.get("private") not in (None, b"on"):
             self.send_error(400, "Invalid privacy setting")
             return
         private = fields.get("private") == b"on"
-        payload = json.dumps({"data": base64.b64encode(image_data).decode(), "prompt": prompt,
-                              "private": private}).encode()
+        request_body = {"data": base64.b64encode(image_data).decode(), "prompt": prompt,
+                        "mode": mode, "strength": float(strength), "private": private}
+        if mask_data:
+            request_body["mask"] = base64.b64encode(mask_data).decode()
+        payload = json.dumps(request_body).encode()
         request = urllib.request.Request("http://multimodal:8003/v1/images/edits", data=payload,
                                          headers={"Content-Type": "application/json",
                                                   "X-Internal-Token": os.environ["BENCHMARK_API_KEY"],
@@ -3183,7 +3215,7 @@ def shell(title, body, refresh=False, wide=False, monitor_url=None):
                    "Find models sized for the hardware in this system." if title == "Hugging Face model recommendations" else
                    "The switcher could not complete this request." if title == "Request failed" else
                    "Configure task workers and review queued jobs for this system." if title == "Multimodal profiles" else
-                   "Remove named objects from photos with a queued inpainting workflow." if title == "Image editor" else
+                   "Generate images and make prompt-guided edits to uploaded photos." if title == "Image editor" else
                    "Compare coding agents and connect them to your local API." if title == "Coding harnesses" else
                    "Inspect this model's recorded runs and system details.")
     display_title = "Find models" if title == "Hugging Face model recommendations" else title
@@ -8318,8 +8350,9 @@ class Handler(BaseHTTPRequestHandler):
                 checkpoints = Path(os.environ.get("COMFY_MODEL_DIR", "/app/media_models")) / "checkpoints"
                 choices = sorted(path.name for path in checkpoints.glob("*inpaint*.safetensors"))
                 request.setdefault("checkpoint", profile.get("image_edit_checkpoint") or (choices[0] if choices else None))
-                if request["checkpoint"] not in choices:
-                    raise ValueError("Install and select an inpainting checkpoint in ComfyUI")
+                request.setdefault("image_checkpoint", profile.get("image_checkpoint"))
+                request.setdefault("mode", "auto")
+                request.setdefault("strength", 0.55)
                 request.setdefault("steps", 22)
             if kind == "video":
                 if not profile.get("video"):
@@ -8334,7 +8367,10 @@ class Handler(BaseHTTPRequestHandler):
                 request.setdefault("steps", 30)
             data = request.pop("data", None)
             references = request.pop("references", None)
+            mask = request.pop("mask", None)
             if kind == "image":
+                if mask is not None:
+                    raise ValueError("Image generation does not accept an edit mask")
                 if data is not None and references is not None:
                     raise ValueError("Use data or references, not both")
                 if data is not None:
@@ -8360,6 +8396,8 @@ class Handler(BaseHTTPRequestHandler):
                             bundle.writestr(f"reference-{index}.bin", raw)
                 payload = archive.getvalue()
             elif kind in {"pdf", "ocr", "transcription", "image_edit"}:
+                if references is not None:
+                    raise ValueError("This task does not accept reference images")
                 if not isinstance(data, str):
                     raise ValueError("Base64 data field is required")
                 payload = base64.b64decode(data, validate=True)
@@ -8367,9 +8405,23 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Input must be 1–16 MiB")
                 if kind == "pdf" and not payload.startswith(b"%PDF-"):
                     raise ValueError("Input is not a PDF")
+                if kind == "image_edit" and mask is not None:
+                    if not isinstance(mask, str):
+                        raise ValueError("Mask must be a base64 PNG")
+                    mask_data = base64.b64decode(mask, validate=True)
+                    if not 1 <= len(mask_data) <= 8 * 1024 * 1024 or len(payload) + len(mask_data) > 16 * 1024 * 1024:
+                        raise ValueError("Image and mask must total no more than 16 MiB")
+                    archive = io.BytesIO()
+                    with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+                        bundle.writestr("source.bin", payload)
+                        bundle.writestr("mask.bin", mask_data)
+                    payload = archive.getvalue()
+                    request["_has_mask"] = True
+                elif mask is not None:
+                    raise ValueError("Only image editing accepts a mask")
             else:
                 payload = b""
-                if data is not None or references is not None:
+                if data is not None or references is not None or mask is not None:
                     raise ValueError("This task does not accept uploaded data")
             job = (PRIVATE_STORE if private else STORE).submit(owner, kind, request, payload)
         except (ValueError, binascii.Error, UnicodeDecodeError) as exc:
@@ -8681,7 +8733,7 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None):
 MULTIMODAL_PROFILES
 
 cat > "$INSTALL_DIR/gpu_control/image_edit.py" <<'IMAGE_EDIT_WORKER'
-"""Grounded object removal: detect, segment, inpaint, and composite."""
+"""Prompt-guided image edits: whole image, masked region, or grounded removal."""
 import gc
 import base64
 from io import BytesIO
@@ -8712,9 +8764,31 @@ def target_from_prompt(prompt, explicit=None):
         raise ValueError("Object name must be text")
     target = re.sub(r"\b(?:please|in the background|in the foreground)\b", "", target.lower()).strip(" ,.")
     target = target.replace("trashcan", "trash can")
+    if target in ("people", "persons"):
+        target = "person"
     if not 2 <= len(target) <= 80 or not re.fullmatch(r"[a-z0-9][a-z0-9 '-]*", target):
         raise ValueError("Choose one object name of 2–80 characters")
     return target
+
+
+def choose_edit_mode(prompt, mode="auto", has_mask=False, explicit_target=None):
+    if mode not in ("auto", "whole", "masked", "remove"):
+        raise ValueError("Choose automatic, whole image, masked region, or subject removal")
+    if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 1000:
+        raise ValueError("Describe the edit in a short prompt")
+    if has_mask:
+        if mode in ("whole", "remove"):
+            raise ValueError("A mask requires automatic or masked-region mode")
+        return "masked"
+    if mode == "masked":
+        raise ValueError("Upload a black-and-white PNG mask for the region to edit")
+    if mode == "auto":
+        try:
+            target_from_prompt(prompt, explicit_target)
+        except ValueError:
+            return "whole"
+        return "remove"
+    return mode
 
 
 def select_box(boxes, scores, minimum=0.22):
@@ -8736,6 +8810,28 @@ def _open_image(payload):
         if opened.width * opened.height > MAX_PIXELS or min(opened.size) < 256:
             raise ValueError("Image must be at least 256 px per side and at most 20 megapixels")
         return ImageOps.exif_transpose(opened).convert("RGB")
+
+
+def _source_and_mask(payload, has_mask):
+    if not has_mask:
+        return _open_image(payload), None
+    import zipfile
+    with zipfile.ZipFile(BytesIO(payload)) as archive:
+        if archive.namelist() != ["source.bin", "mask.bin"] or any(
+                archive.getinfo(name).file_size > 16 * 1024 * 1024 for name in archive.namelist()):
+            raise ValueError("Invalid image and mask upload")
+        image = _open_image(archive.read("source.bin"))
+        from PIL import Image, ImageOps
+        with Image.open(BytesIO(archive.read("mask.bin"))) as opened:
+            if opened.format != "PNG":
+                raise ValueError("The edit mask must be a PNG")
+            mask = ImageOps.exif_transpose(opened).convert("L")
+    if mask.size != image.size:
+        raise ValueError("The mask must match the image dimensions")
+    coverage = sum(value > 128 for value in mask.resize((128, 128)).getdata()) / (128 * 128)
+    if not 0.0001 <= coverage <= 0.65:
+        raise ValueError("Paint the region to edit white; keep the rest black")
+    return image, mask
 
 
 def _detect(image, target):
@@ -8782,8 +8878,15 @@ def _segment(preview, box):
 def prepare(job, payload, update):
     from PIL import Image
     request = job["request"]
+    image, uploaded_mask = _source_and_mask(payload, bool(request.get("_has_mask")))
+    mode = choose_edit_mode(request.get("prompt"), request.get("mode", "auto"),
+                            uploaded_mask is not None, request.get("target"))
+    if mode == "whole":
+        return {"mode": mode, "image": image}
+    if mode == "masked":
+        return {"mode": mode, "image": image, "mask": uploaded_mask, "target": None,
+                "box": None, "confidence": None}
     target = target_from_prompt(request.get("prompt"), request.get("target"))
-    image = _open_image(payload)
     manual_box = request.get("box")
     if manual_box is not None:
         if (not isinstance(manual_box, list) or len(manual_box) != 4 or
@@ -8806,7 +8909,7 @@ def prepare(job, payload, update):
     coverage = sum(1 for value in mask.resize((128, 128)).getdata() if value > 128) / (128 * 128)
     if coverage < 0.0001 or coverage > 0.45:
         raise ValueError("Object mask was empty or covered too much of the image")
-    return {"image": image, "mask": mask, "target": target,
+    return {"mode": "remove", "image": image, "mask": mask, "target": target,
             "box": [round(box[0] * image.width / preview.width), round(box[1] * image.height / preview.height),
                     round(box[2] * image.width / preview.width), round(box[3] * image.height / preview.height)],
             "confidence": round(score, 3) if score is not None else None}
@@ -8831,15 +8934,15 @@ def crop_for_edit(image, mask):
     return crop_box, crop, crop_mask
 
 
-def workflow(checkpoint, image_name, mask_name, target, steps):
+def workflow(checkpoint, image_name, mask_name, target, steps, positive=None, negative=None):
     return {
         "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": checkpoint}},
         "5": {"class_type": "LoadImage", "inputs": {"image": image_name}},
         "6": {"class_type": "LoadImageMask", "inputs": {"image": mask_name, "channel": "red"}},
         "7": {"class_type": "VAEEncodeForInpaint", "inputs": {"pixels": ["5", 0], "vae": ["4", 2],
                                                        "mask": ["6", 0], "grow_mask_by": 6}},
-        "8": {"class_type": "CLIPTextEncode", "inputs": {"text": "clean natural continuation of the surrounding scene, seamless background, matching lighting and perspective", "clip": ["4", 1]}},
-        "9": {"class_type": "CLIPTextEncode", "inputs": {"text": target + ", object, artifact, distortion", "clip": ["4", 1]}},
+        "8": {"class_type": "CLIPTextEncode", "inputs": {"text": positive or "clean natural continuation of the surrounding scene, seamless background, matching lighting and perspective", "clip": ["4", 1]}},
+        "9": {"class_type": "CLIPTextEncode", "inputs": {"text": negative or (target or "") + ", object, artifact, distortion", "clip": ["4", 1]}},
         "10": {"class_type": "KSampler", "inputs": {"seed": int(time.time_ns() % (2**53)),
                   "steps": steps, "cfg": 7, "sampler_name": "euler", "scheduler": "normal", "denoise": 1,
                   "model": ["4", 0], "positive": ["8", 0], "negative": ["9", 0], "latent_image": ["7", 0]}},
@@ -8848,12 +8951,12 @@ def workflow(checkpoint, image_name, mask_name, target, steps):
     }
 
 
-def private_workflow(checkpoint, crop, mask, target, steps):
+def private_workflow(checkpoint, crop, mask, target, steps, positive=None, negative=None):
     def encoded(image):
         buffer = BytesIO()
         image.save(buffer, format="PNG")
         return base64.b64encode(buffer.getvalue()).decode("ascii")
-    graph = workflow(checkpoint, "", "", target, steps)
+    graph = workflow(checkpoint, "", "", target, steps, positive, negative)
     graph["5"] = {"class_type": "AISwitcherPrivateImageAndMask",
                   "inputs": {"image_base64": encoded(crop), "mask_base64": encoded(mask)}}
     del graph["6"]
@@ -8862,9 +8965,45 @@ def private_workflow(checkpoint, crop, mask, target, steps):
     return graph
 
 
+def _render_whole(job, prepared, update, render_workflow):
+    from PIL import Image
+    from multimodal_workers import _prepare_reference, sdxl_reference_workflow
+    request = job["request"]
+    checkpoint = request.get("image_checkpoint")
+    if not isinstance(checkpoint, str) or Path(checkpoint).name != checkpoint or not checkpoint.endswith(".safetensors"):
+        raise ValueError("Select an installed SDXL-style image checkpoint in the Creative profile")
+    model = Path(os.environ.get("COMFY_MODEL_DIR", "/app/media_models")) / "checkpoints" / checkpoint
+    if not model.is_file():
+        raise ValueError("The Creative profile image checkpoint is not installed")
+    strength = request.get("strength", 0.55)
+    if strength not in (0.35, 0.55, 0.75):
+        raise ValueError("Choose subtle, balanced, or strong editing")
+    steps = request.get("steps", 22)
+    if type(steps) is not int or not 1 <= steps <= 60:
+        raise ValueError("steps must be 1–60")
+    source = prepared["image"]
+    encoded, width, height = _prepare_reference(source)
+    graph = sdxl_reference_workflow(request["prompt"], checkpoint, encoded, width, height, steps, strength)
+    private = bool(request.get("_private"))
+    if private:
+        graph["10"] = {"class_type": "AISwitcherPrivateImageResult", "inputs": {"images": ["9", 0]}}
+    result, raw, mime = render_workflow(job, graph, update,
+                                        private_key="private_images" if private else None)
+    with Image.open(BytesIO(raw)) as generated:
+        output = generated.convert("RGB").resize(source.size, Image.Resampling.LANCZOS)
+    buffer = BytesIO()
+    output.save(buffer, format="PNG")
+    return {**result, "mode": "whole", "checkpoint": checkpoint,
+            "width": output.width, "height": output.height,
+            "strength": strength}, buffer.getvalue(), "image/png"
+
+
 def render(job, prepared, update, render_workflow):
     from PIL import Image, ImageFilter
     request = job["request"]
+    if prepared.get("mode") == "whole":
+        return _render_whole(job, prepared, update, render_workflow)
+    mode = prepared.get("mode", "remove")
     checkpoint = request.get("checkpoint")
     steps = request.get("steps", 22)
     if not isinstance(checkpoint, str) or Path(checkpoint).name != checkpoint or not checkpoint.endswith(".safetensors"):
@@ -8876,9 +9015,12 @@ def render(job, prepared, update, render_workflow):
         raise ValueError("A compatible inpainting checkpoint is required")
     input_dir = Path(os.environ.get("COMFY_INPUT_DIR", "/app/media_input"))
     crop_box, crop, mask = crop_for_edit(prepared["image"], prepared["mask"])
+    positive = request.get("prompt") if mode == "masked" else None
+    negative = "artifacts, distortion, duplicated people, extra limbs" if mode == "masked" else None
     if request.get("_private"):
         result, raw, mime = render_workflow(job, private_workflow(checkpoint, crop, mask,
-                                                                  prepared["target"], steps), update,
+                                                                  prepared["target"], steps,
+                                                                  positive, negative), update,
                                             output_node="12", private_key="private_images")
         paths = []
     else:
@@ -8891,7 +9033,8 @@ def render(job, prepared, update, render_workflow):
                 picture.save(path, format="PNG")
                 path.chmod(0o644)
             result, raw, mime = render_workflow(job, workflow(checkpoint, input_name, mask_name,
-                                                              prepared["target"], steps), update, output_node="12")
+                                                              prepared["target"], steps,
+                                                              positive, negative), update, output_node="12")
         with Image.open(BytesIO(raw)) as generated:
             edited_crop = generated.convert("RGB").resize((crop_box[2] - crop_box[0],
                                                              crop_box[3] - crop_box[1]), Image.Resampling.LANCZOS)
@@ -8901,7 +9044,7 @@ def render(job, prepared, update, render_workflow):
         original.paste(Image.composite(edited_crop, old_crop, feather), crop_box[:2])
         buffer = BytesIO()
         original.save(buffer, format="PNG")
-        return {**result, "checkpoint": checkpoint, "target": prepared["target"],
+        return {**result, "mode": mode, "checkpoint": checkpoint, "target": prepared["target"],
                 "box": prepared["box"], "detection_confidence": prepared["confidence"],
                 "width": original.width, "height": original.height}, buffer.getvalue(), "image/png"
     finally:
@@ -9063,22 +9206,38 @@ def page(csrf, job_id=None, task="edit"):
                   '<button type="submit">Generate image</button></form>'
                   '<p class="note">Requires a Creative studio profile with an installed SDXL-style image checkpoint.</p>'
                   '<p><a href="/profiles">Task profiles</a></p></section>')
-    body = ('<section class="card"><div class="eyebrow">OBJECT REMOVAL</div><h1>Edit an image</h1>'
-            '<p>Upload a photo and describe the object to remove. The switcher locates it, builds a mask, '
-            'runs the installed inpainting checkpoint, and returns a PNG at the original dimensions. '
-            'The first edit downloads Grounding DINO and SAM into the persistent model cache.</p>'
+    body = ('<section class="card"><div class="eyebrow">PROMPT-GUIDED EDITING</div><h1>Edit an image</h1>'
+            '<p>Upload a photo and describe the result you want. Remove a person or object, add a person, '
+            'change clothing, retouch skin, or restyle the scene. Automatic mode detects simple removal requests; '
+            'other prompts edit the whole image. For a precise local change, upload a mask with the edit area painted white.</p>'
             '<form id="image-edit-form" method="post" action="/image-edit/submit" '
             'enctype="multipart/form-data" autocomplete="off">'
             f'<input type="hidden" name="token" value="{esc(csrf)}">'
             '<label>Photo <input type="file" name="image" accept="image/jpeg,image/png,image/webp" required></label>'
-            '<label>Instruction <input type="text" name="prompt" autocomplete="off" maxlength="1000" '
-            'placeholder="Remove the trash can from the attached image" required></label>'
+            '<p><label for="edit-prompt">Describe the edit</label><br>'
+            '<textarea id="edit-prompt" name="prompt" autocomplete="off" maxlength="1000" rows="4" '
+            'style="width:min(100%,52rem);color:#eff5f2;background:#101d21;border:1px solid #466066;border-radius:.5rem;padding:.75rem;font:inherit" '
+            'placeholder="Change the jacket to blue while keeping the person and background" required></textarea></p>'
+            '<p><label>Edit approach <select name="mode"><option value="auto" selected>Automatic</option>'
+            '<option value="whole">Whole image</option><option value="masked">Masked region</option>'
+            '<option value="remove">Find and remove named subject</option></select></label></p>'
+            '<p><label>Optional edit mask (PNG, white area changes; black area stays) '
+            '<input type="file" name="mask" accept="image/png"></label></p>'
+            '<p><label>Whole-image change strength <select name="strength">'
+            '<option value="0.35">Subtle</option><option value="0.55" selected>Balanced</option>'
+            '<option value="0.75">Strong</option></select></label></p>'
+            '<p class="note">Automatic mode uses subject detection for simple “remove …” instructions. '
+            'A mask directs additions and local changes; it must match the photo size. '
+            'Without a mask, general edits regenerate the full frame and may alter details you wanted to keep. '
+            'Whole-image strength applies only to full-frame edits.</p>'
             '<label><input type="checkbox" name="private"> Private mode: do not retain the upload, prompt, '
             'job record, or result on the server. Progress and the edited image stay in this tab only. '
             'Closing the tab loses access to the result.</label>'
-            '<button type="submit">Remove object</button></form>'
-            '<p class="note">A Creative studio profile and an installed inpainting checkpoint are required. '
-            'If several matching objects are present, the job stops and asks for a more precise selection.</p>'
+            '<button type="submit">Edit image</button></form>'
+            '<p class="note">Requires a Creative studio profile with an SDXL-style image checkpoint. '
+            'Automatic removal and masked edits also need an inpainting checkpoint. The first automatic removal '
+            'downloads Grounding DINO and SAM into the persistent model cache. Model quality varies; '
+            'a dedicated instruction-edit model is better for identity-sensitive changes.</p>'
             '<p><a href="/profiles">Task profiles</a></p></section>')
     return shell("Image editor", generation + body + progress)
 IMAGE_EDIT_VIEWS
@@ -9125,7 +9284,9 @@ cat > "$INSTALL_DIR/gpu_control/image_edit_poll.js" <<'IMAGE_EDIT_POLL'
       if (job.status === 'completed') {
         const count = task === 'generate' ? Math.min(3, job.result?.output_count || 1) : 1;
         detail.textContent = task === 'generate' ? `Generated ${count} image${count === 1 ? '' : 's'}.` :
-          `Removed ${job.result?.target || 'selected object'}. The original image size was preserved.`;
+          job.result?.mode === 'remove' ? `Removed ${job.result?.target || 'selected subject'}. The original image size was preserved.` :
+          job.result?.mode === 'masked' ? 'Edited the selected region. The original image size was preserved.' :
+          'Edited the whole image. The original image size was preserved.';
         const resultURL = `${base}result/${encoded}`;
         for (let index = 1; index <= count; index++) {
           const imageURL = task === 'generate' ? (privateMode ?
@@ -9169,6 +9330,18 @@ cat > "$INSTALL_DIR/gpu_control/image_edit_poll.js" <<'IMAGE_EDIT_POLL'
           [...refs].reduce((sum, file) => sum + file.size, 0) > 16 * 1024 * 1024) {
         event.preventDefault();
         status.textContent = 'Choose at most three images, each under 8 MiB and 16 MiB total.';
+        panel.hidden = false;
+        return;
+      }
+    } else {
+      const photo = form.elements.namedItem('image').files[0];
+      const mask = form.elements.namedItem('mask').files[0];
+      const mode = form.elements.namedItem('mode').value;
+      if (mask && (mask.type !== 'image/png' || mask.size > 8 * 1024 * 1024 ||
+          photo.size + mask.size > 16 * 1024 * 1024 || mode === 'whole' || mode === 'remove') ||
+          !mask && mode === 'masked') {
+        event.preventDefault();
+        status.textContent = 'Use a PNG mask with Automatic or Masked region; photo and mask must total 16 MiB or less.';
         panel.hidden = false;
         return;
       }

@@ -39,7 +39,9 @@
       if (job.status === 'completed') {
         const count = task === 'generate' ? Math.min(3, job.result?.output_count || 1) : 1;
         detail.textContent = task === 'generate' ? `Generated ${count} image${count === 1 ? '' : 's'}.` :
-          `Removed ${job.result?.target || 'selected object'}. The original image size was preserved.`;
+          job.result?.mode === 'remove' ? `Removed ${job.result?.target || 'selected subject'}. The original image size was preserved.` :
+          job.result?.mode === 'masked' ? 'Edited the selected region. The original image size was preserved.' :
+          'Edited the whole image. The original image size was preserved.';
         const resultURL = `${base}result/${encoded}`;
         for (let index = 1; index <= count; index++) {
           const imageURL = task === 'generate' ? (privateMode ?
@@ -83,6 +85,18 @@
           [...refs].reduce((sum, file) => sum + file.size, 0) > 16 * 1024 * 1024) {
         event.preventDefault();
         status.textContent = 'Choose at most three images, each under 8 MiB and 16 MiB total.';
+        panel.hidden = false;
+        return;
+      }
+    } else {
+      const photo = form.elements.namedItem('image').files[0];
+      const mask = form.elements.namedItem('mask').files[0];
+      const mode = form.elements.namedItem('mode').value;
+      if (mask && (mask.type !== 'image/png' || mask.size > 8 * 1024 * 1024 ||
+          photo.size + mask.size > 16 * 1024 * 1024 || mode === 'whole' || mode === 'remove') ||
+          !mask && mode === 'masked') {
+        event.preventDefault();
+        status.textContent = 'Use a PNG mask with Automatic or Masked region; photo and mask must total 16 MiB or less.';
         panel.hidden = false;
         return;
       }

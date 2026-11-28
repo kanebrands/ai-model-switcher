@@ -1,7 +1,7 @@
 """Prompt grounding, ambiguity handling, and bounded inpainting graph."""
 import unittest
 
-from image_edit import target_from_prompt, select_box, workflow, private_workflow
+from image_edit import target_from_prompt, select_box, workflow, private_workflow, choose_edit_mode
 from image_edit_views import page
 from multimodal_jobs import PrivateJobStore, GPU_KINDS
 from multimodal_workers import render_workflow, sdxl_reference_workflow, image
@@ -13,6 +13,18 @@ class ImageEditTests(unittest.TestCase):
         self.assertEqual(target_from_prompt("Please erase the trashcan from this photo!"), "trash can")
         with self.assertRaisesRegex(ValueError, "which object"):
             target_from_prompt("Make this picture better")
+        self.assertEqual(target_from_prompt("Remove people from the image"), "person")
+
+    def test_free_form_edit_mode_routes_without_forcing_object_name(self):
+        self.assertEqual(choose_edit_mode("Change the jacket to blue"), "whole")
+        self.assertEqual(choose_edit_mode("Add a person beside the bride"), "whole")
+        self.assertEqual(choose_edit_mode("Remove the person from this photo"), "remove")
+        self.assertEqual(choose_edit_mode("Change the jacket to blue", has_mask=True), "masked")
+        self.assertEqual(choose_edit_mode("A clean scene", explicit_target="person"), "remove")
+        with self.assertRaisesRegex(ValueError, "Upload a black-and-white"):
+            choose_edit_mode("Change the jacket", "masked")
+        with self.assertRaisesRegex(ValueError, "mask requires"):
+            choose_edit_mode("Change the jacket", "whole", True)
 
     def test_detection_requires_clear_match(self):
         self.assertEqual(select_box([[1, 2, 20, 30]], [0.8])[0], [1.0, 2.0, 20.0, 30.0])
@@ -28,6 +40,10 @@ class ImageEditTests(unittest.TestCase):
         self.assertEqual(graph["7"]["inputs"]["mask"], ["6", 0])
         self.assertEqual(graph["10"]["inputs"]["latent_image"], ["7", 0])
         self.assertEqual(graph["12"]["class_type"], "SaveImage")
+        local = workflow("inpaint.safetensors", "source.png", "mask.png", None, 22,
+                         "Blue jacket on the same person", "distortion")
+        self.assertEqual(local["8"]["inputs"]["text"], "Blue jacket on the same person")
+        self.assertEqual(local["9"]["inputs"]["text"], "distortion")
 
     def test_page_has_simple_upload_and_safe_job_id(self):
         html = page("csrf", "a-test-id")
@@ -39,6 +55,9 @@ class ImageEditTests(unittest.TestCase):
         self.assertIn('id="image-generate-form"', html)
         self.assertIn('name="reference"', html)
         self.assertIn('multiple', html)
+        self.assertIn('name="mode"', html)
+        self.assertIn('name="mask"', html)
+        self.assertIn('textarea', html)
 
     def test_reference_graph_encodes_uploaded_image_and_strength(self):
         graph = sdxl_reference_workflow("garden", "sdxl.safetensors", b"PNG", 512, 512, 10, 0.55)

@@ -499,6 +499,29 @@ class Handler(BaseHTTPRequestHandler):
         model_labels = {**{key: value for key, value in BUILTIN_LABELS.items()
                            if available_builtin(key)},
                         **{"hf-" + item["candidate_id"]: model_display_name(item) + " (Hugging Face; API " + item["alias"] + ")" for item in managed}}
+        try:
+            loaded_profile = multimodal_profiles.load(PROFILE_PATH)
+        except (OSError, ValueError, TypeError):
+            loaded_profile = None
+        if loaded_profile:
+            assigned = [("Text", model_labels.get(loaded_profile.get("text_mode"), loaded_profile.get("text_mode"))),
+                        ("Image", loaded_profile.get("image_checkpoint") if loaded_profile.get("image") else None),
+                        ("Inpainting", loaded_profile.get("image_edit_checkpoint") if loaded_profile.get("image") else None),
+                        ("Video", loaded_profile.get("video_model") if loaded_profile.get("video") else None),
+                        ("Transcription", "Whisper " + str(loaded_profile["asr_model"])
+                         if loaded_profile.get("asr_models") and loaded_profile.get("asr_model") else None)]
+            assignments = " · ".join(f"{label}: {value}" for label, value in assigned if value)
+            mismatch = (" The current text workload differs from this profile’s saved text model."
+                        if snapshot.get("mode") not in (None, loaded_profile.get("text_mode")) and
+                        snapshot.get("state") == "ready" else "")
+            profile_banner = (f'<div class="profile-summary"><strong>Loaded task profile: '
+                              f'<a href="/profiles">{h(str(loaded_profile.get("name") or loaded_profile.get("id") or "Profile"))}</a></strong>'
+                              f'<span>{h(assignments)}</span><small>Clients choose a task endpoint; chat does not '
+                              f'automatically delegate. Only the text model stays loaded. Image and video jobs '
+                              f'temporarily use the GPU, then restore text service.{h(mismatch)}</small></div>')
+        else:
+            profile_banner = ('<div class="profile-summary"><strong>No task profile loaded</strong>'
+                              '<span><a href="/profiles">Choose a profile</a> to assign models for text, image, video, and audio tasks.</span></div>')
         model_options = "".join(
             f'<option value="{h(which)}" {"selected" if contexts.get(which, {}).get("running") else ""}>'
             f'{h(label)} · {h(context_text(which))}</option>'
@@ -595,10 +618,11 @@ class Handler(BaseHTTPRequestHandler):
         home_style += ".gpu-frame{width:100%;height:345px;border:0;background:#17262a}.gpu-note{font-size:.9rem;color:#b6c6c4}.all-key-usage{margin-top:1.5rem;padding-top:1.2rem;border-top:1px solid #365056}@media(max-width:740px){.gpu-frame{height:440px}}"
         home_style += ".active-caption{font-size:.83rem;font-weight:750;color:#d4e3db}.active-badge:not(.is-ready){background:#443926;border-color:#987445;color:#ffe1ad}.active-badge:not(.is-ready):before{background:#f0b967;box-shadow:0 0 0 3px #f0b96726}.active-badge.is-failed{background:#492a2a;border-color:#a85b55;color:#ffcbc5}.active-badge.is-failed:before{background:#f28b83}.active-detail{margin:.45rem 0;color:#d5e0db}.api-connection{display:flex;gap:.75rem 1.2rem;flex-wrap:wrap;align-items:end;margin-top:.7rem}.api-connection label{display:grid;gap:.2rem;color:#cad9d5;font-size:.82rem}.api-connection input{width:min(100%,22rem);font-family:ui-monospace,SFMono-Regular,monospace;font-size:.88rem}.api-connection .api-base{width:min(100%,28rem)}.api-note{font-size:.84rem;color:#c4d5d0;margin:.45rem 0 0}"
         home_style += ".api-connection{display:grid;grid-template-columns:minmax(0,12rem) minmax(0,1fr);gap:1rem;align-items:start}.api-connection label{min-width:0;margin:0}.api-connection input[type=text]{width:100%;max-width:none}.api-port{display:block;color:#e8ba78;font-size:.78rem;font-weight:700}@media(max-width:680px){.api-connection{grid-template-columns:1fr}}"
+        home_style += ".profile-summary{display:grid;gap:.2rem;margin:.8rem 0;padding:.7rem .9rem;border:1px solid #466066;border-radius:.6rem;background:#102024c9;color:#dce9e4}.profile-summary span{font-size:.88rem;overflow-wrap:anywhere}.profile-summary small{color:#b6c9c3;font-size:.78rem}"
         page = f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AI Model Switcher</title><style>{benchmark_views.STYLE}{home_style}{sharing_views.USAGE_STYLE}</style>
 <main><nav aria-label="Main navigation"><a href="/">AI Model Switcher</a><a href="/models">Find models</a><a href="/benchmarks">Benchmarks</a><a href="/profiles">Task profiles</a><a href="/image-edit">Image editor</a><a href="/sharing">Client sharing</a><a href="/harnesses">Coding harnesses</a></nav>
-<header class="hero"><div class="hero-copy"><div class="eyebrow">Local AI / Control desk</div><h1>AI Model Switcher</h1><p>Manage local workloads and model context from one place.</p><div class="active-line"><span class="active-caption">Active workload</span><span class="active-badge {'is-ready' if snapshot['state'] == 'ready' else 'is-failed' if snapshot['state'] == 'failed' else ''}" data-workload-badge>{h(badge_label)}</span><strong data-workload-label>{h(mode)}</strong></div><p class="active-detail" role="status" data-workload-detail>{h(snapshot['detail'])}</p><div class="api-connection"><label>Stable API model ID<input type="text" readonly value="local-llm-api" data-copy-field aria-label="Copyable stable API model ID"></label><label>OpenAI API base URL<input type="text" class="api-base" readonly value="{h(PUBLIC_API_URL)}" data-copy-field aria-label="Copyable OpenAI API base URL">{api_port_note}</label></div><p class="api-note">Use <code>local-llm-api</code> as the model in your harness to reach the currently loaded language model. Wait for “Ready to use” before sending requests.</p></div></header>
+<header class="hero"><div class="hero-copy"><div class="eyebrow">Local AI / Control desk</div><h1>AI Model Switcher</h1><p>Manage local workloads and model context from one place.</p><div class="active-line"><span class="active-caption">Active workload</span><span class="active-badge {'is-ready' if snapshot['state'] == 'ready' else 'is-failed' if snapshot['state'] == 'failed' else ''}" data-workload-badge>{h(badge_label)}</span><strong data-workload-label>{h(mode)}</strong></div><p class="active-detail" role="status" data-workload-detail>{h(snapshot['detail'])}</p>{profile_banner}<div class="api-connection"><label>Stable API model ID<input type="text" readonly value="local-llm-api" data-copy-field aria-label="Copyable stable API model ID"></label><label>OpenAI API base URL<input type="text" class="api-base" readonly value="{h(PUBLIC_API_URL)}" data-copy-field aria-label="Copyable OpenAI API base URL">{api_port_note}</label></div><p class="api-note">Use <code>local-llm-api</code> as the model in your harness to reach the currently loaded language model. Wait for “Ready to use” before sending requests.</p></div></header>
 <script src="/assets/operation_poll.js?v=workload-status-1" defer></script>
 {'<p class="message" role="status" data-operation-monitor="/operations/status?scope=home">Checking operation status…</p>' if context_status['busy'] or webui_status['checking'] or webui_status['busy'] else ''}
 {webui_card}
@@ -1029,7 +1053,7 @@ class Handler(BaseHTTPRequestHandler):
         fields = {}
         for part in document.iter_parts():
             name = part.get_param("name", header="content-disposition")
-            if name not in ("token", "prompt", "image", "private") or name in fields:
+            if name not in ("token", "prompt", "image", "mask", "mode", "strength", "private") or name in fields:
                 self.send_error(400, "Invalid upload form fields")
                 return
             fields[name] = part.get_payload(decode=True)
@@ -1037,20 +1061,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(403, "Invalid request")
             return
         image_data = fields.get("image", b"")
+        mask_data = fields.get("mask", b"")
         try:
             prompt = fields.get("prompt", b"").decode("utf-8")
+            mode = fields.get("mode", b"auto").decode("ascii")
+            strength = fields.get("strength", b"0.55").decode("ascii")
         except UnicodeDecodeError:
             self.send_error(400, "Instruction must be UTF-8 text")
             return
-        if not 1 <= len(image_data) <= 16 * 1024 * 1024 or not 1 <= len(prompt) <= 1000:
-            self.send_error(400, "Choose an image up to 16 MiB and a short instruction")
+        if not 1 <= len(image_data) <= 16 * 1024 * 1024 or not 1 <= len(prompt) <= 1000 or \
+                len(mask_data) > 8 * 1024 * 1024 or len(image_data) + len(mask_data) > 16 * 1024 * 1024 or \
+                mode not in ("auto", "whole", "masked", "remove") or strength not in ("0.35", "0.55", "0.75"):
+            self.send_error(400, "Choose an image, a short instruction, and valid edit settings")
             return
         if fields.get("private") not in (None, b"on"):
             self.send_error(400, "Invalid privacy setting")
             return
         private = fields.get("private") == b"on"
-        payload = json.dumps({"data": base64.b64encode(image_data).decode(), "prompt": prompt,
-                              "private": private}).encode()
+        request_body = {"data": base64.b64encode(image_data).decode(), "prompt": prompt,
+                        "mode": mode, "strength": float(strength), "private": private}
+        if mask_data:
+            request_body["mask"] = base64.b64encode(mask_data).decode()
+        payload = json.dumps(request_body).encode()
         request = urllib.request.Request("http://multimodal:8003/v1/images/edits", data=payload,
                                          headers={"Content-Type": "application/json",
                                                   "X-Internal-Token": os.environ["BENCHMARK_API_KEY"],

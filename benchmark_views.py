@@ -53,7 +53,7 @@ def shell(title, body, refresh=False, wide=False, monitor_url=None):
                    "Find models sized for the hardware in this system." if title == "Hugging Face model recommendations" else
                    "The switcher could not complete this request." if title == "Request failed" else
                    "Configure task workers and review queued jobs for this system." if title == "Multimodal profiles" else
-                   "Remove named objects from photos with a queued inpainting workflow." if title == "Image editor" else
+                   "Generate images and make prompt-guided edits to uploaded photos." if title == "Image editor" else
                    "Compare coding agents and connect them to your local API." if title == "Coding harnesses" else
                    "Inspect this model's recorded runs and system details.")
     display_title = "Find models" if title == "Hugging Face model recommendations" else title
