@@ -22,6 +22,8 @@ def file(repo, source, destination):
 
 
 MEDIA_CATALOG = (
+    {"id": "sd21-inpaint", "name": "Stable Diffusion 2.1 Inpainting", "kind": "Inpainting", "use": "Masked object removal and local edits", "vram": 8, "ram": 16, "priority": 80,
+     "workflow": "https://comfyanonymous.github.io/ComfyUI_examples/inpaint/", "files": (file("Comfy-Org/stable-diffusion-2.1", "512-inpainting-ema.safetensors", "checkpoints/512-inpainting-ema.safetensors"),)},
     {"id": "sdxl-base", "name": "SDXL 1.0 Base", "kind": "Image", "use": "General images and image-to-image editing", "vram": 8, "ram": 16, "priority": 81,
      "workflow": "https://comfyanonymous.github.io/ComfyUI_examples/sdxl/", "files": (file("stabilityai/stable-diffusion-xl-base-1.0", "sd_xl_base_1.0.safetensors", "checkpoints/sd_xl_base_1.0.safetensors"),)},
     {"id": "sdxl-turbo", "name": "SDXL Turbo", "kind": "Image", "use": "Fast previews and rough concepts", "vram": 8, "ram": 16, "priority": 77,
@@ -47,6 +49,12 @@ MEDIA_CATALOG = (
          file("Comfy-Org/Z-Image-Turbo", "split_files/diffusion_models/z_image_turbo_bf16.safetensors", "diffusion_models/z_image_turbo_bf16.safetensors"),
          file("BoyoDiffusion/qwen_abliterated_fp8_e4m3fn.safetensors", "qwen_abliterated_fp8_e4m3fn.safetensors", "text_encoders/qwen_abliterated_fp8_e4m3fn.safetensors"),
          file("Comfy-Org/Z-Image-Turbo", "split_files/vae/ae.safetensors", "vae/ae.safetensors"))},
+    {"id": "flux1-dev-ablit-q4", "name": "FLUX.1-dev Abliterated V2 Q4_K_M", "kind": "Image", "use": "Abliterated FLUX image generation; manual ComfyUI-GGUF workflow", "vram": 12, "ram": 24, "priority": 86, "ablit": True, "profile_role": "manual",
+     "workflow": "https://github.com/city96/ComfyUI-GGUF", "files": (
+         file("anlord/Flux-12B-abliterated-V2-GGUF", "flux-abliterated-v2-Q4_K_M.gguf", "diffusion_models/flux-abliterated-v2-Q4_K_M.gguf"),
+         file("comfyanonymous/flux_text_encoders", "clip_l.safetensors", "text_encoders/clip_l.safetensors"),
+         file("comfyanonymous/flux_text_encoders", "t5xxl_fp16.safetensors", "text_encoders/t5xxl_fp16.safetensors"),
+         file("camenduru/FLUX.1-dev", "ae.safetensors", "vae/ae.safetensors"))},
     {"id": "wan22-5b", "name": "Wan 2.2 TI2V 5B", "kind": "Video", "use": "Text-to-video and image-to-video clips", "vram": 20, "ram": 32, "priority": 96,
      "workflow": "https://docs.comfy.org/tutorials/video/wan/wan2_2", "files": (
          file("Comfy-Org/Wan-2.2", "split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors", "diffusion_models/wan2.2_ti2v_5B_fp16.safetensors"),
@@ -69,6 +77,7 @@ ALLOWED_FOLDERS = {"checkpoints", "diffusion_models", "text_encoders", "vae"}
 # output; video: 30 seconds at 24 fps assembled from short model-native clips.
 # Actual workflows, step counts, offloading, and upscaling can change runtime greatly.
 ESTIMATES_3090 = {
+    "sd21-inpaint": ("NA", "~5–18 s", "NA", "NA"),
     "sdxl-base": ("~6–20 s", "~5–18 s", "NA", "NA"),
     "sdxl-turbo": ("~1–5 s", "~1–5 s", "NA", "NA"),
     "animagine-xl-4": ("~6–20 s", "NA", "NA", "NA"),
@@ -77,6 +86,7 @@ ESTIMATES_3090 = {
     "flux2-klein-4b": ("~5–20 s", "~5–25 s", "NA", "NA"),
     "z-image-turbo": ("~6–25 s", "NA", "NA", "NA"),
     "z-image-turbo-ablit": ("~6–25 s", "NA", "NA", "NA"),
+    "flux1-dev-ablit-q4": ("Unmeasured", "NA", "NA", "NA"),
     "wan22-5b": ("NA", "NA", "~30–90 min; 6 clips", "Upscale required; unmeasured"),
     "wan21-1b": ("NA", "NA", "720p not recommended; unmeasured", "Upscale required; unmeasured"),
     "ltx-video-2b": ("NA", "NA", "~15–60 min; 4+ clips", "Upscale required; unmeasured"),
@@ -96,7 +106,9 @@ def utc_now():
 
 def safe_destination(destination):
     parts = destination.split("/")
-    return len(parts) == 2 and parts[0] in ALLOWED_FOLDERS and bool(re.fullmatch(r"[A-Za-z0-9_.-]+\.safetensors", parts[1]))
+    return (len(parts) == 2 and parts[0] in ALLOWED_FOLDERS and
+            bool(re.fullmatch(r"[A-Za-z0-9_.-]+\.(?:safetensors|gguf)", parts[1], re.I)) and
+            (not parts[1].lower().endswith(".gguf") or parts[0] == "diffusion_models"))
 
 
 class MediaManager:
@@ -114,6 +126,12 @@ class MediaManager:
                 id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL, started_at TEXT NOT NULL,
                 ended_at TEXT, status TEXT NOT NULL, stage TEXT NOT NULL, error TEXT)""")
             db.execute("UPDATE media_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running')", (utc_now(),))
+            db.execute("""CREATE TABLE IF NOT EXISTS media_searches
+                (id TEXT PRIMARY KEY, role TEXT, query TEXT, created_at TEXT, items_json TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS media_owned
+                (candidate_id TEXT PRIMARY KEY, role TEXT NOT NULL, name TEXT NOT NULL,
+                 repo TEXT NOT NULL, destination TEXT NOT NULL, sha256 TEXT NOT NULL,
+                 size INTEGER NOT NULL, installed_at TEXT NOT NULL)""")
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=20)
@@ -123,6 +141,111 @@ class MediaManager:
     def jobs(self):
         with self.connect() as db:
             return [dict(row) for row in db.execute("SELECT * FROM media_jobs ORDER BY started_at DESC, rowid DESC LIMIT 10")]
+
+    def owned(self):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute("SELECT * FROM media_owned ORDER BY installed_at DESC")]
+
+    def uninstall(self, candidate_id, active_names=()):
+        with self.lock:
+            if self.busy:
+                raise RuntimeError("Finish media downloads before uninstalling")
+            with self.connect() as db:
+                row = db.execute("SELECT * FROM media_owned WHERE candidate_id=?", (candidate_id,)).fetchone()
+            if not row:
+                raise ValueError("This media file was not downloaded by the switcher after ownership tracking began")
+            if not safe_destination(row["destination"]):
+                raise ValueError("Unsafe media model path")
+            if os.path.basename(row["destination"]) in active_names:
+                raise ValueError("Select a different model in the active Task profile first")
+            item = dict(row)
+            path = self._destination(item)
+            if os.path.islink(path):
+                raise ValueError("Unsafe media model path")
+            if os.path.isfile(path):
+                self._verify(path, item)
+                os.unlink(path)
+            with self.connect() as db:
+                db.execute("DELETE FROM media_owned WHERE candidate_id=?", (candidate_id,))
+
+    def latest_search(self, role):
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM media_searches WHERE role=? ORDER BY rowid DESC LIMIT 1", (role,)).fetchone()
+        return {"query": row["query"], "items": json.loads(row["items_json"])} if row else {"query": "", "items": []}
+
+    def searched_candidate(self, ident):
+        with self.connect() as db:
+            rows = db.execute("SELECT items_json FROM media_searches ORDER BY rowid DESC LIMIT 20").fetchall()
+        return next((item for row in rows for item in json.loads(row[0]) if item["id"] == ident), None)
+
+    def search(self, role, query):
+        if role not in ("image", "inpainting", "video") or not isinstance(query, str) or not 2 <= len(query.strip()) <= 100:
+            raise ValueError("Enter a 2–100 character image, inpainting, or video model search")
+        query = query.strip()
+        exact = bool(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", query))
+        if exact:
+            repos = [query]
+        else:
+            url = "https://huggingface.co/api/models?" + urllib.parse.urlencode(
+                {"search": query, "sort": "downloads", "direction": "-1", "limit": 18})
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "local-ai-model-switcher/2"}), timeout=20) as response:
+                found = json.load(response)
+            repos = [item.get("id") for item in found if isinstance(item, dict)]
+        def inspect(repo):
+            if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+                return None
+            try:
+                info = self._repo(repo)
+            except (OSError, ValueError, KeyError):
+                return None
+            if info.get("gated"):
+                return None
+            names = [row.get("rfilename", "") for row in info.get("siblings", [])]
+            lower = repo.lower()
+            files = ()
+            profile_role = role
+            if role in ("image", "inpainting"):
+                if role == "image" and "flux" in lower:
+                    source = next((name for name in names if re.fullmatch(r"[A-Za-z0-9_.-]+\.gguf", name, re.I) and
+                                   "ablit" in (lower + name.lower())), None)
+                    if source:
+                        files = (file(repo, source, "diffusion_models/" + source),
+                                 file("comfyanonymous/flux_text_encoders", "clip_l.safetensors", "text_encoders/clip_l.safetensors"),
+                                 file("comfyanonymous/flux_text_encoders", "t5xxl_fp16.safetensors", "text_encoders/t5xxl_fp16.safetensors"),
+                                 file("camenduru/FLUX.1-dev", "ae.safetensors", "vae/ae.safetensors"))
+                        profile_role = "manual"
+                if not files:
+                    wanted = "inpaint" if role == "inpainting" else "xl"
+                    source = next((name for name in names if re.fullmatch(r"[A-Za-z0-9_.-]+\.safetensors", name, re.I) and
+                                   wanted in (lower + name.lower()) and (role == "inpainting" or "inpaint" not in name.lower())), None)
+                    if source:
+                        files = (file(repo, source, "checkpoints/" + source),)
+            else:
+                source = next((name for name in names if re.fullmatch(r"(?:split_files/diffusion_models/)?wan2\.1_t2v_[A-Za-z0-9_.-]+\.safetensors", name, re.I)), None)
+                if source:
+                    files = (file(repo, source, "diffusion_models/" + source.rsplit("/", 1)[-1]),
+                             file("Comfy-Org/Wan-2.1", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors"),
+                             file("Comfy-Org/Wan-2.1", "split_files/vae/wan_2.1_vae.safetensors", "vae/wan_2.1_vae.safetensors"))
+            if not files:
+                return None
+            candidate = {"id": "media-hf-" + hashlib.sha256((repo + files[0][1]).encode()).hexdigest()[:16],
+                         "name": repo.rsplit("/", 1)[-1], "kind": role.title(), "role": role,
+                         "use": "Hugging Face search result; workflow compatibility unmeasured",
+                         "vram": 0, "ram": 0, "priority": 0, "ablit": "ablit" in lower or "uncensor" in lower,
+                         "profile_role": profile_role, "workflow": "https://github.com/city96/ComfyUI-GGUF" if profile_role == "manual" else "https://docs.comfy.org/",
+                         "files": files, "repo": repo}
+            try:
+                manifests = self.metadata(candidate)
+            except (OSError, ValueError, KeyError):
+                return None
+            candidate["total_gb"] = round(sum(item["size"] for item in manifests) / 1e9, 1)
+            return candidate
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            items = [item for item in pool.map(inspect, repos[:18]) if item]
+        with self.connect() as db:
+            db.execute("INSERT INTO media_searches VALUES(?,?,?,?,?)",
+                       (str(uuid.uuid4()), role, query, utc_now(), json.dumps(items)))
+        return items
 
     def _job(self, job_id, **values):
         with self.connect() as db:
@@ -145,7 +268,7 @@ class MediaManager:
     def metadata(self, candidate):
         files = []
         for repo, source, destination in candidate["files"]:
-            if not safe_destination(destination) or not re.fullmatch(r"[A-Za-z0-9_.\-/]+\.safetensors", source) or ".." in source.split("/"):
+            if not safe_destination(destination) or not re.fullmatch(r"[A-Za-z0-9_.\-/]+\.(?:safetensors|gguf)", source, re.I) or ".." in source.split("/"):
                 raise ValueError("Unsafe catalog path")
             info = self._repo(repo)
             blob = next((row for row in info.get("siblings", []) if row.get("rfilename") == source), None)
@@ -196,10 +319,10 @@ class MediaManager:
                                 "total_gb": round(sum(item["size"] for item in files) / 1e9, 1),
                                 "download_gb": round(needed / 1e9, 1), "files_count": len(files)})
         suggestions.sort(key=lambda item: (-item["priority"], item["name"]))
-        return suggestions[:10]
+        return suggestions
 
     def start_install(self, candidate_id, hardware):
-        candidate = MEDIA_BY_ID.get(candidate_id)
+        candidate = MEDIA_BY_ID.get(candidate_id) or self.searched_candidate(candidate_id)
         if not candidate:
             raise ValueError("Unknown media model")
         with self.lock:
@@ -207,7 +330,7 @@ class MediaManager:
                 if db.execute("SELECT 1 FROM media_jobs WHERE candidate_id=? AND status IN ('queued','running')",
                               (candidate_id,)).fetchone():
                     raise ValueError("This media model is already queued or downloading")
-            if not hardware["vram_mib"] or hardware["vram_mib"] < candidate["vram"] * 1024 or hardware["ram_gib"] < candidate["ram"]:
+            if not candidate.get("role") and (not hardware["vram_mib"] or hardware["vram_mib"] < candidate["vram"] * 1024 or hardware["ram_gib"] < candidate["ram"]):
                 raise ValueError("This model is not recommended for the detected hardware")
             files = self.metadata(candidate)
             conflicts = [item for item in files if os.path.lexists(os.path.join(self.path, item["destination"]))
@@ -286,6 +409,14 @@ class MediaManager:
                     self._verify(destination, item)
                 else:
                     os.replace(stage, destination)
+                    if number == 1:
+                        with self.connect() as db:
+                            candidate_id = db.execute("SELECT candidate_id FROM media_jobs WHERE id=?", (job_id,)).fetchone()[0]
+                            candidate = MEDIA_BY_ID.get(candidate_id) or self.searched_candidate(candidate_id)
+                            db.execute("INSERT OR REPLACE INTO media_owned VALUES(?,?,?,?,?,?,?,?)",
+                                       (candidate_id, (candidate or {}).get("role", (candidate or {}).get("kind", "")).lower(),
+                                        (candidate or {}).get("name", os.path.basename(item["destination"])),
+                                        item["repo"], item["destination"], item["sha256"], item["size"], utc_now()))
             self._job(job_id, status="completed", stage="installed; select its workflow in ComfyUI", ended_at=utc_now())
         except Exception as exc:
             self._job(job_id, status="failed", stage="failed", ended_at=utc_now(), error=f"{type(exc).__name__}: {str(exc)[:300]}")

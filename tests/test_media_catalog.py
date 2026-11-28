@@ -23,8 +23,9 @@ class MediaCatalogTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_ten_curated_image_video_bundles_and_safe_paths(self):
-        self.assertEqual(len(MEDIA_CATALOG), 11)
-        self.assertEqual(sum(item["kind"] == "Image" for item in MEDIA_CATALOG), 8)
+        self.assertEqual(len(MEDIA_CATALOG), 13)
+        self.assertEqual(sum(item["kind"] == "Image" for item in MEDIA_CATALOG), 9)
+        self.assertEqual(sum(item["kind"] == "Inpainting" for item in MEDIA_CATALOG), 1)
         self.assertEqual(sum(item["kind"] == "Video" for item in MEDIA_CATALOG), 3)
         for candidate in MEDIA_CATALOG:
             for _, _, destination in candidate["files"]:
@@ -43,15 +44,17 @@ class MediaCatalogTests(unittest.TestCase):
             items = self.manager.recommendations(self.hardware)
             plain = self.manager.recommendations(self.hardware, prefer_ablit=False)
             smaller = self.manager.recommendations({**self.hardware, "vram_mib": 8192})
-        self.assertEqual(len(items), 10)
+        self.assertEqual(len(items), 12)
         self.assertIn("z-image-turbo-ablit", {item["id"] for item in items})
+        self.assertIn("flux1-dev-ablit-q4", {item["id"] for item in items})
         self.assertNotIn("z-image-turbo", {item["id"] for item in items})
         self.assertIn("z-image-turbo", {item["id"] for item in plain})
         self.assertNotIn("z-image-turbo-ablit", {item["id"] for item in plain})
         self.assertTrue(next(item for item in items if item["id"] == "sdxl-base")["installed"])
         self.assertNotIn("wan22-5b", {item["id"] for item in smaller})
         page = index(self.hardware, [], [], [], "token", media_suggestions=items, comfy_url="http://host:8188")
-        self.assertIn("Image and video models for ComfyUI", page)
+        self.assertIn('id="tab-image"', page)
+        self.assertIn('id="tab-video"', page)
         self.assertIn("30s 720p video", page)
         self.assertIn("30s 1080p video", page)
         self.assertIn("~30–90 min; 6 clips", page)
@@ -93,6 +96,12 @@ class MediaCatalogTests(unittest.TestCase):
         with open(os.path.join(self.temp.name, item["destination"]), "rb") as stream:
             self.assertEqual(stream.read(), data)
         self.assertEqual(self.manager.jobs()[0]["status"], "completed")
+        self.assertEqual(self.manager.owned()[0]["candidate_id"], "sdxl-base")
+        with self.assertRaisesRegex(ValueError, "Select a different model"):
+            self.manager.uninstall("sdxl-base", ("weights.safetensors",))
+        self.manager.uninstall("sdxl-base")
+        self.assertFalse(os.path.exists(os.path.join(self.temp.name, item["destination"])))
+        self.assertFalse(self.manager.owned())
 
 
 if __name__ == "__main__":

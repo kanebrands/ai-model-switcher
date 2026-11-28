@@ -9,7 +9,7 @@ import time
 import uuid
 
 
-CPU_KINDS = frozenset({"pdf", "ocr", "transcription", "speech"})
+CPU_KINDS = frozenset({"pdf", "ocr", "transcription", "speech", "audio_model_install"})
 GPU_KINDS = frozenset({"image", "image_edit", "video"})
 KINDS = CPU_KINDS | GPU_KINDS
 

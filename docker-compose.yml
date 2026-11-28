@@ -528,6 +528,7 @@ services:
       - ./gpu_control/webui_updates.py:/app/webui_updates.py:ro
       - ./gpu_control/context_tuning.py:/app/context_tuning.py:ro
       - ./gpu_control/media_catalog.py:/app/media_catalog.py:ro
+      - ./gpu_control/civitai_catalog.py:/app/civitai_catalog.py:ro
       - ./gpu_control/multimodal_profiles.py:/app/multimodal_profiles.py:ro
       - ./gpu_control/image_edit_views.py:/app/image_edit_views.py:ro
       - ./gpu_control/image_edit_poll.js:/app/image_edit_poll.js:ro

@@ -1,10 +1,37 @@
 """Escaped model recommendation and installation page."""
 import html
+import json
 from urllib.parse import quote
 
 from benchmark_views import shell
 from hybrid_memory import memory_plan
 from model_catalog import BY_ID, model_display_name, preferred_alias
+
+MODEL_TABS = ("system", "language", "image", "inpainting", "video", "transcription", "speech")
+MODEL_TAB_LABELS = ("System", "Language", "Image", "Inpainting", "Video", "Transcription", "Speech")
+TAB_STYLE = '''<style>
+.model-tab-list{display:flex;flex-wrap:wrap;gap:.45rem;margin:1.3rem 0 1.5rem;border-bottom:1px solid #3b5557;padding-bottom:.7rem}
+.model-tab-list button,.recent-tab-list button{background:#14272a;color:#d6e5e1;border:1px solid #3c585b;border-radius:.55rem;min-height:2.4rem;padding:.5rem .8rem}
+.model-tab-list button[aria-selected=true],.recent-tab-list button[aria-selected=true]{background:#e9b977;border-color:#f5ce96;color:#172126}
+.model-tab-panel{display:none}
+html:not([data-model-tab]) #tab-system,html[data-model-tab=system] #tab-system,html[data-model-tab=language] #tab-language,
+html[data-model-tab=image] #tab-image,html[data-model-tab=inpainting] #tab-inpainting,
+html[data-model-tab=video] #tab-video,html[data-model-tab=transcription] #tab-transcription,
+html[data-model-tab=speech] #tab-speech{display:block}
+.model-tab-panel>h2:first-child{margin-top:.2rem}
+.recent-tab-list{display:flex;gap:.35rem;flex-wrap:wrap;margin-top:1rem}
+.recent-install-table td{overflow-wrap:anywhere}
+input[type=password]{color:#eff5f2;background:#101d21;border:1px solid #466066;border-radius:.5rem;padding:.62rem .75rem;min-height:2.65rem;max-width:100%}
+html[data-recent-tab]:not([data-recent-tab=all]) .recent-install-table tr[data-type]{display:none}
+html[data-recent-tab=language] .recent-install-table tr[data-type=language],
+html[data-recent-tab=image] .recent-install-table tr[data-type=image],
+html[data-recent-tab=inpainting] .recent-install-table tr[data-type=inpainting],
+html[data-recent-tab=video] .recent-install-table tr[data-type=video],
+html[data-recent-tab=transcription] .recent-install-table tr[data-type=transcription],
+html[data-recent-tab=speech] .recent-install-table tr[data-type=speech]{display:table-row}
+@media(max-width:740px){.model-tab-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.model-tab-list button{width:100%}}
+</style>'''
+TAB_SCRIPT = '<script src="/assets/operation_poll.js?v=model-tabs-1" defer></script>'
 
 
 def esc(value):
@@ -150,7 +177,9 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
 
 def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
           media_suggestions=(), media_jobs=(), comfy_url="", discovery=None, engine=None, search=None,
-          hybrid_enabled=True, active_models=(), message=""):
+          hybrid_enabled=True, active_models=(), message="", media_query="", civitai=None,
+          civitai_installed=(), civitai_jobs=(), civitai_token_set=False, media_search=None,
+          audio_search=None, audio_jobs=(), media_owned=()):
     selected_on = " selected" if prefer_ablit else ""
     selected_off = "" if prefer_ablit else " selected"
     hardware_line = (f'<h2>Detected hardware</h2><p>GPU: <strong>{esc(hardware["gpu"] or "unavailable")}</strong> · '
@@ -179,18 +208,9 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                   'Allow GPU + system RAM for models</label> <button type="submit">Save memory preference</button></form>'
                   + (f'<p role="status">Latest model operation: {esc(jobs[0]["status"])} · {esc(jobs[0]["stage"])}'
                      f' · {esc(jobs[0].get("error"))}</p>' if jobs else '') + '</section>')
-    if not hardware.get("vram_mib"):
-        body = (f'<p class="message" role="status">{esc(message)}</p>' if message else '') + ('<section class="card">' + hardware_line + '</section>' + hybrid_box +
-                '<section class="card"><h2>CPU model choices</h2>'
-                '<p>No NVIDIA CUDA device was detected. GGUF can use an AMD or Intel Vulkan render device when available; '
-                'Safetensors uses the CPU runtime on this host. The installer offers CPU models according to detected RAM. '
-                'Installed choices are available on the switcher home page. To change the selection, rerun the installer with '
-                '<code>AI_MODEL_SELECTION=cpu-tiny,cpu-4b</code> after checking which choices fit this host. '
-                'The GPU catalog and engine updates appear when a supported GPU is detected and the installer is rerun.</p></section>'
-                + search_section)
-        return shell("Hardware and model choices", body,
-                     refresh=(search or {}).get("status") == "running" or
-                     any(job["status"] in ("queued", "running") for job in jobs), wide=True)
+    cpu_note = ('<p class="note">No GPU VRAM was detected. CPU text models remain searchable; media bundles require '
+                'a compatible ComfyUI GPU service and appear only when their fit checks pass.</p>'
+                if not hardware.get("vram_mib") else '')
     discovery = discovery or {"status": "not checked", "items": [], "query": "", "error": None}
     engine = engine or {"checked_at": None, "checking": False, "update_available": None,
                         "local_build": None, "error": None, "job": None, "busy": False}
@@ -279,8 +299,10 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
     if discovery.get("error"):
         discovery_status += " · " + esc(discovery["error"])
     media_installing = {job["candidate_id"]: job["status"] for job in media_jobs if job["status"] in ("queued", "running")}
-    media_rows = []
+    media_rows = {"Image": [], "Inpainting": [], "Video": []}
     for number, item in enumerate(media_suggestions, 1):
+        if media_query and media_query.lower() not in (item['name'] + ' ' + ' '.join(repo for repo, _, _ in item['files'])).lower():
+            continue
         state = ("Installed" if item["installed"] else "Queued" if media_installing.get(item["id"]) == "queued" else "Installing" if item["id"] in media_installing
                  else "File conflict" if item.get("conflict") else "Available")
         disabled = " disabled" if state != "Available" else ""
@@ -289,7 +311,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
         form = (f'<form method="post" action="/models/media/install"><input type="hidden" name="token" value="{esc(csrf)}">'
                 f'<input type="hidden" name="candidate" value="{esc(item["id"])}"><button type="submit"{disabled}>{esc(label)}</button></form>')
         estimates = item.get("estimates", ("Uncalibrated",) * 4)
-        media_rows.append(f'<tr><td>{number}</td><td>{esc(item["kind"])}</td>'
+        media_rows.setdefault(item["kind"], []).append(f'<tr><td>{number}</td><td>{esc(item["kind"])}</td>'
                           f'<td><strong>{esc(item["name"])}</strong><br><a href="https://huggingface.co/{esc(repo)}" target="_blank" rel="noopener noreferrer">Hugging Face source</a></td>'
                           f'<td>{esc(item["use"])}</td><td>{"Prompt encoder only" if item.get("ablit") else "No"}</td><td>{esc(item["vram"])} GiB</td>'
                           f'<td>{esc(item["total_gb"])} GB total<br>{esc(item["download_gb"])} GB needed · {esc(item["files_count"])} files</td>'
@@ -303,47 +325,219 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
     refreshing = (refreshing or bool(media_installing) or discovery["status"] == "running"
                   or bool(engine.get("checking")) or bool(engine.get("busy")))
     comfy_link = f'<a href="{esc(comfy_url)}">Open ComfyUI</a>' if comfy_url else "Open ComfyUI from the switcher"
-    body = (f'<p class="message" role="status">{esc(message)}</p>' if message else '') + ('<div class="section-links" aria-label="Page sections"><a href="#hybrid-memory">GPU + RAM</a><a href="#specific-search">Search Hugging Face</a><a href="#text-models">Text and code</a><a href="#media-models">Image and video</a><a href="#discovered-models">Recent discoveries</a><a href="#installed-models">Installed</a></div>'
-            + hybrid_box + search_section
-            + '<div class="overview-grid"><section class="card" id="hardware">' + hardware_line + '</section><section class="card" id="engine">' + engine_box + '</section></div>'
-            + '<h2 id="text-models">Text and code models</h2><p class="note">Top 10 reviewed Hugging Face GGUF candidates, including already installed models. New downloads use the selected GPU/RAM preference and available disk. '
-              'Features describe intended use, not measured quality. Tokens/s is a broad estimate calibrated from completed short-prompt runs on this GPU; RAM-assisted speeds have no comparable estimate. Run a benchmark after installation. '
-              'Context is a conservative serving target chosen from GGUF weight size and detected VRAM, capped by the model family native limit; it is configured on installation and has not been load-tested at full length. '
-              'Downloads verify the exact Hugging Face file size and SHA256. Installation does not activate the model. Text serving only; image input needs a separate projector.</p>'
-            + f'<form method="get" action="/models"><label for="ablit">Abliterated model preference</label> '
-              f'<select id="ablit" name="ablit"><option value="1"{selected_on}>Prefer abliterated</option>'
-              f'<option value="0"{selected_off}>No preference</option></select> <button type="submit">Update recommendations</button></form>'
-            + '<div class="scroll"><table><thead><tr><th>#</th><th>Model</th><th>Suitable for</th><th>Abliterated</th><th>Download</th><th>Estimated speed</th><th>Context on this hardware</th><th>Status</th><th>Action</th></tr></thead>'
-              f'<tbody>{"".join(rows) if rows else "<tr><td colspan=9>No candidates verified or fitting this hardware right now.</td></tr>"}</tbody></table></div>'
-            + '<h2 id="discovered-models">Recent Hugging Face GGUF discoveries</h2>'
-              '<p class="note">These are the newest size-fitting GGUF files found from selected publishers, separate from the reviewed top 10. '
-              'Refreshes happen daily when this page opens or when you use the search below. A discovery is not a quality recommendation. '
-              'Download and stage verifies the exact file size and SHA256, then creates a stopped serving container; activation is a separate action. '
-              'Engine compatibility and context length are untested until the model is loaded and benchmarked. '
-              'Search for a model family such as Inkling to find a recent release that is no longer in the newest ten.</p>'
-            + f'<form method="post" action="/models/refresh"><input type="hidden" name="token" value="{esc(csrf)}">'
-              f'<label for="model-search">Search models</label> <input id="model-search" name="search" maxlength="64" value="{esc(discovery.get("query") or "")}" placeholder="Blank for newest"> '
-              '<button type="submit">Refresh Hugging Face catalog</button></form>'
-              f'<p>Catalog refresh: {discovery_status}</p>'
-            + '<div class="scroll"><table class="results-table"><thead><tr><th>#</th><th>Model</th><th>Published UTC</th><th>GGUF file</th><th>Size</th><th>Source type</th><th>Abliterated</th><th>Engine status</th><th>Action</th></tr></thead>'
-              f'<tbody>{"".join(discovery_rows) if discovery_rows else "<tr><td colspan=9>No matching, verified GGUF files are in this refresh.</td></tr>"}</tbody></table></div>'
-            + '<h2 id="installed-models">Installed from this page</h2><div class="scroll"><table class="installed-models-table"><tr><th>Model</th><th>Configured context</th><th>Installed UTC</th><th>Action</th></tr>'
-              f'{"".join(installed_rows) if installed_rows else "<tr><td colspan=4>None yet</td></tr>"}</table></div>'
-            + '<h2 id="media-models">Image and video models for ComfyUI</h2><p class="note">A separate top 10 chosen for the detected GPU, RAM, and available media storage. '
-              'The abliteration selector above also applies here: when preferred, Z-Image uses an abliterated Qwen prompt encoder; other entries have no verified abliterated bundle. '
-              'VRAM values are conservative starting targets, not measured peaks; video resolution and clip length affect memory use. '
-              'Time ranges are rough planning estimates for an RTX 3090 24 GiB, not completed benchmarks on this machine. '
-              'Image estimates cover one 1024×1024 render; image edit means one image-to-image or reference edit. '
-              'Video estimates cover 30 seconds at 24 fps assembled from shorter clips at about 720p. These installs do not add a 1080p upscaler, so native 1080p times are unavailable. '
-              'NA means the listed bundle is not intended for that task. Other GPUs show Uncalibrated until measured. '
-              'Each install places every required checkpoint, text encoder, and VAE in the ComfyUI model folders, reusing matching files already present. '
-              'Downloads verify Hugging Face file size and SHA256. Installing files does not start ComfyUI or select a workflow. '
-              f'Use the linked workflow guide, then {comfy_link} and refresh its model lists if needed.</p>'
-            + '<div class="scroll"><table class="results-table"><thead><tr><th>#</th><th>Type</th><th>Model</th><th>Suitable for</th><th>Abliterated</th><th>VRAM target</th><th>Files</th><th>Text → image</th><th>Image edit</th><th>30s 720p video</th><th>30s 1080p video</th><th>Status</th><th>Workflow</th><th>Action</th></tr></thead>'
-              f'<tbody>{"".join(media_rows) if media_rows else "<tr><td colspan=14>No verified image or video candidates fit this hardware right now.</td></tr>"}</tbody></table></div>'
-            + '<h2>Recent image and video installations</h2><div class="scroll"><table><tr><th>Model</th><th>Status</th><th>Stage</th><th>Error</th></tr>'
-              f'{"".join(media_job_rows) if media_job_rows else "<tr><td colspan=4>No media downloads yet</td></tr>"}</table></div>'
-            + '<h2>Recent installations</h2><div class="scroll"><table><tr><th>Model</th><th>Status</th><th>Stage</th><th>Error</th></tr>'
-              f'{"".join(job_rows) if job_rows else "<tr><td colspan=4>No download jobs yet</td></tr>"}</table></div>')
+    tab_buttons = ''.join(f'<button type="button" role="tab" id="button-{tab}" aria-controls="tab-{tab}" '
+                          f'aria-selected="{str(tab == "system").lower()}" data-tab-target="{tab}">{label}</button>'
+                          for tab, label in zip(MODEL_TABS, MODEL_TAB_LABELS))
+    recent_rows = []
+    for item in installed:
+        recent_rows.append(f'<tr data-type="language"><td>Language</td><td>{installed_model_identity(item)}</td>'
+                           f'<td>{esc(item.get("installed_at"))}</td><td>Installed</td></tr>')
+    owned_media_ids = {item['candidate_id'] for item in media_owned}
+    for item in media_suggestions:
+        if item.get("installed") and item['id'] not in owned_media_ids:
+            kind = item["kind"].lower()
+            recent_rows.append(f'<tr data-type="{esc(kind)}"><td>{esc(item["kind"])}</td>'
+                               f'<td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["files"][0][0])}</td>'
+                               '<td>Installed file</td><td>Ready in ComfyUI</td></tr>')
+    for item in media_owned:
+        recent_rows.append(f'<tr data-type="{esc(item["role"])}"><td>{esc(item["role"].title())}</td>'
+                           f'<td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}</td>'
+                           f'<td>{esc(item["installed_at"])}</td><td>Installed from Hugging Face</td></tr>')
+    for item in civitai_installed:
+        recent_rows.append(f'<tr data-type="{esc(item["role"])}"><td>{esc(item["role"].title())}</td>'
+                           f'<td><strong>{esc(item["name"])}</strong><br><a href="{esc(item["source_url"])}" target="_blank" rel="noopener noreferrer">Civitai source</a></td>'
+                           f'<td>{esc(item["installed_at"])}</td><td>Installed from Civitai</td></tr>')
+    from pathlib import Path
+    audio_root = Path('/app/data/multimodal')
+    for size in ('tiny', 'base', 'small'):
+        if any((audio_root / 'asr-models').glob('models--Systran--faster-whisper-' + size + '/snapshots/*/model.bin')):
+            recent_rows.append(f'<tr data-type="transcription"><td>Transcription</td><td>Whisper {size}</td><td>Installed file</td><td>Available</td></tr>')
+    for voice in ('en_US-lessac-medium', 'en_US-joe-medium'):
+        if (audio_root / 'piper-voices' / (voice + '.onnx')).is_file():
+            recent_rows.append(f'<tr data-type="speech"><td>Speech</td><td>Piper {voice}</td><td>Installed file</td><td>Available</td></tr>')
+    recent_buttons = ''.join(f'<button type="button" aria-selected="{str(tab == "all").lower()}" '
+                             f'data-recent-target="{tab}">{label}</button>'
+                             for tab, label in zip(('all',) + MODEL_TABS[1:], ('All',) + MODEL_TAB_LABELS[1:]))
+    system_panel = (hybrid_box + '<div class="overview-grid"><section class="card" id="hardware">' + hardware_line +
+                    '</section><section class="card" id="engine">' + engine_box + '</section></div>' + cpu_note +
+                    '<section class="card"><h2>Recently installed</h2><div class="recent-tab-list" aria-label="Installed model types">' + recent_buttons + '</div>'
+                    '<div class="scroll"><table class="recent-install-table"><thead><tr><th>Type</th><th>Model</th><th>Installed</th><th>Status</th></tr></thead><tbody>' +
+                    (''.join(recent_rows) if recent_rows else '<tr><td colspan="4">No switcher-managed models installed yet.</td></tr>') + '</tbody></table></div></section>' +
+                    '<section class="card"><h2>Recent installation jobs</h2><div class="scroll"><table><tr><th>Model</th><th>Status</th><th>Stage</th><th>Error</th></tr>' +
+                    (''.join(job_rows + media_job_rows + [f'<tr><td>{esc(job["candidate_id"])}</td><td>{esc(job["status"])}</td><td>{esc(job["stage"])}</td><td>{esc(job["error"])}</td></tr>' for job in civitai_jobs])
+                     if job_rows or media_job_rows or civitai_jobs else '<tr><td colspan="4">No download jobs yet.</td></tr>') + '</table></div></section>')
+    language_panel = (search_section + '<h2 id="text-models">Recommended language models</h2>'
+                      '<p class="note">Top reviewed GGUF choices for this hardware. Downloading does not activate a model; use its installed row to activate it.</p>'
+                      f'<form method="get" action="/models"><input type="hidden" name="tab" value="language"><label for="ablit">Abliterated preference</label> '
+                      f'<select id="ablit" name="ablit"><option value="1"{selected_on}>Prefer abliterated</option><option value="0"{selected_off}>No preference</option></select>'
+                      ' <button type="submit">Update recommendations</button></form>'
+                      '<div class="scroll"><table><thead><tr><th>#</th><th>Model</th><th>Suitable for</th><th>Abliterated</th><th>Download</th><th>Estimated speed</th><th>Context on this hardware</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
+                      (''.join(rows) if rows else '<tr><td colspan="9">No suitable reviewed candidates found.</td></tr>') + '</tbody></table></div>'
+                      '<h2 id="discovered-models">Recent Hugging Face discoveries</h2>'
+                      f'<form method="post" action="/models/refresh"><input type="hidden" name="token" value="{esc(csrf)}">'
+                      f'<label for="model-search">Search models</label> <input id="model-search" name="search" maxlength="64" value="{esc(discovery.get("query") or "")}" placeholder="Blank for newest"> '
+                      '<button type="submit">Refresh Hugging Face catalog</button></form>'
+                      f'<p>Catalog refresh: {discovery_status}</p>'
+                      '<div class="scroll"><table class="results-table"><thead><tr><th>#</th><th>Model</th><th>Published UTC</th><th>GGUF file</th><th>Size</th><th>Source type</th><th>Abliterated</th><th>Engine status</th><th>Action</th></tr></thead><tbody>' +
+                      (''.join(discovery_rows) if discovery_rows else '<tr><td colspan="9">No verified GGUF discoveries in this refresh.</td></tr>') + '</tbody></table></div>'
+                      '<h2 id="installed-models">Installed from the switcher</h2><div class="scroll"><table class="installed-models-table"><tr><th>Model</th><th>Context</th><th>Installed UTC</th><th>Action</th></tr>' +
+                      (''.join(installed_rows) if installed_rows else '<tr><td colspan="4">None yet.</td></tr>') + '</table></div>')
+    media_panels = {}
+    media_search = media_search or {}
+    civitai = civitai or {}
+    civitai_installed_ids = {item['id'] for item in civitai_installed}
+    civitai_running = {item['candidate_id']: item['status'] for item in civitai_jobs if item['status'] in ('queued', 'running')}
+    for kind in ('Image', 'Inpainting', 'Video'):
+        tab = kind.lower()
+        role_items = [item for item in media_suggestions if item['kind'] == kind]
+        installed_items = [item for item in role_items if item.get('installed')]
+        hf_search = media_search.get(tab) or {'query': '', 'items': []}
+        hf_results = []
+        for item in hf_search.get('items', []):
+            installed_here = all((Path('/app/media_models') / destination).is_file() for _, _, destination in item['files'])
+            state = 'Installed' if installed_here else media_installing.get(item['id'], 'Available')
+            hf_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}</td>'
+                              f'<td>{esc(item["total_gb"])} GB</td><td>{"Manual ComfyUI workflow" if item.get("profile_role") == "manual" else "Candidate for Task profiles; load test required"}</td>'
+                              f'<td>{esc(state)}</td><td><form method="post" action="/models/media/install">'
+                              f'<input type="hidden" name="token" value="{esc(csrf)}"><input type="hidden" name="candidate" value="{esc(item["id"])}">'
+                              f'<button type="submit"{" disabled" if state != "Available" else ""}>{"Download and install" if state == "Available" else esc(state)}</button></form></td></tr>')
+        owned_in_role = [item for item in media_owned if item['role'] == tab]
+        owned_ids = {item['candidate_id'] for item in owned_in_role}
+        installed_media = ''.join(
+            f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}'
+            f'<br><small>{esc(item["destination"])}</small></td><td>Installed {esc(item["installed_at"])}; '
+            'use a compatible Task profile or manual ComfyUI workflow</td>'
+            f'<td><a href="/profiles">Task profiles</a> · {comfy_link} '
+            f'<details class="model-action-panel danger"><summary>Uninstall</summary>'
+            f'<form method="post" action="/models/media/uninstall"><input type="hidden" name="token" value="{esc(csrf)}">'
+            f'<input type="hidden" name="role" value="{tab}"><input type="hidden" name="candidate" value="{esc(item["candidate_id"])}">'
+            '<label><input type="checkbox" name="delete_ack" value="1" required> Delete this model file</label>'
+            '<button type="submit">Uninstall</button></form></details></td></tr>'
+            for item in owned_in_role)
+        installed_media += ''.join(
+            f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["files"][0][0])}</td>'
+            '<td>Existing file; switcher ownership was not recorded</td>'
+            f'<td><a href="/profiles">Task profiles</a> · {comfy_link}</td></tr>'
+            for item in installed_items if item['id'] not in owned_ids)
+        civitai_search = civitai.get(tab) or {'query': '', 'items': []}
+        civitai_results = []
+        for item in civitai_search.get('items', []):
+            state = ('Installed' if item['id'] in civitai_installed_ids else
+                     civitai_running.get(item['id'], 'Available'))
+            button = (f'<form method="post" action="/models/civitai/install"><input type="hidden" name="token" value="{esc(csrf)}">'
+                      f'<input type="hidden" name="role" value="{tab}"><input type="hidden" name="candidate" value="{esc(item["id"])}">'
+                      f'<button type="submit"{" disabled" if state != "Available" else ""}>{"Download and install" if state == "Available" else esc(state)}</button></form>')
+            civitai_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br><a href="{esc(item["source_url"])}" target="_blank" rel="noopener noreferrer">Civitai source</a></td>'
+                                   f'<td>{esc(item["base_model"])}</td><td>{esc(item["file"])}</td><td>{esc(item["size_gb"])} GB</td>'
+                                   f'<td>{"Profile selectable (SDXL)" if item["profile_ready"] else "Manual ComfyUI workflow; companion files may be needed"}</td>'
+                                   f'<td>{esc(state)}</td><td>{button}</td></tr>')
+        civitai_installed_rows = []
+        for item in civitai_installed:
+            if item['role'] != tab:
+                continue
+            delete = (f'<details class="model-action-panel danger"><summary>Uninstall</summary>'
+                      f'<form method="post" action="/models/civitai/uninstall"><input type="hidden" name="token" value="{esc(csrf)}">'
+                      f'<input type="hidden" name="role" value="{tab}"><input type="hidden" name="candidate" value="{esc(item["id"])}">'
+                      '<label><input type="checkbox" name="delete_ack" value="1" required> Delete this model file</label>'
+                      '<button type="submit">Uninstall</button></form></details>')
+            select_link = '<a href="/profiles">Select in profile</a>' if item.get('profile_ready') else comfy_link + ' · manual workflow'
+            civitai_installed_rows.append(f'<tr><td>{esc(item["name"])}<br><a href="{esc(item["source_url"])}" target="_blank" rel="noopener noreferrer">Civitai source</a></td>'
+                                          f'<td>{esc(item["destination"])}</td><td>{esc(item["installed_at"])}</td>'
+                                          f'<td>{select_link} {delete}</td></tr>')
+        civitai_block = ''
+        if tab in ('image', 'video'):
+            civitai_block = (f'<h3>Search Civitai {tab} checkpoints</h3>'
+                             '<p class="note">Results require a published SafeTensor or GGUF file and a SHA256 checksum. '
+                             'A checkpoint may need other ComfyUI files or a manual workflow. Only SDXL image checkpoints are selectable by the built-in image profile; '
+                             'installing a video checkpoint alone does not enable a video profile.</p>'
+                             f'<form method="post" action="/models/civitai/search"><input type="hidden" name="token" value="{esc(csrf)}">'
+                             f'<input type="hidden" name="role" value="{tab}"><label for="civitai-{tab}">Search Civitai</label> '
+                             f'<input id="civitai-{tab}" name="query" type="text" maxlength="100" required value="{esc(civitai_search.get("query", ""))}" placeholder="Model name"> '
+                             '<button type="submit">Search Civitai</button></form>'
+                             '<details><summary>Civitai download API key (optional for search)</summary>'
+                             f'<p>{"An API key is saved on this server." if civitai_token_set else "No API key saved. Some downloads require one."} '
+                             'Create a key in your Civitai account settings; it is sent only from the server to Civitai.</p>'
+                             f'<form method="post" action="/models/civitai/token"><input type="hidden" name="token" value="{esc(csrf)}">'
+                             f'<input type="hidden" name="role" value="{tab}"><label>API key <input name="api_key" type="password" maxlength="500" required autocomplete="off"></label> '
+                             '<button type="submit">Save key</button></form>'
+                             f'<form method="post" action="/models/civitai/token"><input type="hidden" name="token" value="{esc(csrf)}">'
+                             f'<input type="hidden" name="role" value="{tab}"><button name="remove" value="1" type="submit">Remove saved key</button></form></details>'
+                             '<div class="scroll"><table><thead><tr><th>Model</th><th>Base</th><th>File</th><th>Size</th><th>Profile fit</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
+                             (''.join(civitai_results) if civitai_results else '<tr><td colspan="7">Search Civitai to see verified checkpoint files.</td></tr>') + '</tbody></table></div>'
+                             '<h3>Installed from Civitai</h3><div class="scroll"><table><thead><tr><th>Model</th><th>File</th><th>Installed UTC</th><th>Action</th></tr></thead><tbody>' +
+                             (''.join(civitai_installed_rows) if civitai_installed_rows else '<tr><td colspan="4">None yet.</td></tr>') + '</tbody></table></div>')
+        media_panels[tab] = (f'<h2>{kind} models</h2><p class="note">Verified Hugging Face bundles for {kind.lower()} work. '
+                             'Install verifies file sizes and SHA256. Some model families require a manual ComfyUI workflow; '
+                             'their row says so, and they are not automatically selectable in Task profiles. ' +
+                             ('The full Diffusers FLUX.1-dev Abliterated V2 repository is not a ComfyUI checkpoint; '
+                              'search for anlord/Flux-12B-abliterated-V2-GGUF to install its validated GGUF conversion and companion files.'
+                              if tab == 'image' else '') + '</p>'
+                             f'<form method="post" action="/models/media/search"><input type="hidden" name="token" value="{esc(csrf)}">'
+                             f'<input type="hidden" name="role" value="{tab}"><label for="search-{tab}">Search Hugging Face</label> '
+                             f'<input id="search-{tab}" name="query" type="text" maxlength="100" value="{esc(hf_search.get("query", ""))}" placeholder="Model or owner/repository"> '
+                             '<button type="submit">Search Hugging Face</button></form>'
+                             '<div class="scroll"><table><thead><tr><th>Model</th><th>Bundle size</th><th>Profile support</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
+                             (''.join(hf_results) if hf_results else '<tr><td colspan="5">Search for verified Hugging Face model bundles.</td></tr>') + '</tbody></table></div>'
+                             '<div class="scroll"><table class="results-table"><thead><tr><th>#</th><th>Type</th><th>Model</th><th>Suitable for</th><th>Abliterated</th><th>VRAM</th><th>Files</th><th>Text → image</th><th>Image edit</th><th>30s 720p video</th><th>30s 1080p video</th><th>Status</th><th>Workflow</th><th>Action</th></tr></thead><tbody>' +
+                             (''.join(media_rows.get(kind, [])) if media_rows.get(kind) else '<tr><td colspan="14">No verified bundle fits this hardware.</td></tr>') + '</tbody></table></div>'
+                             '<h3>Installed from the switcher</h3><div class="scroll"><table><thead><tr><th>Model</th><th>How to use</th><th>Action</th></tr></thead><tbody>' +
+                             (installed_media if installed_media else '<tr><td colspan="3">None yet.</td></tr>') + '</tbody></table></div>' + civitai_block)
+    audio_search = audio_search or {}
+    def audio_panel(role, label, supported):
+        found = audio_search.get(role) or {'query': '', 'items': []}
+        active_downloads = {}
+        for job in audio_jobs:
+            try:
+                request = json.loads(job['request_json'])
+                if request.get('role') == role and request.get('model') in supported:
+                    active_downloads.setdefault(request['model'], job['status'])
+            except (ValueError, TypeError, KeyError):
+                pass
+        def installed(model):
+            return (any((audio_root / 'asr-models').glob('models--Systran--faster-whisper-' + model + '/snapshots/*/model.bin'))
+                    if role == 'transcription' else (audio_root / 'piper-voices' / (model + '.onnx')).is_file())
+        def row(model, repo, searched=False):
+            ready = installed(model)
+            status = 'Installed' if ready else active_downloads.get(model, 'Not installed')
+            action = ('<a href="/profiles">Select in Task profiles</a>' if ready else
+                      f'<form method="post" action="/models/audio/install"><input type="hidden" name="token" value="{esc(csrf)}">'
+                      f'<input type="hidden" name="role" value="{role}"><input type="hidden" name="model" value="{esc(model)}">'
+                      f'<button type="submit"{" disabled" if status in ("queued", "running") or not searched else ""}>'
+                      f'{"Download and install" if searched and status == "Not installed" else esc(status)}</button></form>')
+            if ready:
+                action += (f' <details class="model-action-panel danger"><summary>Uninstall</summary>'
+                           f'<form method="post" action="/models/audio/uninstall"><input type="hidden" name="token" value="{esc(csrf)}">'
+                           f'<input type="hidden" name="role" value="{role}"><input type="hidden" name="model" value="{esc(model)}">'
+                           '<label><input type="checkbox" name="delete_ack" value="1" required> Delete cached weights</label>'
+                           '<button type="submit">Uninstall</button></form></details>')
+            return (f'<tr><td>{esc("Whisper " if role == "transcription" else "Piper ")}{esc(model)}</td>'
+                    f'<td>{hugging_face_source(repo)}</td><td>{esc(status)}</td><td>{action}</td></tr>')
+        known = {item['model'] for item in found.get('items', [])}
+        search_rows = ''.join(row(item['model'], item['repo'], True) for item in found.get('items', []))
+        all_rows = ''.join(row(model, repo, model in known) for model, repo in supported.items())
+        return (f'<h2>{esc(label)} models</h2><p>These are the Hugging Face models supported by the installed CPU audio worker. '
+                'Search verifies availability before downloading. Select the model in Task profiles after installation. '
+                'Audio task endpoints do not use text-model API IDs.</p>'
+                f'<form method="post" action="/models/audio/search"><input type="hidden" name="token" value="{esc(csrf)}">'
+                f'<input type="hidden" name="role" value="{role}"><label for="audio-search-{role}">Search Hugging Face</label> '
+                f'<input id="audio-search-{role}" name="query" type="text" maxlength="100" required '
+                f'value="{esc(found.get("query", ""))}" placeholder="Model name or repository"> '
+                '<button type="submit">Search Hugging Face</button></form>'
+                '<div class="scroll"><table><thead><tr><th>Model</th><th>Source</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
+                (search_rows if search_rows else '<tr><td colspan="4">No supported models matched this search.</td></tr>') +
+                '</tbody></table></div><h3>Supported models and installed state</h3>'
+                '<div class="scroll"><table><thead><tr><th>Model</th><th>Source</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
+                all_rows + '</tbody></table></div>')
+    transcription_panel = audio_panel('transcription', 'Transcription',
+                                      {size: 'Systran/faster-whisper-' + size for size in ('tiny', 'base', 'small')})
+    speech_panel = audio_panel('speech', 'Speech generation',
+                               {voice: 'rhasspy/piper-voices' for voice in ('en_US-lessac-medium', 'en_US-joe-medium')})
+    panels = {'system': system_panel, 'language': language_panel, 'image': media_panels['image'],
+              'inpainting': media_panels['inpainting'], 'video': media_panels['video'],
+              'transcription': transcription_panel, 'speech': speech_panel}
+    body = ((f'<p class="message" role="status">{esc(message)}</p>' if message else '') + TAB_STYLE +
+            '<div class="model-tab-list" role="tablist" aria-label="Model types">' + tab_buttons + '</div>' +
+            ''.join(f'<section class="model-tab-panel" id="tab-{tab}" role="tabpanel" aria-labelledby="button-{tab}">{panels[tab]}</section>' for tab in MODEL_TABS) +
+            TAB_SCRIPT)
     return shell("Hugging Face model recommendations", body,
                  refresh=refreshing or (search or {}).get("status") == "running", wide=True)

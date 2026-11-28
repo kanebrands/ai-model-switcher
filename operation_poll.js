@@ -36,6 +36,79 @@
   poll();
 })();
 
+/* Find Models tabs keep their forms in place while changing the visible role. */
+(() => {
+  const tabs = [...document.querySelectorAll('[data-tab-target]')];
+  if (!tabs.length) return;
+  const root = document.documentElement;
+  const allowed = tabs.map(tab => tab.dataset.tabTarget);
+  function activate(which) {
+    if (!allowed.includes(which)) which = 'system';
+    root.dataset.modelTab = which;
+    try { sessionStorage.setItem('model-tab', which); } catch (_) {}
+    tabs.forEach(tab => {
+      const selected = tab.dataset.tabTarget === which;
+      tab.setAttribute('aria-selected', String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+    });
+  }
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => activate(tab.dataset.tabTarget));
+    tab.addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
+        (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+      activate(tabs[next].dataset.tabTarget);
+      tabs[next].focus();
+    });
+  });
+  let saved = '';
+  try { saved = sessionStorage.getItem('model-tab') || ''; } catch (_) {}
+  activate(new URLSearchParams(location.search).get('tab') || saved || 'system');
+  const recent = [...document.querySelectorAll('[data-recent-target]')];
+  function selectRecent(which) {
+    root.dataset.recentTab = which;
+    recent.forEach(tab => tab.setAttribute('aria-selected', String(tab.dataset.recentTarget === which)));
+  }
+  recent.forEach(tab => tab.addEventListener('click', () => selectRecent(tab.dataset.recentTarget)));
+  selectRecent('all');
+})();
+
+/* Switch task profiles without replacing their model tables and forms. */
+(() => {
+  const root = document.querySelector('.profile-tabs-card');
+  if (!root) return;
+  const tabs = [...root.querySelectorAll('[data-profile-tab]')];
+  const panels = [...root.querySelectorAll('.profile-panel')];
+  function select(tab, focus = false) {
+    try { sessionStorage.setItem('profile-tab', tab.dataset.profileTab); } catch (_) {}
+    tabs.forEach(item => {
+      const selected = item === tab;
+      item.setAttribute('aria-selected', String(selected));
+      item.tabIndex = selected ? 0 : -1;
+    });
+    panels.forEach(panel => {
+      panel.hidden = panel.id !== 'profile-panel-' + tab.dataset.profileTab;
+    });
+    if (focus) tab.focus();
+  }
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => select(tab));
+    tab.addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
+        (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+      select(tabs[next], true);
+    });
+  });
+  let saved = '';
+  try { saved = sessionStorage.getItem('profile-tab') || ''; } catch (_) {}
+  if (tabs.length) select(tabs.find(tab => tab.dataset.profileTab === saved) ||
+                          tabs.find(tab => tab.getAttribute('aria-selected') === 'true') || tabs[0]);
+})();
+
 /* Keep the hero honest while a selected model loads, exits, or becomes ready. */
 (() => {
   const badge = document.querySelector('[data-workload-badge]');

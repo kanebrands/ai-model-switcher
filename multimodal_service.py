@@ -25,7 +25,8 @@ CONTROLLER = os.environ.get("MULTIMODAL_CONTROLLER", "http://gpu-control:8001")
 ROUTES = {"/v1/documents/parse": "pdf", "/v1/ocr": "ocr",
           "/v1/audio/transcriptions": "transcription", "/v1/audio/speech": "speech",
           "/v1/images/generations": "image", "/v1/images/edits": "image_edit",
-          "/v1/videos/generations": "video"}
+          "/v1/videos/generations": "video",
+          "/internal/audio-models/install": "audio_model_install"}
 
 
 def controller(action, ident):
@@ -58,6 +59,9 @@ def worker(kinds):
             elif kind == "speech":
                 result, artifact, mime = workers.speech(job)
                 store.complete(job["id"], result, artifact, mime)
+            elif kind == "audio_model_install":
+                store.update(job["id"], stage="downloading audio model")
+                store.complete(job["id"], workers.install_audio_model(job))
             elif kind in ("image", "image_edit", "video"):
                 prepared = None
                 if kind == "image_edit":
@@ -143,6 +147,13 @@ class Handler(BaseHTTPRequestHandler):
             private = request.pop("private", False)
             if type(private) is not bool:
                 raise ValueError("private must be true or false")
+            if kind == "audio_model_install":
+                if owner != "switcher-controller" or private:
+                    raise ValueError("Audio model installation is controller-only")
+                if (request.get("role"), request.get("model")) not in {
+                    ("transcription", size) for size in ("tiny", "base", "small")
+                } | {("speech", voice) for voice in ("en_US-lessac-medium", "en_US-joe-medium")}:
+                    raise ValueError("Unsupported audio model")
             if private:
                 request["_private"] = True
             profile = select_task_models(ROOT, os.environ.get("COMFY_MODEL_DIR", "/app/media_models"))

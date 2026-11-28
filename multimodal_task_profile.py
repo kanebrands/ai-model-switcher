@@ -36,13 +36,13 @@ def select_task_models(data_root, media_root):
     audio = saved.get("audio") if isinstance(saved.get("audio"), dict) else {}
     checkpoints = media_root / "checkpoints"
     diffusion = media_root / "diffusion_models"
-    base = _choice(checkpoints, (active.get("image_checkpoint"), creative.get("image_checkpoint"),
-                                 *sorted(path.name for path in checkpoints.glob("*.safetensors"))),
-                   lambda name: "inpaint" not in name.lower() and
-                   ("xl" in name.lower() or "sdxl" in name.lower()))
-    inpaint = _choice(checkpoints, (active.get("image_edit_checkpoint"), creative.get("image_edit_checkpoint"),
-                                    *sorted(path.name for path in checkpoints.glob("*inpaint*.safetensors"))),
-                      lambda name: "inpaint" in name.lower())
+    base = (_choice(checkpoints, (active.get("image_checkpoint"), creative.get("image_checkpoint"))) or
+            _choice(checkpoints, sorted(path.name for path in checkpoints.glob("*.safetensors")),
+                    lambda name: "inpaint" not in name.lower() and
+                    ("xl" in name.lower() or "sdxl" in name.lower())))
+    inpaint = (_choice(checkpoints, (active.get("image_edit_checkpoint"), creative.get("image_edit_checkpoint"))) or
+               _choice(checkpoints, sorted(path.name for path in checkpoints.glob("*inpaint*.safetensors")),
+                       lambda name: "inpaint" in name.lower()))
     complete_video = all((media_root / item).is_file() for item in
                          ("text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "vae/wan_2.1_vae.safetensors"))
     video_model = (_choice(diffusion, (active.get("video_model"), video.get("video_model"),

@@ -12,6 +12,7 @@ import zipfile
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import sqlite3
 import threading
@@ -26,6 +27,7 @@ import benchmark_views
 from model_catalog import BY_ID, ModelManager, model_display_name
 from media_catalog import MediaManager, MEDIA_BY_ID
 from catalog_discovery import CatalogDiscovery
+from civitai_catalog import CivitaiCatalog
 from engine_updates import EngineUpdates
 from context_tuning import ContextTuner, context_presets
 from webui_updates import WebUIUpdates
@@ -40,6 +42,64 @@ import image_edit_views
 
 PROFILE_PATH = "/app/data/multimodal/active_profile.json"
 PROFILE_LIBRARY_PATH = "/app/data/multimodal/profile_library.json"
+AUDIO_SEARCH = {"transcription": {"query": "", "items": []}, "speech": {"query": "", "items": []}}
+AUDIO_MODELS = {
+    "transcription": [(size, f"Systran/faster-whisper-{size}") for size in ("tiny", "base", "small")],
+    "speech": [(voice, "rhasspy/piper-voices") for voice in ("en_US-lessac-medium", "en_US-joe-medium")],
+}
+
+
+def search_audio_models(role, query):
+    if role not in AUDIO_MODELS or not isinstance(query, str) or not 2 <= len(query.strip()) <= 100:
+        raise ValueError("Enter a 2–100 character transcription or speech search")
+    query = query.strip()
+    matching = [(model, repo) for model, repo in AUDIO_MODELS[role]
+                if query.lower() in (model + " " + repo).lower()]
+    items = []
+    for model, repo in matching:
+        url = "https://huggingface.co/api/models/" + urllib.parse.quote(repo, safe="/")
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "ai-model-switcher/1"}), timeout=20) as response:
+            info = json.load(response)
+        if info.get("gated") or info.get("private"):
+            continue
+        items.append({"model": model, "repo": repo})
+    AUDIO_SEARCH[role] = {"query": query, "items": items}
+    return items
+
+
+def audio_install_jobs():
+    path = Path("/app/data/multimodal/jobs.sqlite3")
+    if not path.is_file():
+        return []
+    with sqlite3.connect(path) as db:
+        db.row_factory = sqlite3.Row
+        return [dict(row) for row in db.execute(
+            "SELECT id, status, stage, error, request_json, created_at FROM jobs "
+            "WHERE owner='switcher-controller' AND kind='audio_model_install' "
+            "ORDER BY rowid DESC LIMIT 20")]
+
+
+def uninstall_audio_model(role, model):
+    if (role, model) not in {(kind, name) for kind, choices in AUDIO_MODELS.items()
+                              for name, _ in choices}:
+        raise ValueError("Unsupported audio model")
+    active = multimodal_profiles.load(PROFILE_PATH) or {}
+    selected = active.get("asr_model" if role == "transcription" else "tts_model")
+    if selected == model:
+        raise ValueError("Select a different audio model in the active Task profile first")
+    root = Path("/app/data/multimodal")
+    if role == "transcription":
+        target = root / "asr-models" / ("models--Systran--faster-whisper-" + model)
+        if target.is_symlink() or not target.resolve().is_relative_to(root.resolve()):
+            raise ValueError("Unsafe audio model path")
+        if target.is_dir():
+            shutil.rmtree(target)
+    else:
+        for suffix in (".onnx", ".onnx.json"):
+            target = root / "piper-voices" / (model + suffix)
+            if target.is_symlink() or not target.resolve().is_relative_to(root.resolve()):
+                raise ValueError("Unsafe audio model path")
+            target.unlink(missing_ok=True)
 
 
 def profile_model_info(modes=()):
@@ -108,8 +168,17 @@ def profile_recommendations():
                  if mode not in ("media", "hf-qwen3-06b-planner") and
                  workload_state(container) != "not created"}
     checkpoints = sorted(path.name for path in (Path("/app/media_models") / "checkpoints").glob("*.safetensors"))
-    image_checkpoints = [name for name in checkpoints if "inpaint" not in name.lower() and
-                         ("xl" in name.lower() or "sdxl" in name.lower())]
+    owned_media = MEDIA_MANAGER.owned()
+    supported_image_files = {Path(item["destination"]).name for item in owned_media
+                             if item["role"] == "image" and item["destination"].startswith("checkpoints/")}
+    supported_image_files.update(Path(item["destination"]).name for item in CIVITAI.installed("image")
+                                 if item.get("profile_ready") and item["destination"].startswith("checkpoints/"))
+    image_checkpoints = [name for name in checkpoints if
+                         ("inpaint" not in name.lower() and ("xl" in name.lower() or "sdxl" in name.lower()))
+                         or name in supported_image_files]
+    edit_checkpoints = [name for name in checkpoints if "inpaint" in name.lower() or
+                        name in {Path(item["destination"]).name for item in owned_media
+                                 if item["role"] == "inpainting" and item["destination"].startswith("checkpoints/")}]
     media_ready = (hardware.get("gpu_provider") == "nvidia" and
                    workload_state(MEDIA) != "not created")
     media_models = Path("/app/media_models")
@@ -120,7 +189,7 @@ def profile_recommendations():
             (media_models / name).is_file() for name in video_companions) else [])
     rows = multimodal_profiles.recommend(hardware, available, media_ready,
                                          os.environ.get("AI_MULTIMODAL_ENABLED") == "1", checkpoints,
-                                         active_mode(), video_bundles, image_checkpoints)
+                                         active_mode(), video_bundles, image_checkpoints, edit_checkpoints)
     info = profile_model_info(available)
     for row in rows:
         if row["text_modes"]:
@@ -308,6 +377,7 @@ def switch(target, internal=False):
 BENCHMARKS = BenchmarkManager(switch)
 MODEL_MANAGER = ModelManager(BENCHMARKS.path, os.environ["BENCHMARK_API_KEY"])
 MEDIA_MANAGER = MediaManager(BENCHMARKS.path)
+CIVITAI = CivitaiCatalog(BENCHMARKS.path, os.environ["MEDIA_MODEL_DIR"], "/app/data/civitai-token")
 DISCOVERY = CatalogDiscovery(BENCHMARKS.path, MODEL_MANAGER)
 ENGINE_UPDATES = EngineUpdates(BENCHMARKS.path, os.environ["BENCHMARK_API_KEY"])
 CONTEXT_TUNER = ContextTuner(BENCHMARKS.path, MODEL_MANAGER, os.environ["BENCHMARK_API_KEY"])
@@ -965,7 +1035,14 @@ class Handler(BaseHTTPRequestHandler):
                                                   "Model uninstalled. Benchmarks were retained." if
                                                   urllib.parse.parse_qs(path.query).get("removed") == ["1"] else
                                                   "API ID changed. Update API clients and Open WebUI to use the new ID." if
-                                                  urllib.parse.parse_qs(path.query).get("renamed") == ["1"] else ""))
+                                                  urllib.parse.parse_qs(path.query).get("renamed") == ["1"] else "",
+                                                  media_query=query.get("media_query", [""])[0],
+                                                  civitai={role: CIVITAI.latest(role) for role in ("image", "video")},
+                                                  civitai_installed=CIVITAI.installed(),
+                                                  civitai_jobs=CIVITAI.jobs(), civitai_token_set=CIVITAI.token_set(),
+                                                  media_search={role: MEDIA_MANAGER.latest_search(role) for role in ("image", "inpainting", "video")},
+                                                  media_owned=MEDIA_MANAGER.owned(),
+                                                  audio_search=AUDIO_SEARCH, audio_jobs=audio_install_jobs()))
             except Exception as exc:
                 self.send_error(503, f"Recommendations unavailable: {type(exc).__name__}")
             return
@@ -1342,7 +1419,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
         if self.path not in ("/switch", "/benchmark", "/context/tune", "/benchmarks/delete", "/profiles/apply", "/models/install", "/models/uninstall", "/models/rename",
-                             "/models/media/install", "/models/refresh", "/models/search", "/models/hardware/rescan", "/models/discovered/install", "/models/hybrid", "/models/hybrid/apply",
+                             "/models/media/install", "/models/media/search", "/models/media/uninstall", "/models/audio/search", "/models/audio/install", "/models/audio/uninstall", "/models/refresh", "/models/search", "/models/hardware/rescan", "/models/discovered/install", "/models/hybrid", "/models/hybrid/apply",
+                             "/models/civitai/search", "/models/civitai/install", "/models/civitai/token", "/models/civitai/uninstall",
                              "/models/engine/check", "/models/engine/update", "/webui/update", "/webui/update/dismiss",
                              "/sharing/save", "/sharing/reset", "/sharing/client", "/sharing/revoke",
                              "/sharing/parallel"):
@@ -1362,6 +1440,39 @@ class Handler(BaseHTTPRequestHandler):
         fields = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"), strict_parsing=True)
         if fields.get("token") != [CSRF]:
             self.send_error(403, "Invalid request")
+            return
+        if self.path.startswith("/models/civitai/"):
+            role = fields.get("role", [""])[0]
+            try:
+                if self.path == "/models/civitai/search":
+                    CIVITAI.search(role, fields.get("query", [""])[0])
+                elif self.path == "/models/civitai/install":
+                    CIVITAI.start_install(fields.get("candidate", [""])[0])
+                elif self.path == "/models/civitai/token":
+                    if fields.get("remove") == ["1"]:
+                        CIVITAI.save_token("")
+                    else:
+                        CIVITAI.save_token(fields.get("api_key", [""])[0])
+                elif self.path == "/models/civitai/uninstall":
+                    if fields.get("delete_ack") != ["1"]:
+                        raise ValueError("Check the deletion confirmation box")
+                    active = multimodal_profiles.load(PROFILE_PATH) or {}
+                    CIVITAI.uninstall(fields.get("candidate", [""])[0],
+                                      (active.get("image_checkpoint"), active.get("image_edit_checkpoint"), active.get("video_model")))
+            except ValueError as exc:
+                self.send_error(400, str(exc))
+                return
+            except RuntimeError as exc:
+                self.send_error(409, str(exc))
+                return
+            except (OSError, urllib.error.URLError) as exc:
+                self.send_error(502, "Civitai request failed: " + str(exc)[:140])
+                return
+            self.send_response(303)
+            self.send_header("Location", "/models?tab=" + (role if role in ("image", "video") else "system"))
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
             return
         if self.path == "/profiles/apply":
             ident = fields.get("profile", [])
@@ -1764,6 +1875,103 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_response(303)
             self.send_header("Location", f"/models?job={job_id}")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        if self.path == "/models/audio/uninstall":
+            role, model = fields.get("role", [""])[0], fields.get("model", [""])[0]
+            if fields.get("delete_ack") != ["1"]:
+                self.send_error(400, "Confirm the audio model deletion with the checkbox")
+                return
+            try:
+                uninstall_audio_model(role, model)
+            except ValueError as exc:
+                self.send_error(409, str(exc))
+                return
+            self.send_response(303)
+            self.send_header("Location", f"/models?tab={role}")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        if self.path == "/models/audio/search":
+            role, query = fields.get("role", [""])[0], fields.get("query", [""])[0]
+            try:
+                search_audio_models(role, query)
+            except ValueError as exc:
+                self.send_error(400, str(exc))
+                return
+            except (OSError, KeyError, json.JSONDecodeError):
+                self.send_error(502, "Could not verify audio models with Hugging Face")
+                return
+            self.send_response(303)
+            self.send_header("Location", f"/models?tab={role}")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        if self.path == "/models/audio/install":
+            role, model = fields.get("role", [""])[0], fields.get("model", [""])[0]
+            if (role, model) not in {(kind, name) for kind, choices in AUDIO_MODELS.items()
+                                      for name, _ in choices}:
+                self.send_error(400, "Unsupported audio model")
+                return
+            if not any(item["model"] == model for item in AUDIO_SEARCH[role]["items"]):
+                self.send_error(400, "Search for this model before installing")
+                return
+            request = urllib.request.Request("http://multimodal:8003/internal/audio-models/install",
+                                             data=json.dumps({"role": role, "model": model}).encode(),
+                                             headers={"Content-Type": "application/json",
+                                                      "X-Internal-Token": os.environ["BENCHMARK_API_KEY"],
+                                                      "X-AI-Client-ID": "switcher-controller"})
+            try:
+                with urllib.request.urlopen(request, timeout=15) as response:
+                    json.load(response)
+            except (OSError, ValueError):
+                self.send_error(502, "Audio worker could not queue this model download")
+                return
+            self.send_response(303)
+            self.send_header("Location", f"/models?tab={role}")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        if self.path == "/models/media/search":
+            role = fields.get("role", [""])[0]
+            query = fields.get("query", [""])[0]
+            try:
+                MEDIA_MANAGER.search(role, query)
+            except ValueError as exc:
+                self.send_error(400, str(exc))
+                return
+            except OSError as exc:
+                self.send_error(502, f"Hugging Face search failed: {exc}")
+                return
+            self.send_response(303)
+            self.send_header("Location", f"/models?tab={role}")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        if self.path == "/models/media/uninstall":
+            if fields.get("delete_ack") != ["1"]:
+                self.send_error(400, "Confirm deletion with the checkbox")
+                return
+            active = multimodal_profiles.load(PROFILE_PATH) or {}
+            try:
+                MEDIA_MANAGER.uninstall(fields.get("candidate", [""])[0],
+                                        (active.get("image_checkpoint"), active.get("image_edit_checkpoint"),
+                                         active.get("video_model")))
+            except ValueError as exc:
+                self.send_error(409, str(exc))
+                return
+            except RuntimeError as exc:
+                self.send_error(409, str(exc))
+                return
+            role = fields.get("role", ["image"])[0]
+            self.send_response(303)
+            self.send_header("Location", "/models?tab=" + (role if role in ("image", "inpainting", "video") else "image"))
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()

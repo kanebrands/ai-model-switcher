@@ -73,6 +73,26 @@ def transcription(job, payload):
         return {"text": text, "language": info.language, "duration": info.duration}
 
 
+def install_audio_model(job):
+    """Download only worker-supported models into the same cache used at inference."""
+    role = job["request"].get("role")
+    model = job["request"].get("model")
+    if role == "transcription" and model in {"tiny", "base", "small"}:
+        from faster_whisper.utils import download_model
+        cache = Path(os.environ.get("ASR_MODEL_DIR", "/app/data/asr-models"))
+        cache.mkdir(parents=True, exist_ok=True)
+        download_model(model, cache_dir=str(cache))
+        return {"role": role, "model": model, "installed": True}
+    if role == "speech" and model in PIPER_VOICES:
+        cache = Path(os.environ.get("PIPER_VOICE_DIR", "/app/data/multimodal/piper-voices"))
+        cache.mkdir(parents=True, exist_ok=True)
+        with PIPER_DOWNLOAD_LOCK:
+            run([sys.executable, "-m", "piper.download_voices", model,
+                 "--data-dir", str(cache)], timeout=300)
+        return {"role": role, "model": model, "installed": True}
+    raise ValueError("Unsupported audio model")
+
+
 def speech(job):
     text = job["request"].get("input", "")
     voice = job["request"].get("voice", "en")

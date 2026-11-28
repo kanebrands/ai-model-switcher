@@ -10,7 +10,7 @@ import re
 from multimodal_jobs import JobStore, CPU_KINDS, GPU_KINDS
 from multimodal_profiles import recommend, save, load, load_library, save_library, profile_rows, text_fit, page
 from multimodal_task_profile import select_task_models
-from multimodal_workers import wan21_workflow, video, render_workflow, speech
+from multimodal_workers import wan21_workflow, video, render_workflow, speech, install_audio_model
 with patch.dict(os.environ, {"BENCHMARK_API_KEY": "multimodal-test-key"}):
     from fairness_gateway import is_media_route
 
@@ -28,6 +28,14 @@ class MultimodalTests(unittest.TestCase):
                                       "qwen4b", ["wan2.1_t2v_1.3B_fp16.safetensors"]),
                             {"saved": {}, "custom": {}})
         rendered = page(rows, None, {"gpu": "Test GPU", "ram_gib": 128}, "csrf", planner_installed=True)
+        self.assertEqual(rendered.count('class="card profile-tabs-card"'), 1)
+        self.assertEqual(rendered.count('class="profile-panel"'), len(rows))
+        self.assertEqual(rendered.count('role="tab"'), len(rows))
+        self.assertIn('aria-controls="profile-panel-general"', rendered)
+        self.assertIn('aria-controls="profile-panel-audio"', rendered)
+        self.assertIn('<section class="profile-panel" id="profile-panel-general" role="tabpanel" aria-labelledby="profile-tab-general">', rendered)
+        self.assertIn('/assets/operation_poll.js?v=profiles-3', rendered)
+        self.assertIn('<section class="card"><h2>Recent task jobs</h2>', rendered)
         tables = re.findall(r'<table class="profile-model-table">(.*?)</table>', rendered, re.S)
         self.assertEqual(len(tables), len(rows))
         for table in tables:
@@ -52,6 +60,10 @@ class MultimodalTests(unittest.TestCase):
             self.assertEqual((result["model"], audio, mime),
                              ("en_US-lessac-medium", b"RIFF-test", "audio/wav"))
             self.assertEqual(run.call_count, 1)
+
+    def test_audio_install_rejects_arbitrary_model(self):
+        with self.assertRaisesRegex(ValueError, "Unsupported audio model"):
+            install_audio_model({"request": {"role": "transcription", "model": "remote-code"}})
 
     def test_speech_model_follows_active_profile(self):
         with tempfile.TemporaryDirectory() as folder:

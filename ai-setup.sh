@@ -63,7 +63,7 @@ fi
 if [[ -d "$INSTALL_DIR/gpu_control/assets" && ! -w "$INSTALL_DIR/gpu_control/assets" ]]; then
   sudo chown "$(id -u):$(id -g)" "$INSTALL_DIR/gpu_control/assets"
 fi
-for generated in docker-compose.yml multimodal/Dockerfile gpu_control/server.py gpu_control/benchmarks.py gpu_control/benchmark_views.py gpu_control/operation_poll.js gpu_control/harness_views.py gpu_control/model_catalog.py gpu_control/model_artifacts.py gpu_control/hybrid_memory.py gpu_control/model_views.py gpu_control/catalog_discovery.py gpu_control/engine_updates.py gpu_control/webui_updates.py gpu_control/sharing.py gpu_control/sharing_views.py gpu_control/fairness_gateway.py gpu_control/orchestrator.py gpu_control/gpu_metrics.py gpu_control/parallel_tuning.py gpu_control/install_profile.py gpu_control/install_models.sh gpu_control/context_tuning.py gpu_control/update-engine.sh gpu_control/update-webui.sh gpu_control/tune-parallel.sh gpu_control/tune-context.sh gpu_control/media_catalog.py gpu_control/multimodal_jobs.py gpu_control/multimodal_workers.py gpu_control/multimodal_service.py gpu_control/multimodal_task_profile.py gpu_control/multimodal_profiles.py gpu_control/image_edit.py gpu_control/comfy_private_nodes.py gpu_control/image_edit_views.py gpu_control/image_edit_poll.js gpu_control/assets/gpu-workstation.webp ai-control.sh start-selected.sh; do
+for generated in docker-compose.yml multimodal/Dockerfile gpu_control/server.py gpu_control/benchmarks.py gpu_control/benchmark_views.py gpu_control/operation_poll.js gpu_control/harness_views.py gpu_control/model_catalog.py gpu_control/model_artifacts.py gpu_control/hybrid_memory.py gpu_control/model_views.py gpu_control/catalog_discovery.py gpu_control/engine_updates.py gpu_control/webui_updates.py gpu_control/sharing.py gpu_control/sharing_views.py gpu_control/fairness_gateway.py gpu_control/orchestrator.py gpu_control/gpu_metrics.py gpu_control/parallel_tuning.py gpu_control/install_profile.py gpu_control/install_models.sh gpu_control/context_tuning.py gpu_control/update-engine.sh gpu_control/update-webui.sh gpu_control/tune-parallel.sh gpu_control/tune-context.sh gpu_control/media_catalog.py gpu_control/civitai_catalog.py gpu_control/multimodal_jobs.py gpu_control/multimodal_workers.py gpu_control/multimodal_service.py gpu_control/multimodal_task_profile.py gpu_control/multimodal_profiles.py gpu_control/image_edit.py gpu_control/comfy_private_nodes.py gpu_control/image_edit_views.py gpu_control/image_edit_poll.js gpu_control/assets/gpu-workstation.webp ai-control.sh start-selected.sh; do
   if [[ -e "$INSTALL_DIR/$generated" && ! -w "$INSTALL_DIR/$generated" ]]; then
     sudo chown "$(id -u):$(id -g)" "$INSTALL_DIR/$generated"
   fi
@@ -681,6 +681,7 @@ services:
       - ./gpu_control/webui_updates.py:/app/webui_updates.py:ro
       - ./gpu_control/context_tuning.py:/app/context_tuning.py:ro
       - ./gpu_control/media_catalog.py:/app/media_catalog.py:ro
+      - ./gpu_control/civitai_catalog.py:/app/civitai_catalog.py:ro
       - ./gpu_control/multimodal_profiles.py:/app/multimodal_profiles.py:ro
       - ./gpu_control/image_edit_views.py:/app/image_edit_views.py:ro
       - ./gpu_control/image_edit_poll.js:/app/image_edit_poll.js:ro
@@ -916,6 +917,9 @@ RUN python3 -m venv /opt/venv \
     && pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cu130 \
     && pip install --no-cache-dir -r /opt/ComfyUI/requirements.txt
+RUN git clone https://github.com/city96/ComfyUI-GGUF.git /opt/ComfyUI/custom_nodes/ComfyUI-GGUF \
+    && git -C /opt/ComfyUI/custom_nodes/ComfyUI-GGUF checkout 6ea2651e7df66d7585f6ffee804b20e92fb38b8a \
+    && pip install --no-cache-dir -r /opt/ComfyUI/custom_nodes/ComfyUI-GGUF/requirements.txt
 
 WORKDIR /opt/ComfyUI
 EXPOSE 8188
@@ -955,6 +959,7 @@ import zipfile
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import sqlite3
 import threading
@@ -969,6 +974,7 @@ import benchmark_views
 from model_catalog import BY_ID, ModelManager, model_display_name
 from media_catalog import MediaManager, MEDIA_BY_ID
 from catalog_discovery import CatalogDiscovery
+from civitai_catalog import CivitaiCatalog
 from engine_updates import EngineUpdates
 from context_tuning import ContextTuner, context_presets
 from webui_updates import WebUIUpdates
@@ -983,6 +989,64 @@ import image_edit_views
 
 PROFILE_PATH = "/app/data/multimodal/active_profile.json"
 PROFILE_LIBRARY_PATH = "/app/data/multimodal/profile_library.json"
+AUDIO_SEARCH = {"transcription": {"query": "", "items": []}, "speech": {"query": "", "items": []}}
+AUDIO_MODELS = {
+    "transcription": [(size, f"Systran/faster-whisper-{size}") for size in ("tiny", "base", "small")],
+    "speech": [(voice, "rhasspy/piper-voices") for voice in ("en_US-lessac-medium", "en_US-joe-medium")],
+}
+
+
+def search_audio_models(role, query):
+    if role not in AUDIO_MODELS or not isinstance(query, str) or not 2 <= len(query.strip()) <= 100:
+        raise ValueError("Enter a 2–100 character transcription or speech search")
+    query = query.strip()
+    matching = [(model, repo) for model, repo in AUDIO_MODELS[role]
+                if query.lower() in (model + " " + repo).lower()]
+    items = []
+    for model, repo in matching:
+        url = "https://huggingface.co/api/models/" + urllib.parse.quote(repo, safe="/")
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "ai-model-switcher/1"}), timeout=20) as response:
+            info = json.load(response)
+        if info.get("gated") or info.get("private"):
+            continue
+        items.append({"model": model, "repo": repo})
+    AUDIO_SEARCH[role] = {"query": query, "items": items}
+    return items
+
+
+def audio_install_jobs():
+    path = Path("/app/data/multimodal/jobs.sqlite3")
+    if not path.is_file():
+        return []
+    with sqlite3.connect(path) as db:
+        db.row_factory = sqlite3.Row
+        return [dict(row) for row in db.execute(
+            "SELECT id, status, stage, error, request_json, created_at FROM jobs "
+            "WHERE owner='switcher-controller' AND kind='audio_model_install' "
+            "ORDER BY rowid DESC LIMIT 20")]
+
+
+def uninstall_audio_model(role, model):
+    if (role, model) not in {(kind, name) for kind, choices in AUDIO_MODELS.items()
+                              for name, _ in choices}:
+        raise ValueError("Unsupported audio model")
+    active = multimodal_profiles.load(PROFILE_PATH) or {}
+    selected = active.get("asr_model" if role == "transcription" else "tts_model")
+    if selected == model:
+        raise ValueError("Select a different audio model in the active Task profile first")
+    root = Path("/app/data/multimodal")
+    if role == "transcription":
+        target = root / "asr-models" / ("models--Systran--faster-whisper-" + model)
+        if target.is_symlink() or not target.resolve().is_relative_to(root.resolve()):
+            raise ValueError("Unsafe audio model path")
+        if target.is_dir():
+            shutil.rmtree(target)
+    else:
+        for suffix in (".onnx", ".onnx.json"):
+            target = root / "piper-voices" / (model + suffix)
+            if target.is_symlink() or not target.resolve().is_relative_to(root.resolve()):
+                raise ValueError("Unsafe audio model path")
+            target.unlink(missing_ok=True)
 
 
 def profile_model_info(modes=()):
@@ -1051,8 +1115,17 @@ def profile_recommendations():
                  if mode not in ("media", "hf-qwen3-06b-planner") and
                  workload_state(container) != "not created"}
     checkpoints = sorted(path.name for path in (Path("/app/media_models") / "checkpoints").glob("*.safetensors"))
-    image_checkpoints = [name for name in checkpoints if "inpaint" not in name.lower() and
-                         ("xl" in name.lower() or "sdxl" in name.lower())]
+    owned_media = MEDIA_MANAGER.owned()
+    supported_image_files = {Path(item["destination"]).name for item in owned_media
+                             if item["role"] == "image" and item["destination"].startswith("checkpoints/")}
+    supported_image_files.update(Path(item["destination"]).name for item in CIVITAI.installed("image")
+                                 if item.get("profile_ready") and item["destination"].startswith("checkpoints/"))
+    image_checkpoints = [name for name in checkpoints if
+                         ("inpaint" not in name.lower() and ("xl" in name.lower() or "sdxl" in name.lower()))
+                         or name in supported_image_files]
+    edit_checkpoints = [name for name in checkpoints if "inpaint" in name.lower() or
+                        name in {Path(item["destination"]).name for item in owned_media
+                                 if item["role"] == "inpainting" and item["destination"].startswith("checkpoints/")}]
     media_ready = (hardware.get("gpu_provider") == "nvidia" and
                    workload_state(MEDIA) != "not created")
     media_models = Path("/app/media_models")
@@ -1063,7 +1136,7 @@ def profile_recommendations():
             (media_models / name).is_file() for name in video_companions) else [])
     rows = multimodal_profiles.recommend(hardware, available, media_ready,
                                          os.environ.get("AI_MULTIMODAL_ENABLED") == "1", checkpoints,
-                                         active_mode(), video_bundles, image_checkpoints)
+                                         active_mode(), video_bundles, image_checkpoints, edit_checkpoints)
     info = profile_model_info(available)
     for row in rows:
         if row["text_modes"]:
@@ -1251,6 +1324,7 @@ def switch(target, internal=False):
 BENCHMARKS = BenchmarkManager(switch)
 MODEL_MANAGER = ModelManager(BENCHMARKS.path, os.environ["BENCHMARK_API_KEY"])
 MEDIA_MANAGER = MediaManager(BENCHMARKS.path)
+CIVITAI = CivitaiCatalog(BENCHMARKS.path, os.environ["MEDIA_MODEL_DIR"], "/app/data/civitai-token")
 DISCOVERY = CatalogDiscovery(BENCHMARKS.path, MODEL_MANAGER)
 ENGINE_UPDATES = EngineUpdates(BENCHMARKS.path, os.environ["BENCHMARK_API_KEY"])
 CONTEXT_TUNER = ContextTuner(BENCHMARKS.path, MODEL_MANAGER, os.environ["BENCHMARK_API_KEY"])
@@ -1908,7 +1982,14 @@ class Handler(BaseHTTPRequestHandler):
                                                   "Model uninstalled. Benchmarks were retained." if
                                                   urllib.parse.parse_qs(path.query).get("removed") == ["1"] else
                                                   "API ID changed. Update API clients and Open WebUI to use the new ID." if
-                                                  urllib.parse.parse_qs(path.query).get("renamed") == ["1"] else ""))
+                                                  urllib.parse.parse_qs(path.query).get("renamed") == ["1"] else "",
+                                                  media_query=query.get("media_query", [""])[0],
+                                                  civitai={role: CIVITAI.latest(role) for role in ("image", "video")},
+                                                  civitai_installed=CIVITAI.installed(),
+                                                  civitai_jobs=CIVITAI.jobs(), civitai_token_set=CIVITAI.token_set(),
+                                                  media_search={role: MEDIA_MANAGER.latest_search(role) for role in ("image", "inpainting", "video")},
+                                                  media_owned=MEDIA_MANAGER.owned(),
+                                                  audio_search=AUDIO_SEARCH, audio_jobs=audio_install_jobs()))
             except Exception as exc:
                 self.send_error(503, f"Recommendations unavailable: {type(exc).__name__}")
             return
@@ -2285,7 +2366,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
         if self.path not in ("/switch", "/benchmark", "/context/tune", "/benchmarks/delete", "/profiles/apply", "/models/install", "/models/uninstall", "/models/rename",
-                             "/models/media/install", "/models/refresh", "/models/search", "/models/hardware/rescan", "/models/discovered/install", "/models/hybrid", "/models/hybrid/apply",
+                             "/models/media/install", "/models/media/search", "/models/media/uninstall", "/models/audio/search", "/models/audio/install", "/models/audio/uninstall", "/models/refresh", "/models/search", "/models/hardware/rescan", "/models/discovered/install", "/models/hybrid", "/models/hybrid/apply",
+                             "/models/civitai/search", "/models/civitai/install", "/models/civitai/token", "/models/civitai/uninstall",
                              "/models/engine/check", "/models/engine/update", "/webui/update", "/webui/update/dismiss",
                              "/sharing/save", "/sharing/reset", "/sharing/client", "/sharing/revoke",
                              "/sharing/parallel"):
@@ -2305,6 +2387,39 @@ class Handler(BaseHTTPRequestHandler):
         fields = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"), strict_parsing=True)
         if fields.get("token") != [CSRF]:
             self.send_error(403, "Invalid request")
+            return
+        if self.path.startswith("/models/civitai/"):
+            role = fields.get("role", [""])[0]
+            try:
+                if self.path == "/models/civitai/search":
+                    CIVITAI.search(role, fields.get("query", [""])[0])
+                elif self.path == "/models/civitai/install":
+                    CIVITAI.start_install(fields.get("candidate", [""])[0])
+                elif self.path == "/models/civitai/token":
+                    if fields.get("remove") == ["1"]:
+                        CIVITAI.save_token("")
+                    else:
+                        CIVITAI.save_token(fields.get("api_key", [""])[0])
+                elif self.path == "/models/civitai/uninstall":
+                    if fields.get("delete_ack") != ["1"]:
+                        raise ValueError("Check the deletion confirmation box")
+                    active = multimodal_profiles.load(PROFILE_PATH) or {}
+                    CIVITAI.uninstall(fields.get("candidate", [""])[0],
+                                      (active.get("image_checkpoint"), active.get("image_edit_checkpoint"), active.get("video_model")))
+            except ValueError as exc:
+                self.send_error(400, str(exc))
+                return
+            except RuntimeError as exc:
+                self.send_error(409, str(exc))
+                return
+            except (OSError, urllib.error.URLError) as exc:
+                self.send_error(502, "Civitai request failed: " + str(exc)[:140])
+                return
+            self.send_response(303)
+            self.send_header("Location", "/models?tab=" + (role if role in ("image", "video") else "system"))
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
             return
         if self.path == "/profiles/apply":
             ident = fields.get("profile", [])
@@ -2707,6 +2822,103 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_response(303)
             self.send_header("Location", f"/models?job={job_id}")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        if self.path == "/models/audio/uninstall":
+            role, model = fields.get("role", [""])[0], fields.get("model", [""])[0]
+            if fields.get("delete_ack") != ["1"]:
+                self.send_error(400, "Confirm the audio model deletion with the checkbox")
+                return
+            try:
+                uninstall_audio_model(role, model)
+            except ValueError as exc:
+                self.send_error(409, str(exc))
+                return
+            self.send_response(303)
+            self.send_header("Location", f"/models?tab={role}")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        if self.path == "/models/audio/search":
+            role, query = fields.get("role", [""])[0], fields.get("query", [""])[0]
+            try:
+                search_audio_models(role, query)
+            except ValueError as exc:
+                self.send_error(400, str(exc))
+                return
+            except (OSError, KeyError, json.JSONDecodeError):
+                self.send_error(502, "Could not verify audio models with Hugging Face")
+                return
+            self.send_response(303)
+            self.send_header("Location", f"/models?tab={role}")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        if self.path == "/models/audio/install":
+            role, model = fields.get("role", [""])[0], fields.get("model", [""])[0]
+            if (role, model) not in {(kind, name) for kind, choices in AUDIO_MODELS.items()
+                                      for name, _ in choices}:
+                self.send_error(400, "Unsupported audio model")
+                return
+            if not any(item["model"] == model for item in AUDIO_SEARCH[role]["items"]):
+                self.send_error(400, "Search for this model before installing")
+                return
+            request = urllib.request.Request("http://multimodal:8003/internal/audio-models/install",
+                                             data=json.dumps({"role": role, "model": model}).encode(),
+                                             headers={"Content-Type": "application/json",
+                                                      "X-Internal-Token": os.environ["BENCHMARK_API_KEY"],
+                                                      "X-AI-Client-ID": "switcher-controller"})
+            try:
+                with urllib.request.urlopen(request, timeout=15) as response:
+                    json.load(response)
+            except (OSError, ValueError):
+                self.send_error(502, "Audio worker could not queue this model download")
+                return
+            self.send_response(303)
+            self.send_header("Location", f"/models?tab={role}")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        if self.path == "/models/media/search":
+            role = fields.get("role", [""])[0]
+            query = fields.get("query", [""])[0]
+            try:
+                MEDIA_MANAGER.search(role, query)
+            except ValueError as exc:
+                self.send_error(400, str(exc))
+                return
+            except OSError as exc:
+                self.send_error(502, f"Hugging Face search failed: {exc}")
+                return
+            self.send_response(303)
+            self.send_header("Location", f"/models?tab={role}")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        if self.path == "/models/media/uninstall":
+            if fields.get("delete_ack") != ["1"]:
+                self.send_error(400, "Confirm deletion with the checkbox")
+                return
+            active = multimodal_profiles.load(PROFILE_PATH) or {}
+            try:
+                MEDIA_MANAGER.uninstall(fields.get("candidate", [""])[0],
+                                        (active.get("image_checkpoint"), active.get("image_edit_checkpoint"),
+                                         active.get("video_model")))
+            except ValueError as exc:
+                self.send_error(409, str(exc))
+                return
+            except RuntimeError as exc:
+                self.send_error(409, str(exc))
+                return
+            role = fields.get("role", ["image"])[0]
+            self.send_response(303)
+            self.send_header("Location", "/models?tab=" + (role if role in ("image", "inpainting", "video") else "image"))
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -3619,6 +3831,79 @@ cat > "$INSTALL_DIR/gpu_control/operation_poll.js" <<'OPERATION_POLL'
   poll();
 })();
 
+/* Find Models tabs keep their forms in place while changing the visible role. */
+(() => {
+  const tabs = [...document.querySelectorAll('[data-tab-target]')];
+  if (!tabs.length) return;
+  const root = document.documentElement;
+  const allowed = tabs.map(tab => tab.dataset.tabTarget);
+  function activate(which) {
+    if (!allowed.includes(which)) which = 'system';
+    root.dataset.modelTab = which;
+    try { sessionStorage.setItem('model-tab', which); } catch (_) {}
+    tabs.forEach(tab => {
+      const selected = tab.dataset.tabTarget === which;
+      tab.setAttribute('aria-selected', String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+    });
+  }
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => activate(tab.dataset.tabTarget));
+    tab.addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
+        (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+      activate(tabs[next].dataset.tabTarget);
+      tabs[next].focus();
+    });
+  });
+  let saved = '';
+  try { saved = sessionStorage.getItem('model-tab') || ''; } catch (_) {}
+  activate(new URLSearchParams(location.search).get('tab') || saved || 'system');
+  const recent = [...document.querySelectorAll('[data-recent-target]')];
+  function selectRecent(which) {
+    root.dataset.recentTab = which;
+    recent.forEach(tab => tab.setAttribute('aria-selected', String(tab.dataset.recentTarget === which)));
+  }
+  recent.forEach(tab => tab.addEventListener('click', () => selectRecent(tab.dataset.recentTarget)));
+  selectRecent('all');
+})();
+
+/* Switch task profiles without replacing their model tables and forms. */
+(() => {
+  const root = document.querySelector('.profile-tabs-card');
+  if (!root) return;
+  const tabs = [...root.querySelectorAll('[data-profile-tab]')];
+  const panels = [...root.querySelectorAll('.profile-panel')];
+  function select(tab, focus = false) {
+    try { sessionStorage.setItem('profile-tab', tab.dataset.profileTab); } catch (_) {}
+    tabs.forEach(item => {
+      const selected = item === tab;
+      item.setAttribute('aria-selected', String(selected));
+      item.tabIndex = selected ? 0 : -1;
+    });
+    panels.forEach(panel => {
+      panel.hidden = panel.id !== 'profile-panel-' + tab.dataset.profileTab;
+    });
+    if (focus) tab.focus();
+  }
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => select(tab));
+    tab.addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
+        (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+      select(tabs[next], true);
+    });
+  });
+  let saved = '';
+  try { saved = sessionStorage.getItem('profile-tab') || ''; } catch (_) {}
+  if (tabs.length) select(tabs.find(tab => tab.dataset.profileTab === saved) ||
+                          tabs.find(tab => tab.getAttribute('aria-selected') === 'true') || tabs[0]);
+})();
+
 /* Keep the hero honest while a selected model loads, exits, or becomes ready. */
 (() => {
   const badge = document.querySelector('[data-workload-badge]');
@@ -3738,7 +4023,7 @@ def index(api_base_url="http://YOUR-SWITCHER-HOST:YOUR-API-PORT/v1", context_tok
         for name, purpose, strength, weakness, install, connect in HARNESSES
     )
     config = esc(json.dumps(opencode_config(api_base_url, context_tokens), indent=2))
-    body = f'''<style>.harness-intro{{max-width:75rem}}.harness-grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}}.harness-card{{margin:0;display:flex;flex-direction:column;justify-content:space-between}}.harness-card h2{{margin:.1rem 0 .3rem}}.harness-card h3{{font-size:.8rem;letter-spacing:.12em;text-transform:uppercase;color:#e9bc82;margin:1rem 0 .2rem}}.harness-card p{{margin:.2rem 0}}.harness-purpose{{color:#b8d0ca}}.harness-links{{display:flex;flex-wrap:wrap;gap:.65rem;margin-top:1.2rem}}.harness-links a{{padding:.5rem .75rem;border:1px solid #52706c;border-radius:.55rem;text-decoration:none;background:#203438}}.harness-config{{max-width:75rem}}.harness-config pre{{overflow-x:auto;font-size:.84rem}}@media(max-width:800px){{.harness-grid{{grid-template-columns:1fr}}}}</style>
+    body = f'''<style>.harness-intro,.harness-config{{width:100%}}.harness-grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}}.harness-card{{margin:0;display:flex;flex-direction:column;justify-content:space-between}}.harness-card h2{{margin:.1rem 0 .3rem}}.harness-card h3{{font-size:.8rem;letter-spacing:.12em;text-transform:uppercase;color:#e9bc82;margin:1rem 0 .2rem}}.harness-card p{{margin:.2rem 0}}.harness-purpose{{color:#b8d0ca}}.harness-links{{display:flex;flex-wrap:wrap;gap:.65rem;margin-top:1.2rem}}.harness-links a{{padding:.5rem .75rem;border:1px solid #52706c;border-radius:.55rem;text-decoration:none;background:#203438}}.harness-config pre{{overflow-x:auto;font-size:.84rem}}@media(max-width:800px){{.harness-grid{{grid-template-columns:1fr}}}}</style>
 <section class="card harness-intro"><h2>Connect a harness to this server</h2><ol><li>Install the harness on the computer where it should edit files. These links do not install software on the switcher host.</li><li>Use the API base <code>{esc(api_base_url)}</code> and a dedicated key from <a href="/sharing">Client sharing</a>.</li><li>Use stable model ID <code>local-llm-api</code> so the harness follows the active language model without changing its configuration.</li><li>Choose an OpenAI-compatible <strong>Chat Completions</strong> provider where offered. Test a read, a file edit, and a tool call before allowing autonomous work.</li></ol><p class="note">Compatibility and speed depend on the active engine, model, context, and tool-call format. A successful chat response does not prove that agent tools work. On an untrusted network, put the API behind HTTPS before sending keys.</p></section>
 <section class="card harness-config" id="opencode-config"><h2>Use this API in OpenCode 2.x</h2><p>Save this JSON in <code>~/.config/opencode/opencode.json</code> on the computer running OpenCode, or merge it into that file if you already have a configuration. OpenCode’s <code>--server</code> option expects an OpenCode V2 server with <code>/api/info</code>; the AI Model Switcher provides an OpenAI-compatible <code>/v1</code> model API. Configure it as a model provider instead.</p><pre><code>{config}</code></pre><p>Save a dedicated API key from <a href="/sharing">Client sharing</a> in <code>~/.config/opencode/local-llm-api-key</code> and make that file readable only by your user. The <code>apiKey</code> setting sends the bearer token; a separate Authorization header is unnecessary. The example uses the active model’s current context as a starting value. If OpenCode runs outside this network, change <code>baseURL</code> to the address it can reach. If you switch to a model with a smaller context or different tool support, adjust <code>limit</code> and <code>capabilities</code> accordingly.</p><p class="note">See OpenCode’s {_link("https://opencode.ai/docs/config/", "config locations")} and {_link("https://opencode.ai/docs/models/", "OpenAI-compatible model setup")}.</p></section>
 <h2>Choose a harness</h2><p class="note">The tradeoffs below are practical guidance based on each project's documented features; they are not benchmark results for the currently selected model.</p><div class="harness-grid">''' + rows + '</div>'
@@ -4776,11 +5061,38 @@ MODEL_ARTIFACTS
 cat > "$INSTALL_DIR/gpu_control/model_views.py" <<'MODEL_VIEWS'
 """Escaped model recommendation and installation page."""
 import html
+import json
 from urllib.parse import quote
 
 from benchmark_views import shell
 from hybrid_memory import memory_plan
 from model_catalog import BY_ID, model_display_name, preferred_alias
+
+MODEL_TABS = ("system", "language", "image", "inpainting", "video", "transcription", "speech")
+MODEL_TAB_LABELS = ("System", "Language", "Image", "Inpainting", "Video", "Transcription", "Speech")
+TAB_STYLE = '''<style>
+.model-tab-list{display:flex;flex-wrap:wrap;gap:.45rem;margin:1.3rem 0 1.5rem;border-bottom:1px solid #3b5557;padding-bottom:.7rem}
+.model-tab-list button,.recent-tab-list button{background:#14272a;color:#d6e5e1;border:1px solid #3c585b;border-radius:.55rem;min-height:2.4rem;padding:.5rem .8rem}
+.model-tab-list button[aria-selected=true],.recent-tab-list button[aria-selected=true]{background:#e9b977;border-color:#f5ce96;color:#172126}
+.model-tab-panel{display:none}
+html:not([data-model-tab]) #tab-system,html[data-model-tab=system] #tab-system,html[data-model-tab=language] #tab-language,
+html[data-model-tab=image] #tab-image,html[data-model-tab=inpainting] #tab-inpainting,
+html[data-model-tab=video] #tab-video,html[data-model-tab=transcription] #tab-transcription,
+html[data-model-tab=speech] #tab-speech{display:block}
+.model-tab-panel>h2:first-child{margin-top:.2rem}
+.recent-tab-list{display:flex;gap:.35rem;flex-wrap:wrap;margin-top:1rem}
+.recent-install-table td{overflow-wrap:anywhere}
+input[type=password]{color:#eff5f2;background:#101d21;border:1px solid #466066;border-radius:.5rem;padding:.62rem .75rem;min-height:2.65rem;max-width:100%}
+html[data-recent-tab]:not([data-recent-tab=all]) .recent-install-table tr[data-type]{display:none}
+html[data-recent-tab=language] .recent-install-table tr[data-type=language],
+html[data-recent-tab=image] .recent-install-table tr[data-type=image],
+html[data-recent-tab=inpainting] .recent-install-table tr[data-type=inpainting],
+html[data-recent-tab=video] .recent-install-table tr[data-type=video],
+html[data-recent-tab=transcription] .recent-install-table tr[data-type=transcription],
+html[data-recent-tab=speech] .recent-install-table tr[data-type=speech]{display:table-row}
+@media(max-width:740px){.model-tab-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.model-tab-list button{width:100%}}
+</style>'''
+TAB_SCRIPT = '<script src="/assets/operation_poll.js?v=model-tabs-1" defer></script>'
 
 
 def esc(value):
@@ -4926,7 +5238,9 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
 
 def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
           media_suggestions=(), media_jobs=(), comfy_url="", discovery=None, engine=None, search=None,
-          hybrid_enabled=True, active_models=(), message=""):
+          hybrid_enabled=True, active_models=(), message="", media_query="", civitai=None,
+          civitai_installed=(), civitai_jobs=(), civitai_token_set=False, media_search=None,
+          audio_search=None, audio_jobs=(), media_owned=()):
     selected_on = " selected" if prefer_ablit else ""
     selected_off = "" if prefer_ablit else " selected"
     hardware_line = (f'<h2>Detected hardware</h2><p>GPU: <strong>{esc(hardware["gpu"] or "unavailable")}</strong> · '
@@ -4955,18 +5269,9 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                   'Allow GPU + system RAM for models</label> <button type="submit">Save memory preference</button></form>'
                   + (f'<p role="status">Latest model operation: {esc(jobs[0]["status"])} · {esc(jobs[0]["stage"])}'
                      f' · {esc(jobs[0].get("error"))}</p>' if jobs else '') + '</section>')
-    if not hardware.get("vram_mib"):
-        body = (f'<p class="message" role="status">{esc(message)}</p>' if message else '') + ('<section class="card">' + hardware_line + '</section>' + hybrid_box +
-                '<section class="card"><h2>CPU model choices</h2>'
-                '<p>No NVIDIA CUDA device was detected. GGUF can use an AMD or Intel Vulkan render device when available; '
-                'Safetensors uses the CPU runtime on this host. The installer offers CPU models according to detected RAM. '
-                'Installed choices are available on the switcher home page. To change the selection, rerun the installer with '
-                '<code>AI_MODEL_SELECTION=cpu-tiny,cpu-4b</code> after checking which choices fit this host. '
-                'The GPU catalog and engine updates appear when a supported GPU is detected and the installer is rerun.</p></section>'
-                + search_section)
-        return shell("Hardware and model choices", body,
-                     refresh=(search or {}).get("status") == "running" or
-                     any(job["status"] in ("queued", "running") for job in jobs), wide=True)
+    cpu_note = ('<p class="note">No GPU VRAM was detected. CPU text models remain searchable; media bundles require '
+                'a compatible ComfyUI GPU service and appear only when their fit checks pass.</p>'
+                if not hardware.get("vram_mib") else '')
     discovery = discovery or {"status": "not checked", "items": [], "query": "", "error": None}
     engine = engine or {"checked_at": None, "checking": False, "update_available": None,
                         "local_build": None, "error": None, "job": None, "busy": False}
@@ -5055,8 +5360,10 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
     if discovery.get("error"):
         discovery_status += " · " + esc(discovery["error"])
     media_installing = {job["candidate_id"]: job["status"] for job in media_jobs if job["status"] in ("queued", "running")}
-    media_rows = []
+    media_rows = {"Image": [], "Inpainting": [], "Video": []}
     for number, item in enumerate(media_suggestions, 1):
+        if media_query and media_query.lower() not in (item['name'] + ' ' + ' '.join(repo for repo, _, _ in item['files'])).lower():
+            continue
         state = ("Installed" if item["installed"] else "Queued" if media_installing.get(item["id"]) == "queued" else "Installing" if item["id"] in media_installing
                  else "File conflict" if item.get("conflict") else "Available")
         disabled = " disabled" if state != "Available" else ""
@@ -5065,7 +5372,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
         form = (f'<form method="post" action="/models/media/install"><input type="hidden" name="token" value="{esc(csrf)}">'
                 f'<input type="hidden" name="candidate" value="{esc(item["id"])}"><button type="submit"{disabled}>{esc(label)}</button></form>')
         estimates = item.get("estimates", ("Uncalibrated",) * 4)
-        media_rows.append(f'<tr><td>{number}</td><td>{esc(item["kind"])}</td>'
+        media_rows.setdefault(item["kind"], []).append(f'<tr><td>{number}</td><td>{esc(item["kind"])}</td>'
                           f'<td><strong>{esc(item["name"])}</strong><br><a href="https://huggingface.co/{esc(repo)}" target="_blank" rel="noopener noreferrer">Hugging Face source</a></td>'
                           f'<td>{esc(item["use"])}</td><td>{"Prompt encoder only" if item.get("ablit") else "No"}</td><td>{esc(item["vram"])} GiB</td>'
                           f'<td>{esc(item["total_gb"])} GB total<br>{esc(item["download_gb"])} GB needed · {esc(item["files_count"])} files</td>'
@@ -5079,48 +5386,220 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
     refreshing = (refreshing or bool(media_installing) or discovery["status"] == "running"
                   or bool(engine.get("checking")) or bool(engine.get("busy")))
     comfy_link = f'<a href="{esc(comfy_url)}">Open ComfyUI</a>' if comfy_url else "Open ComfyUI from the switcher"
-    body = (f'<p class="message" role="status">{esc(message)}</p>' if message else '') + ('<div class="section-links" aria-label="Page sections"><a href="#hybrid-memory">GPU + RAM</a><a href="#specific-search">Search Hugging Face</a><a href="#text-models">Text and code</a><a href="#media-models">Image and video</a><a href="#discovered-models">Recent discoveries</a><a href="#installed-models">Installed</a></div>'
-            + hybrid_box + search_section
-            + '<div class="overview-grid"><section class="card" id="hardware">' + hardware_line + '</section><section class="card" id="engine">' + engine_box + '</section></div>'
-            + '<h2 id="text-models">Text and code models</h2><p class="note">Top 10 reviewed Hugging Face GGUF candidates, including already installed models. New downloads use the selected GPU/RAM preference and available disk. '
-              'Features describe intended use, not measured quality. Tokens/s is a broad estimate calibrated from completed short-prompt runs on this GPU; RAM-assisted speeds have no comparable estimate. Run a benchmark after installation. '
-              'Context is a conservative serving target chosen from GGUF weight size and detected VRAM, capped by the model family native limit; it is configured on installation and has not been load-tested at full length. '
-              'Downloads verify the exact Hugging Face file size and SHA256. Installation does not activate the model. Text serving only; image input needs a separate projector.</p>'
-            + f'<form method="get" action="/models"><label for="ablit">Abliterated model preference</label> '
-              f'<select id="ablit" name="ablit"><option value="1"{selected_on}>Prefer abliterated</option>'
-              f'<option value="0"{selected_off}>No preference</option></select> <button type="submit">Update recommendations</button></form>'
-            + '<div class="scroll"><table><thead><tr><th>#</th><th>Model</th><th>Suitable for</th><th>Abliterated</th><th>Download</th><th>Estimated speed</th><th>Context on this hardware</th><th>Status</th><th>Action</th></tr></thead>'
-              f'<tbody>{"".join(rows) if rows else "<tr><td colspan=9>No candidates verified or fitting this hardware right now.</td></tr>"}</tbody></table></div>'
-            + '<h2 id="discovered-models">Recent Hugging Face GGUF discoveries</h2>'
-              '<p class="note">These are the newest size-fitting GGUF files found from selected publishers, separate from the reviewed top 10. '
-              'Refreshes happen daily when this page opens or when you use the search below. A discovery is not a quality recommendation. '
-              'Download and stage verifies the exact file size and SHA256, then creates a stopped serving container; activation is a separate action. '
-              'Engine compatibility and context length are untested until the model is loaded and benchmarked. '
-              'Search for a model family such as Inkling to find a recent release that is no longer in the newest ten.</p>'
-            + f'<form method="post" action="/models/refresh"><input type="hidden" name="token" value="{esc(csrf)}">'
-              f'<label for="model-search">Search models</label> <input id="model-search" name="search" maxlength="64" value="{esc(discovery.get("query") or "")}" placeholder="Blank for newest"> '
-              '<button type="submit">Refresh Hugging Face catalog</button></form>'
-              f'<p>Catalog refresh: {discovery_status}</p>'
-            + '<div class="scroll"><table class="results-table"><thead><tr><th>#</th><th>Model</th><th>Published UTC</th><th>GGUF file</th><th>Size</th><th>Source type</th><th>Abliterated</th><th>Engine status</th><th>Action</th></tr></thead>'
-              f'<tbody>{"".join(discovery_rows) if discovery_rows else "<tr><td colspan=9>No matching, verified GGUF files are in this refresh.</td></tr>"}</tbody></table></div>'
-            + '<h2 id="installed-models">Installed from this page</h2><div class="scroll"><table class="installed-models-table"><tr><th>Model</th><th>Configured context</th><th>Installed UTC</th><th>Action</th></tr>'
-              f'{"".join(installed_rows) if installed_rows else "<tr><td colspan=4>None yet</td></tr>"}</table></div>'
-            + '<h2 id="media-models">Image and video models for ComfyUI</h2><p class="note">A separate top 10 chosen for the detected GPU, RAM, and available media storage. '
-              'The abliteration selector above also applies here: when preferred, Z-Image uses an abliterated Qwen prompt encoder; other entries have no verified abliterated bundle. '
-              'VRAM values are conservative starting targets, not measured peaks; video resolution and clip length affect memory use. '
-              'Time ranges are rough planning estimates for an RTX 3090 24 GiB, not completed benchmarks on this machine. '
-              'Image estimates cover one 1024×1024 render; image edit means one image-to-image or reference edit. '
-              'Video estimates cover 30 seconds at 24 fps assembled from shorter clips at about 720p. These installs do not add a 1080p upscaler, so native 1080p times are unavailable. '
-              'NA means the listed bundle is not intended for that task. Other GPUs show Uncalibrated until measured. '
-              'Each install places every required checkpoint, text encoder, and VAE in the ComfyUI model folders, reusing matching files already present. '
-              'Downloads verify Hugging Face file size and SHA256. Installing files does not start ComfyUI or select a workflow. '
-              f'Use the linked workflow guide, then {comfy_link} and refresh its model lists if needed.</p>'
-            + '<div class="scroll"><table class="results-table"><thead><tr><th>#</th><th>Type</th><th>Model</th><th>Suitable for</th><th>Abliterated</th><th>VRAM target</th><th>Files</th><th>Text → image</th><th>Image edit</th><th>30s 720p video</th><th>30s 1080p video</th><th>Status</th><th>Workflow</th><th>Action</th></tr></thead>'
-              f'<tbody>{"".join(media_rows) if media_rows else "<tr><td colspan=14>No verified image or video candidates fit this hardware right now.</td></tr>"}</tbody></table></div>'
-            + '<h2>Recent image and video installations</h2><div class="scroll"><table><tr><th>Model</th><th>Status</th><th>Stage</th><th>Error</th></tr>'
-              f'{"".join(media_job_rows) if media_job_rows else "<tr><td colspan=4>No media downloads yet</td></tr>"}</table></div>'
-            + '<h2>Recent installations</h2><div class="scroll"><table><tr><th>Model</th><th>Status</th><th>Stage</th><th>Error</th></tr>'
-              f'{"".join(job_rows) if job_rows else "<tr><td colspan=4>No download jobs yet</td></tr>"}</table></div>')
+    tab_buttons = ''.join(f'<button type="button" role="tab" id="button-{tab}" aria-controls="tab-{tab}" '
+                          f'aria-selected="{str(tab == "system").lower()}" data-tab-target="{tab}">{label}</button>'
+                          for tab, label in zip(MODEL_TABS, MODEL_TAB_LABELS))
+    recent_rows = []
+    for item in installed:
+        recent_rows.append(f'<tr data-type="language"><td>Language</td><td>{installed_model_identity(item)}</td>'
+                           f'<td>{esc(item.get("installed_at"))}</td><td>Installed</td></tr>')
+    owned_media_ids = {item['candidate_id'] for item in media_owned}
+    for item in media_suggestions:
+        if item.get("installed") and item['id'] not in owned_media_ids:
+            kind = item["kind"].lower()
+            recent_rows.append(f'<tr data-type="{esc(kind)}"><td>{esc(item["kind"])}</td>'
+                               f'<td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["files"][0][0])}</td>'
+                               '<td>Installed file</td><td>Ready in ComfyUI</td></tr>')
+    for item in media_owned:
+        recent_rows.append(f'<tr data-type="{esc(item["role"])}"><td>{esc(item["role"].title())}</td>'
+                           f'<td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}</td>'
+                           f'<td>{esc(item["installed_at"])}</td><td>Installed from Hugging Face</td></tr>')
+    for item in civitai_installed:
+        recent_rows.append(f'<tr data-type="{esc(item["role"])}"><td>{esc(item["role"].title())}</td>'
+                           f'<td><strong>{esc(item["name"])}</strong><br><a href="{esc(item["source_url"])}" target="_blank" rel="noopener noreferrer">Civitai source</a></td>'
+                           f'<td>{esc(item["installed_at"])}</td><td>Installed from Civitai</td></tr>')
+    from pathlib import Path
+    audio_root = Path('/app/data/multimodal')
+    for size in ('tiny', 'base', 'small'):
+        if any((audio_root / 'asr-models').glob('models--Systran--faster-whisper-' + size + '/snapshots/*/model.bin')):
+            recent_rows.append(f'<tr data-type="transcription"><td>Transcription</td><td>Whisper {size}</td><td>Installed file</td><td>Available</td></tr>')
+    for voice in ('en_US-lessac-medium', 'en_US-joe-medium'):
+        if (audio_root / 'piper-voices' / (voice + '.onnx')).is_file():
+            recent_rows.append(f'<tr data-type="speech"><td>Speech</td><td>Piper {voice}</td><td>Installed file</td><td>Available</td></tr>')
+    recent_buttons = ''.join(f'<button type="button" aria-selected="{str(tab == "all").lower()}" '
+                             f'data-recent-target="{tab}">{label}</button>'
+                             for tab, label in zip(('all',) + MODEL_TABS[1:], ('All',) + MODEL_TAB_LABELS[1:]))
+    system_panel = (hybrid_box + '<div class="overview-grid"><section class="card" id="hardware">' + hardware_line +
+                    '</section><section class="card" id="engine">' + engine_box + '</section></div>' + cpu_note +
+                    '<section class="card"><h2>Recently installed</h2><div class="recent-tab-list" aria-label="Installed model types">' + recent_buttons + '</div>'
+                    '<div class="scroll"><table class="recent-install-table"><thead><tr><th>Type</th><th>Model</th><th>Installed</th><th>Status</th></tr></thead><tbody>' +
+                    (''.join(recent_rows) if recent_rows else '<tr><td colspan="4">No switcher-managed models installed yet.</td></tr>') + '</tbody></table></div></section>' +
+                    '<section class="card"><h2>Recent installation jobs</h2><div class="scroll"><table><tr><th>Model</th><th>Status</th><th>Stage</th><th>Error</th></tr>' +
+                    (''.join(job_rows + media_job_rows + [f'<tr><td>{esc(job["candidate_id"])}</td><td>{esc(job["status"])}</td><td>{esc(job["stage"])}</td><td>{esc(job["error"])}</td></tr>' for job in civitai_jobs])
+                     if job_rows or media_job_rows or civitai_jobs else '<tr><td colspan="4">No download jobs yet.</td></tr>') + '</table></div></section>')
+    language_panel = (search_section + '<h2 id="text-models">Recommended language models</h2>'
+                      '<p class="note">Top reviewed GGUF choices for this hardware. Downloading does not activate a model; use its installed row to activate it.</p>'
+                      f'<form method="get" action="/models"><input type="hidden" name="tab" value="language"><label for="ablit">Abliterated preference</label> '
+                      f'<select id="ablit" name="ablit"><option value="1"{selected_on}>Prefer abliterated</option><option value="0"{selected_off}>No preference</option></select>'
+                      ' <button type="submit">Update recommendations</button></form>'
+                      '<div class="scroll"><table><thead><tr><th>#</th><th>Model</th><th>Suitable for</th><th>Abliterated</th><th>Download</th><th>Estimated speed</th><th>Context on this hardware</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
+                      (''.join(rows) if rows else '<tr><td colspan="9">No suitable reviewed candidates found.</td></tr>') + '</tbody></table></div>'
+                      '<h2 id="discovered-models">Recent Hugging Face discoveries</h2>'
+                      f'<form method="post" action="/models/refresh"><input type="hidden" name="token" value="{esc(csrf)}">'
+                      f'<label for="model-search">Search models</label> <input id="model-search" name="search" maxlength="64" value="{esc(discovery.get("query") or "")}" placeholder="Blank for newest"> '
+                      '<button type="submit">Refresh Hugging Face catalog</button></form>'
+                      f'<p>Catalog refresh: {discovery_status}</p>'
+                      '<div class="scroll"><table class="results-table"><thead><tr><th>#</th><th>Model</th><th>Published UTC</th><th>GGUF file</th><th>Size</th><th>Source type</th><th>Abliterated</th><th>Engine status</th><th>Action</th></tr></thead><tbody>' +
+                      (''.join(discovery_rows) if discovery_rows else '<tr><td colspan="9">No verified GGUF discoveries in this refresh.</td></tr>') + '</tbody></table></div>'
+                      '<h2 id="installed-models">Installed from the switcher</h2><div class="scroll"><table class="installed-models-table"><tr><th>Model</th><th>Context</th><th>Installed UTC</th><th>Action</th></tr>' +
+                      (''.join(installed_rows) if installed_rows else '<tr><td colspan="4">None yet.</td></tr>') + '</table></div>')
+    media_panels = {}
+    media_search = media_search or {}
+    civitai = civitai or {}
+    civitai_installed_ids = {item['id'] for item in civitai_installed}
+    civitai_running = {item['candidate_id']: item['status'] for item in civitai_jobs if item['status'] in ('queued', 'running')}
+    for kind in ('Image', 'Inpainting', 'Video'):
+        tab = kind.lower()
+        role_items = [item for item in media_suggestions if item['kind'] == kind]
+        installed_items = [item for item in role_items if item.get('installed')]
+        hf_search = media_search.get(tab) or {'query': '', 'items': []}
+        hf_results = []
+        for item in hf_search.get('items', []):
+            installed_here = all((Path('/app/media_models') / destination).is_file() for _, _, destination in item['files'])
+            state = 'Installed' if installed_here else media_installing.get(item['id'], 'Available')
+            hf_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}</td>'
+                              f'<td>{esc(item["total_gb"])} GB</td><td>{"Manual ComfyUI workflow" if item.get("profile_role") == "manual" else "Candidate for Task profiles; load test required"}</td>'
+                              f'<td>{esc(state)}</td><td><form method="post" action="/models/media/install">'
+                              f'<input type="hidden" name="token" value="{esc(csrf)}"><input type="hidden" name="candidate" value="{esc(item["id"])}">'
+                              f'<button type="submit"{" disabled" if state != "Available" else ""}>{"Download and install" if state == "Available" else esc(state)}</button></form></td></tr>')
+        owned_in_role = [item for item in media_owned if item['role'] == tab]
+        owned_ids = {item['candidate_id'] for item in owned_in_role}
+        installed_media = ''.join(
+            f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}'
+            f'<br><small>{esc(item["destination"])}</small></td><td>Installed {esc(item["installed_at"])}; '
+            'use a compatible Task profile or manual ComfyUI workflow</td>'
+            f'<td><a href="/profiles">Task profiles</a> · {comfy_link} '
+            f'<details class="model-action-panel danger"><summary>Uninstall</summary>'
+            f'<form method="post" action="/models/media/uninstall"><input type="hidden" name="token" value="{esc(csrf)}">'
+            f'<input type="hidden" name="role" value="{tab}"><input type="hidden" name="candidate" value="{esc(item["candidate_id"])}">'
+            '<label><input type="checkbox" name="delete_ack" value="1" required> Delete this model file</label>'
+            '<button type="submit">Uninstall</button></form></details></td></tr>'
+            for item in owned_in_role)
+        installed_media += ''.join(
+            f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["files"][0][0])}</td>'
+            '<td>Existing file; switcher ownership was not recorded</td>'
+            f'<td><a href="/profiles">Task profiles</a> · {comfy_link}</td></tr>'
+            for item in installed_items if item['id'] not in owned_ids)
+        civitai_search = civitai.get(tab) or {'query': '', 'items': []}
+        civitai_results = []
+        for item in civitai_search.get('items', []):
+            state = ('Installed' if item['id'] in civitai_installed_ids else
+                     civitai_running.get(item['id'], 'Available'))
+            button = (f'<form method="post" action="/models/civitai/install"><input type="hidden" name="token" value="{esc(csrf)}">'
+                      f'<input type="hidden" name="role" value="{tab}"><input type="hidden" name="candidate" value="{esc(item["id"])}">'
+                      f'<button type="submit"{" disabled" if state != "Available" else ""}>{"Download and install" if state == "Available" else esc(state)}</button></form>')
+            civitai_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br><a href="{esc(item["source_url"])}" target="_blank" rel="noopener noreferrer">Civitai source</a></td>'
+                                   f'<td>{esc(item["base_model"])}</td><td>{esc(item["file"])}</td><td>{esc(item["size_gb"])} GB</td>'
+                                   f'<td>{"Profile selectable (SDXL)" if item["profile_ready"] else "Manual ComfyUI workflow; companion files may be needed"}</td>'
+                                   f'<td>{esc(state)}</td><td>{button}</td></tr>')
+        civitai_installed_rows = []
+        for item in civitai_installed:
+            if item['role'] != tab:
+                continue
+            delete = (f'<details class="model-action-panel danger"><summary>Uninstall</summary>'
+                      f'<form method="post" action="/models/civitai/uninstall"><input type="hidden" name="token" value="{esc(csrf)}">'
+                      f'<input type="hidden" name="role" value="{tab}"><input type="hidden" name="candidate" value="{esc(item["id"])}">'
+                      '<label><input type="checkbox" name="delete_ack" value="1" required> Delete this model file</label>'
+                      '<button type="submit">Uninstall</button></form></details>')
+            select_link = '<a href="/profiles">Select in profile</a>' if item.get('profile_ready') else comfy_link + ' · manual workflow'
+            civitai_installed_rows.append(f'<tr><td>{esc(item["name"])}<br><a href="{esc(item["source_url"])}" target="_blank" rel="noopener noreferrer">Civitai source</a></td>'
+                                          f'<td>{esc(item["destination"])}</td><td>{esc(item["installed_at"])}</td>'
+                                          f'<td>{select_link} {delete}</td></tr>')
+        civitai_block = ''
+        if tab in ('image', 'video'):
+            civitai_block = (f'<h3>Search Civitai {tab} checkpoints</h3>'
+                             '<p class="note">Results require a published SafeTensor or GGUF file and a SHA256 checksum. '
+                             'A checkpoint may need other ComfyUI files or a manual workflow. Only SDXL image checkpoints are selectable by the built-in image profile; '
+                             'installing a video checkpoint alone does not enable a video profile.</p>'
+                             f'<form method="post" action="/models/civitai/search"><input type="hidden" name="token" value="{esc(csrf)}">'
+                             f'<input type="hidden" name="role" value="{tab}"><label for="civitai-{tab}">Search Civitai</label> '
+                             f'<input id="civitai-{tab}" name="query" type="text" maxlength="100" required value="{esc(civitai_search.get("query", ""))}" placeholder="Model name"> '
+                             '<button type="submit">Search Civitai</button></form>'
+                             '<details><summary>Civitai download API key (optional for search)</summary>'
+                             f'<p>{"An API key is saved on this server." if civitai_token_set else "No API key saved. Some downloads require one."} '
+                             'Create a key in your Civitai account settings; it is sent only from the server to Civitai.</p>'
+                             f'<form method="post" action="/models/civitai/token"><input type="hidden" name="token" value="{esc(csrf)}">'
+                             f'<input type="hidden" name="role" value="{tab}"><label>API key <input name="api_key" type="password" maxlength="500" required autocomplete="off"></label> '
+                             '<button type="submit">Save key</button></form>'
+                             f'<form method="post" action="/models/civitai/token"><input type="hidden" name="token" value="{esc(csrf)}">'
+                             f'<input type="hidden" name="role" value="{tab}"><button name="remove" value="1" type="submit">Remove saved key</button></form></details>'
+                             '<div class="scroll"><table><thead><tr><th>Model</th><th>Base</th><th>File</th><th>Size</th><th>Profile fit</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
+                             (''.join(civitai_results) if civitai_results else '<tr><td colspan="7">Search Civitai to see verified checkpoint files.</td></tr>') + '</tbody></table></div>'
+                             '<h3>Installed from Civitai</h3><div class="scroll"><table><thead><tr><th>Model</th><th>File</th><th>Installed UTC</th><th>Action</th></tr></thead><tbody>' +
+                             (''.join(civitai_installed_rows) if civitai_installed_rows else '<tr><td colspan="4">None yet.</td></tr>') + '</tbody></table></div>')
+        media_panels[tab] = (f'<h2>{kind} models</h2><p class="note">Verified Hugging Face bundles for {kind.lower()} work. '
+                             'Install verifies file sizes and SHA256. Some model families require a manual ComfyUI workflow; '
+                             'their row says so, and they are not automatically selectable in Task profiles. ' +
+                             ('The full Diffusers FLUX.1-dev Abliterated V2 repository is not a ComfyUI checkpoint; '
+                              'search for anlord/Flux-12B-abliterated-V2-GGUF to install its validated GGUF conversion and companion files.'
+                              if tab == 'image' else '') + '</p>'
+                             f'<form method="post" action="/models/media/search"><input type="hidden" name="token" value="{esc(csrf)}">'
+                             f'<input type="hidden" name="role" value="{tab}"><label for="search-{tab}">Search Hugging Face</label> '
+                             f'<input id="search-{tab}" name="query" type="text" maxlength="100" value="{esc(hf_search.get("query", ""))}" placeholder="Model or owner/repository"> '
+                             '<button type="submit">Search Hugging Face</button></form>'
+                             '<div class="scroll"><table><thead><tr><th>Model</th><th>Bundle size</th><th>Profile support</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
+                             (''.join(hf_results) if hf_results else '<tr><td colspan="5">Search for verified Hugging Face model bundles.</td></tr>') + '</tbody></table></div>'
+                             '<div class="scroll"><table class="results-table"><thead><tr><th>#</th><th>Type</th><th>Model</th><th>Suitable for</th><th>Abliterated</th><th>VRAM</th><th>Files</th><th>Text → image</th><th>Image edit</th><th>30s 720p video</th><th>30s 1080p video</th><th>Status</th><th>Workflow</th><th>Action</th></tr></thead><tbody>' +
+                             (''.join(media_rows.get(kind, [])) if media_rows.get(kind) else '<tr><td colspan="14">No verified bundle fits this hardware.</td></tr>') + '</tbody></table></div>'
+                             '<h3>Installed from the switcher</h3><div class="scroll"><table><thead><tr><th>Model</th><th>How to use</th><th>Action</th></tr></thead><tbody>' +
+                             (installed_media if installed_media else '<tr><td colspan="3">None yet.</td></tr>') + '</tbody></table></div>' + civitai_block)
+    audio_search = audio_search or {}
+    def audio_panel(role, label, supported):
+        found = audio_search.get(role) or {'query': '', 'items': []}
+        active_downloads = {}
+        for job in audio_jobs:
+            try:
+                request = json.loads(job['request_json'])
+                if request.get('role') == role and request.get('model') in supported:
+                    active_downloads.setdefault(request['model'], job['status'])
+            except (ValueError, TypeError, KeyError):
+                pass
+        def installed(model):
+            return (any((audio_root / 'asr-models').glob('models--Systran--faster-whisper-' + model + '/snapshots/*/model.bin'))
+                    if role == 'transcription' else (audio_root / 'piper-voices' / (model + '.onnx')).is_file())
+        def row(model, repo, searched=False):
+            ready = installed(model)
+            status = 'Installed' if ready else active_downloads.get(model, 'Not installed')
+            action = ('<a href="/profiles">Select in Task profiles</a>' if ready else
+                      f'<form method="post" action="/models/audio/install"><input type="hidden" name="token" value="{esc(csrf)}">'
+                      f'<input type="hidden" name="role" value="{role}"><input type="hidden" name="model" value="{esc(model)}">'
+                      f'<button type="submit"{" disabled" if status in ("queued", "running") or not searched else ""}>'
+                      f'{"Download and install" if searched and status == "Not installed" else esc(status)}</button></form>')
+            if ready:
+                action += (f' <details class="model-action-panel danger"><summary>Uninstall</summary>'
+                           f'<form method="post" action="/models/audio/uninstall"><input type="hidden" name="token" value="{esc(csrf)}">'
+                           f'<input type="hidden" name="role" value="{role}"><input type="hidden" name="model" value="{esc(model)}">'
+                           '<label><input type="checkbox" name="delete_ack" value="1" required> Delete cached weights</label>'
+                           '<button type="submit">Uninstall</button></form></details>')
+            return (f'<tr><td>{esc("Whisper " if role == "transcription" else "Piper ")}{esc(model)}</td>'
+                    f'<td>{hugging_face_source(repo)}</td><td>{esc(status)}</td><td>{action}</td></tr>')
+        known = {item['model'] for item in found.get('items', [])}
+        search_rows = ''.join(row(item['model'], item['repo'], True) for item in found.get('items', []))
+        all_rows = ''.join(row(model, repo, model in known) for model, repo in supported.items())
+        return (f'<h2>{esc(label)} models</h2><p>These are the Hugging Face models supported by the installed CPU audio worker. '
+                'Search verifies availability before downloading. Select the model in Task profiles after installation. '
+                'Audio task endpoints do not use text-model API IDs.</p>'
+                f'<form method="post" action="/models/audio/search"><input type="hidden" name="token" value="{esc(csrf)}">'
+                f'<input type="hidden" name="role" value="{role}"><label for="audio-search-{role}">Search Hugging Face</label> '
+                f'<input id="audio-search-{role}" name="query" type="text" maxlength="100" required '
+                f'value="{esc(found.get("query", ""))}" placeholder="Model name or repository"> '
+                '<button type="submit">Search Hugging Face</button></form>'
+                '<div class="scroll"><table><thead><tr><th>Model</th><th>Source</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
+                (search_rows if search_rows else '<tr><td colspan="4">No supported models matched this search.</td></tr>') +
+                '</tbody></table></div><h3>Supported models and installed state</h3>'
+                '<div class="scroll"><table><thead><tr><th>Model</th><th>Source</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
+                all_rows + '</tbody></table></div>')
+    transcription_panel = audio_panel('transcription', 'Transcription',
+                                      {size: 'Systran/faster-whisper-' + size for size in ('tiny', 'base', 'small')})
+    speech_panel = audio_panel('speech', 'Speech generation',
+                               {voice: 'rhasspy/piper-voices' for voice in ('en_US-lessac-medium', 'en_US-joe-medium')})
+    panels = {'system': system_panel, 'language': language_panel, 'image': media_panels['image'],
+              'inpainting': media_panels['inpainting'], 'video': media_panels['video'],
+              'transcription': transcription_panel, 'speech': speech_panel}
+    body = ((f'<p class="message" role="status">{esc(message)}</p>' if message else '') + TAB_STYLE +
+            '<div class="model-tab-list" role="tablist" aria-label="Model types">' + tab_buttons + '</div>' +
+            ''.join(f'<section class="model-tab-panel" id="tab-{tab}" role="tabpanel" aria-labelledby="button-{tab}">{panels[tab]}</section>' for tab in MODEL_TABS) +
+            TAB_SCRIPT)
     return shell("Hugging Face model recommendations", body,
                  refresh=refreshing or (search or {}).get("status") == "running", wide=True)
 MODEL_VIEWS
@@ -7751,6 +8230,8 @@ def file(repo, source, destination):
 
 
 MEDIA_CATALOG = (
+    {"id": "sd21-inpaint", "name": "Stable Diffusion 2.1 Inpainting", "kind": "Inpainting", "use": "Masked object removal and local edits", "vram": 8, "ram": 16, "priority": 80,
+     "workflow": "https://comfyanonymous.github.io/ComfyUI_examples/inpaint/", "files": (file("Comfy-Org/stable-diffusion-2.1", "512-inpainting-ema.safetensors", "checkpoints/512-inpainting-ema.safetensors"),)},
     {"id": "sdxl-base", "name": "SDXL 1.0 Base", "kind": "Image", "use": "General images and image-to-image editing", "vram": 8, "ram": 16, "priority": 81,
      "workflow": "https://comfyanonymous.github.io/ComfyUI_examples/sdxl/", "files": (file("stabilityai/stable-diffusion-xl-base-1.0", "sd_xl_base_1.0.safetensors", "checkpoints/sd_xl_base_1.0.safetensors"),)},
     {"id": "sdxl-turbo", "name": "SDXL Turbo", "kind": "Image", "use": "Fast previews and rough concepts", "vram": 8, "ram": 16, "priority": 77,
@@ -7776,6 +8257,12 @@ MEDIA_CATALOG = (
          file("Comfy-Org/Z-Image-Turbo", "split_files/diffusion_models/z_image_turbo_bf16.safetensors", "diffusion_models/z_image_turbo_bf16.safetensors"),
          file("BoyoDiffusion/qwen_abliterated_fp8_e4m3fn.safetensors", "qwen_abliterated_fp8_e4m3fn.safetensors", "text_encoders/qwen_abliterated_fp8_e4m3fn.safetensors"),
          file("Comfy-Org/Z-Image-Turbo", "split_files/vae/ae.safetensors", "vae/ae.safetensors"))},
+    {"id": "flux1-dev-ablit-q4", "name": "FLUX.1-dev Abliterated V2 Q4_K_M", "kind": "Image", "use": "Abliterated FLUX image generation; manual ComfyUI-GGUF workflow", "vram": 12, "ram": 24, "priority": 86, "ablit": True, "profile_role": "manual",
+     "workflow": "https://github.com/city96/ComfyUI-GGUF", "files": (
+         file("anlord/Flux-12B-abliterated-V2-GGUF", "flux-abliterated-v2-Q4_K_M.gguf", "diffusion_models/flux-abliterated-v2-Q4_K_M.gguf"),
+         file("comfyanonymous/flux_text_encoders", "clip_l.safetensors", "text_encoders/clip_l.safetensors"),
+         file("comfyanonymous/flux_text_encoders", "t5xxl_fp16.safetensors", "text_encoders/t5xxl_fp16.safetensors"),
+         file("camenduru/FLUX.1-dev", "ae.safetensors", "vae/ae.safetensors"))},
     {"id": "wan22-5b", "name": "Wan 2.2 TI2V 5B", "kind": "Video", "use": "Text-to-video and image-to-video clips", "vram": 20, "ram": 32, "priority": 96,
      "workflow": "https://docs.comfy.org/tutorials/video/wan/wan2_2", "files": (
          file("Comfy-Org/Wan-2.2", "split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors", "diffusion_models/wan2.2_ti2v_5B_fp16.safetensors"),
@@ -7798,6 +8285,7 @@ ALLOWED_FOLDERS = {"checkpoints", "diffusion_models", "text_encoders", "vae"}
 # output; video: 30 seconds at 24 fps assembled from short model-native clips.
 # Actual workflows, step counts, offloading, and upscaling can change runtime greatly.
 ESTIMATES_3090 = {
+    "sd21-inpaint": ("NA", "~5–18 s", "NA", "NA"),
     "sdxl-base": ("~6–20 s", "~5–18 s", "NA", "NA"),
     "sdxl-turbo": ("~1–5 s", "~1–5 s", "NA", "NA"),
     "animagine-xl-4": ("~6–20 s", "NA", "NA", "NA"),
@@ -7806,6 +8294,7 @@ ESTIMATES_3090 = {
     "flux2-klein-4b": ("~5–20 s", "~5–25 s", "NA", "NA"),
     "z-image-turbo": ("~6–25 s", "NA", "NA", "NA"),
     "z-image-turbo-ablit": ("~6–25 s", "NA", "NA", "NA"),
+    "flux1-dev-ablit-q4": ("Unmeasured", "NA", "NA", "NA"),
     "wan22-5b": ("NA", "NA", "~30–90 min; 6 clips", "Upscale required; unmeasured"),
     "wan21-1b": ("NA", "NA", "720p not recommended; unmeasured", "Upscale required; unmeasured"),
     "ltx-video-2b": ("NA", "NA", "~15–60 min; 4+ clips", "Upscale required; unmeasured"),
@@ -7825,7 +8314,9 @@ def utc_now():
 
 def safe_destination(destination):
     parts = destination.split("/")
-    return len(parts) == 2 and parts[0] in ALLOWED_FOLDERS and bool(re.fullmatch(r"[A-Za-z0-9_.-]+\.safetensors", parts[1]))
+    return (len(parts) == 2 and parts[0] in ALLOWED_FOLDERS and
+            bool(re.fullmatch(r"[A-Za-z0-9_.-]+\.(?:safetensors|gguf)", parts[1], re.I)) and
+            (not parts[1].lower().endswith(".gguf") or parts[0] == "diffusion_models"))
 
 
 class MediaManager:
@@ -7843,6 +8334,12 @@ class MediaManager:
                 id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL, started_at TEXT NOT NULL,
                 ended_at TEXT, status TEXT NOT NULL, stage TEXT NOT NULL, error TEXT)""")
             db.execute("UPDATE media_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running')", (utc_now(),))
+            db.execute("""CREATE TABLE IF NOT EXISTS media_searches
+                (id TEXT PRIMARY KEY, role TEXT, query TEXT, created_at TEXT, items_json TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS media_owned
+                (candidate_id TEXT PRIMARY KEY, role TEXT NOT NULL, name TEXT NOT NULL,
+                 repo TEXT NOT NULL, destination TEXT NOT NULL, sha256 TEXT NOT NULL,
+                 size INTEGER NOT NULL, installed_at TEXT NOT NULL)""")
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=20)
@@ -7852,6 +8349,111 @@ class MediaManager:
     def jobs(self):
         with self.connect() as db:
             return [dict(row) for row in db.execute("SELECT * FROM media_jobs ORDER BY started_at DESC, rowid DESC LIMIT 10")]
+
+    def owned(self):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute("SELECT * FROM media_owned ORDER BY installed_at DESC")]
+
+    def uninstall(self, candidate_id, active_names=()):
+        with self.lock:
+            if self.busy:
+                raise RuntimeError("Finish media downloads before uninstalling")
+            with self.connect() as db:
+                row = db.execute("SELECT * FROM media_owned WHERE candidate_id=?", (candidate_id,)).fetchone()
+            if not row:
+                raise ValueError("This media file was not downloaded by the switcher after ownership tracking began")
+            if not safe_destination(row["destination"]):
+                raise ValueError("Unsafe media model path")
+            if os.path.basename(row["destination"]) in active_names:
+                raise ValueError("Select a different model in the active Task profile first")
+            item = dict(row)
+            path = self._destination(item)
+            if os.path.islink(path):
+                raise ValueError("Unsafe media model path")
+            if os.path.isfile(path):
+                self._verify(path, item)
+                os.unlink(path)
+            with self.connect() as db:
+                db.execute("DELETE FROM media_owned WHERE candidate_id=?", (candidate_id,))
+
+    def latest_search(self, role):
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM media_searches WHERE role=? ORDER BY rowid DESC LIMIT 1", (role,)).fetchone()
+        return {"query": row["query"], "items": json.loads(row["items_json"])} if row else {"query": "", "items": []}
+
+    def searched_candidate(self, ident):
+        with self.connect() as db:
+            rows = db.execute("SELECT items_json FROM media_searches ORDER BY rowid DESC LIMIT 20").fetchall()
+        return next((item for row in rows for item in json.loads(row[0]) if item["id"] == ident), None)
+
+    def search(self, role, query):
+        if role not in ("image", "inpainting", "video") or not isinstance(query, str) or not 2 <= len(query.strip()) <= 100:
+            raise ValueError("Enter a 2–100 character image, inpainting, or video model search")
+        query = query.strip()
+        exact = bool(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", query))
+        if exact:
+            repos = [query]
+        else:
+            url = "https://huggingface.co/api/models?" + urllib.parse.urlencode(
+                {"search": query, "sort": "downloads", "direction": "-1", "limit": 18})
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "local-ai-model-switcher/2"}), timeout=20) as response:
+                found = json.load(response)
+            repos = [item.get("id") for item in found if isinstance(item, dict)]
+        def inspect(repo):
+            if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+                return None
+            try:
+                info = self._repo(repo)
+            except (OSError, ValueError, KeyError):
+                return None
+            if info.get("gated"):
+                return None
+            names = [row.get("rfilename", "") for row in info.get("siblings", [])]
+            lower = repo.lower()
+            files = ()
+            profile_role = role
+            if role in ("image", "inpainting"):
+                if role == "image" and "flux" in lower:
+                    source = next((name for name in names if re.fullmatch(r"[A-Za-z0-9_.-]+\.gguf", name, re.I) and
+                                   "ablit" in (lower + name.lower())), None)
+                    if source:
+                        files = (file(repo, source, "diffusion_models/" + source),
+                                 file("comfyanonymous/flux_text_encoders", "clip_l.safetensors", "text_encoders/clip_l.safetensors"),
+                                 file("comfyanonymous/flux_text_encoders", "t5xxl_fp16.safetensors", "text_encoders/t5xxl_fp16.safetensors"),
+                                 file("camenduru/FLUX.1-dev", "ae.safetensors", "vae/ae.safetensors"))
+                        profile_role = "manual"
+                if not files:
+                    wanted = "inpaint" if role == "inpainting" else "xl"
+                    source = next((name for name in names if re.fullmatch(r"[A-Za-z0-9_.-]+\.safetensors", name, re.I) and
+                                   wanted in (lower + name.lower()) and (role == "inpainting" or "inpaint" not in name.lower())), None)
+                    if source:
+                        files = (file(repo, source, "checkpoints/" + source),)
+            else:
+                source = next((name for name in names if re.fullmatch(r"(?:split_files/diffusion_models/)?wan2\.1_t2v_[A-Za-z0-9_.-]+\.safetensors", name, re.I)), None)
+                if source:
+                    files = (file(repo, source, "diffusion_models/" + source.rsplit("/", 1)[-1]),
+                             file("Comfy-Org/Wan-2.1", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors"),
+                             file("Comfy-Org/Wan-2.1", "split_files/vae/wan_2.1_vae.safetensors", "vae/wan_2.1_vae.safetensors"))
+            if not files:
+                return None
+            candidate = {"id": "media-hf-" + hashlib.sha256((repo + files[0][1]).encode()).hexdigest()[:16],
+                         "name": repo.rsplit("/", 1)[-1], "kind": role.title(), "role": role,
+                         "use": "Hugging Face search result; workflow compatibility unmeasured",
+                         "vram": 0, "ram": 0, "priority": 0, "ablit": "ablit" in lower or "uncensor" in lower,
+                         "profile_role": profile_role, "workflow": "https://github.com/city96/ComfyUI-GGUF" if profile_role == "manual" else "https://docs.comfy.org/",
+                         "files": files, "repo": repo}
+            try:
+                manifests = self.metadata(candidate)
+            except (OSError, ValueError, KeyError):
+                return None
+            candidate["total_gb"] = round(sum(item["size"] for item in manifests) / 1e9, 1)
+            return candidate
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            items = [item for item in pool.map(inspect, repos[:18]) if item]
+        with self.connect() as db:
+            db.execute("INSERT INTO media_searches VALUES(?,?,?,?,?)",
+                       (str(uuid.uuid4()), role, query, utc_now(), json.dumps(items)))
+        return items
 
     def _job(self, job_id, **values):
         with self.connect() as db:
@@ -7874,7 +8476,7 @@ class MediaManager:
     def metadata(self, candidate):
         files = []
         for repo, source, destination in candidate["files"]:
-            if not safe_destination(destination) or not re.fullmatch(r"[A-Za-z0-9_.\-/]+\.safetensors", source) or ".." in source.split("/"):
+            if not safe_destination(destination) or not re.fullmatch(r"[A-Za-z0-9_.\-/]+\.(?:safetensors|gguf)", source, re.I) or ".." in source.split("/"):
                 raise ValueError("Unsafe catalog path")
             info = self._repo(repo)
             blob = next((row for row in info.get("siblings", []) if row.get("rfilename") == source), None)
@@ -7925,10 +8527,10 @@ class MediaManager:
                                 "total_gb": round(sum(item["size"] for item in files) / 1e9, 1),
                                 "download_gb": round(needed / 1e9, 1), "files_count": len(files)})
         suggestions.sort(key=lambda item: (-item["priority"], item["name"]))
-        return suggestions[:10]
+        return suggestions
 
     def start_install(self, candidate_id, hardware):
-        candidate = MEDIA_BY_ID.get(candidate_id)
+        candidate = MEDIA_BY_ID.get(candidate_id) or self.searched_candidate(candidate_id)
         if not candidate:
             raise ValueError("Unknown media model")
         with self.lock:
@@ -7936,7 +8538,7 @@ class MediaManager:
                 if db.execute("SELECT 1 FROM media_jobs WHERE candidate_id=? AND status IN ('queued','running')",
                               (candidate_id,)).fetchone():
                     raise ValueError("This media model is already queued or downloading")
-            if not hardware["vram_mib"] or hardware["vram_mib"] < candidate["vram"] * 1024 or hardware["ram_gib"] < candidate["ram"]:
+            if not candidate.get("role") and (not hardware["vram_mib"] or hardware["vram_mib"] < candidate["vram"] * 1024 or hardware["ram_gib"] < candidate["ram"]):
                 raise ValueError("This model is not recommended for the detected hardware")
             files = self.metadata(candidate)
             conflicts = [item for item in files if os.path.lexists(os.path.join(self.path, item["destination"]))
@@ -8015,6 +8617,14 @@ class MediaManager:
                     self._verify(destination, item)
                 else:
                     os.replace(stage, destination)
+                    if number == 1:
+                        with self.connect() as db:
+                            candidate_id = db.execute("SELECT candidate_id FROM media_jobs WHERE id=?", (job_id,)).fetchone()[0]
+                            candidate = MEDIA_BY_ID.get(candidate_id) or self.searched_candidate(candidate_id)
+                            db.execute("INSERT OR REPLACE INTO media_owned VALUES(?,?,?,?,?,?,?,?)",
+                                       (candidate_id, (candidate or {}).get("role", (candidate or {}).get("kind", "")).lower(),
+                                        (candidate or {}).get("name", os.path.basename(item["destination"])),
+                                        item["repo"], item["destination"], item["sha256"], item["size"], utc_now()))
             self._job(job_id, status="completed", stage="installed; select its workflow in ComfyUI", ended_at=utc_now())
         except Exception as exc:
             self._job(job_id, status="failed", stage="failed", ended_at=utc_now(), error=f"{type(exc).__name__}: {str(exc)[:300]}")
@@ -8028,6 +8638,272 @@ class MediaManager:
                     self.busy = False
 MEDIA_CATALOG
 
+cat > "$INSTALL_DIR/gpu_control/civitai_catalog.py" <<'CIVITAI_CATALOG'
+"""Civitai checkpoint discovery and checksum-verified ComfyUI downloads."""
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import threading
+import urllib.parse
+import urllib.request
+import uuid
+
+
+ROLES = ("image", "video")
+VIDEO_BASE = ("wan", "ltx", "hunyuan", "mochi", "cogvideo", "video")
+USER_AGENT = "ai-model-switcher/1"
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def safe_filename(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9_.-]+\.(?:safetensors|gguf)", value, re.I))
+
+
+def classify(base):
+    return "video" if any(word in (base or "").lower() for word in VIDEO_BASE) else "image"
+
+
+def candidate_from_model(model, role):
+    if model.get("type") != "Checkpoint" or model.get("mode") or not isinstance(model.get("id"), int):
+        return None
+    for version in model.get("modelVersions", [])[:3]:
+        if classify(version.get("baseModel")) != role or not isinstance(version.get("id"), int):
+            continue
+        for item in version.get("files", []):
+            if item.get("type") != "Model" or not item.get("primary") or not safe_filename(item.get("name")):
+                continue
+            digest = (item.get("hashes") or {}).get("SHA256", "").lower()
+            size_kb = item.get("sizeKB")
+            if not re.fullmatch(r"[0-9a-f]{64}", digest) or not isinstance(size_kb, (float, int)) or not 100_000 < size_kb < 150_000_000:
+                continue
+            if item.get("virusScanResult") == "Danger" or item.get("pickleScanResult") == "Danger":
+                continue
+            fmt = (item.get("metadata") or {}).get("format", "")
+            if item["name"].lower().endswith(".safetensors") and fmt not in ("SafeTensor", ""):
+                continue
+            download = item.get("downloadUrl", "")
+            parsed = urllib.parse.urlsplit(download)
+            if parsed.scheme != "https" or parsed.hostname != "civitai.com" or not parsed.path.startswith("/api/download/models/"):
+                continue
+            base = version.get("baseModel") or "Unknown"
+            profile_ready = role == "image" and "sdxl" in base.lower() and "inpaint" not in model.get("name", "").lower()
+            folder = "checkpoints" if role == "image" and not item["name"].lower().endswith(".gguf") else "diffusion_models"
+            return {"id": f'civitai-{version["id"]}-{item["id"]}', "role": role,
+                    "model_id": model["id"], "version_id": version["id"], "file_id": item["id"],
+                    "name": model.get("name", item["name"]), "file": item["name"],
+                    "base_model": base, "size_gb": round(size_kb / 1_000_000, 2),
+                    "size_kb": size_kb, "sha256": digest,
+                    "destination": folder + "/" + item["name"], "download_url": download,
+                    "profile_ready": profile_ready,
+                    "source_url": f'https://civitai.com/models/{model["id"]}?modelVersionId={version["id"]}'}
+    return None
+
+
+class NoCredentialRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected and urllib.parse.urlsplit(newurl).hostname != "civitai.com":
+            redirected.remove_header("Authorization")
+        return redirected
+
+
+class CivitaiCatalog:
+    def __init__(self, db_path, model_dir, token_path):
+        self.db_path, self.model_dir, self.token_path = db_path, Path(model_dir), Path(token_path)
+        self.lock = threading.Lock()
+        self.busy = False
+        self.pending = []
+        with self.connect() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS civitai_searches
+                (id TEXT PRIMARY KEY, role TEXT, query TEXT, created_at TEXT, items_json TEXT, error TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS civitai_models
+                (id TEXT PRIMARY KEY, role TEXT, name TEXT, source_url TEXT, destination TEXT,
+                 sha256 TEXT, size_kb REAL, installed_at TEXT,
+                 base_model TEXT, profile_ready INTEGER)""")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(civitai_models)")}
+            if "base_model" not in columns:
+                db.execute("ALTER TABLE civitai_models ADD COLUMN base_model TEXT")
+            if "profile_ready" not in columns:
+                db.execute("ALTER TABLE civitai_models ADD COLUMN profile_ready INTEGER")
+            db.execute("""CREATE TABLE IF NOT EXISTS civitai_jobs
+                (id TEXT PRIMARY KEY, candidate_id TEXT, role TEXT, status TEXT, stage TEXT,
+                 started_at TEXT, ended_at TEXT, error TEXT)""")
+            db.execute("UPDATE civitai_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running')", (now(),))
+
+    def connect(self):
+        db = sqlite3.connect(self.db_path, timeout=20)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def token_set(self):
+        return self.token_path.is_file() or bool(os.environ.get("CIVITAI_API_KEY"))
+
+    def token(self):
+        return self.token_path.read_text().strip() if self.token_path.is_file() else os.environ.get("CIVITAI_API_KEY", "")
+
+    def save_token(self, value):
+        if not isinstance(value, str) or len(value) > 500 or any(ch.isspace() for ch in value):
+            raise ValueError("Invalid Civitai API key")
+        self.token_path.parent.mkdir(parents=True, exist_ok=True)
+        if not value:
+            self.token_path.unlink(missing_ok=True)
+            return
+        fd = os.open(self.token_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            stream.write(value)
+        os.chmod(self.token_path, 0o600)
+
+    def _request(self, url):
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+        if self.token():
+            headers["Authorization"] = "Bearer " + self.token()
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+
+    def search(self, role, query):
+        if role not in ROLES or not isinstance(query, str) or not 2 <= len(query.strip()) <= 100:
+            raise ValueError("Enter a 2–100 character image or video search")
+        query = query.strip()
+        url = "https://civitai.com/api/v1/models?" + urllib.parse.urlencode(
+            {"query": query, "types": "Checkpoint", "limit": 30, "nsfw": "true"})
+        results = self._request(url)
+        if not isinstance(results.get("items"), list):
+            raise ValueError("Civitai returned an unexpected search response")
+        items = [found for model in results["items"][:30]
+                 if (found := candidate_from_model(model, role))]
+        with self.connect() as db:
+            db.execute("INSERT INTO civitai_searches VALUES(?,?,?,?,?,?)",
+                       (str(uuid.uuid4()), role, query, now(), json.dumps(items), None))
+        return items
+
+    def latest(self, role):
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM civitai_searches WHERE role=? ORDER BY rowid DESC LIMIT 1", (role,)).fetchone()
+        return {"query": row["query"], "items": json.loads(row["items_json"])} if row else {"query": "", "items": []}
+
+    def installed(self, role=None):
+        with self.connect() as db:
+            rows = db.execute("SELECT * FROM civitai_models WHERE role=? ORDER BY installed_at DESC", (role,)).fetchall() if role else db.execute(
+                "SELECT * FROM civitai_models ORDER BY installed_at DESC").fetchall()
+        return [dict(row) for row in rows]
+
+    def jobs(self):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute("SELECT * FROM civitai_jobs ORDER BY rowid DESC LIMIT 20")]
+
+    def candidate(self, ident):
+        with self.connect() as db:
+            rows = db.execute("SELECT items_json FROM civitai_searches ORDER BY rowid DESC LIMIT 20").fetchall()
+        return next((item for row in rows for item in json.loads(row[0]) if item["id"] == ident), None)
+
+    def start_install(self, ident):
+        item = self.candidate(ident)
+        if not item:
+            raise ValueError("Search result expired; search again")
+        with self.lock:
+            if ident in {model["id"] for model in self.installed()} or any(
+                    pending[1]["id"] == ident for pending in self.pending):
+                raise ValueError("Model is already installed")
+            if shutil.disk_usage(self.model_dir).free < item["size_kb"] * 1024 * 1.15:
+                raise ValueError("Insufficient media model storage")
+            job_id = str(uuid.uuid4())
+            with self.connect() as db:
+                db.execute("INSERT INTO civitai_jobs VALUES(?,?,?,?,?,?,?,?)",
+                           (job_id, ident, item["role"], "queued", "queued", now(), None, None))
+            self.pending.append((job_id, item))
+            if not self.busy:
+                self.busy = True
+                threading.Thread(target=self._run_queue, daemon=True).start()
+        return job_id
+
+    def _run_queue(self):
+        while True:
+            with self.lock:
+                if not self.pending:
+                    self.busy = False
+                    return
+                job_id, item = self.pending.pop(0)
+            self._install(job_id, item)
+
+    def _job(self, ident, **values):
+        with self.connect() as db:
+            db.execute("UPDATE civitai_jobs SET " + ", ".join(key + "=?" for key in values) + " WHERE id=?",
+                       (*values.values(), ident))
+
+    def _install(self, job_id, item):
+        stage = None
+        try:
+            self._job(job_id, status="running", stage="rechecking Civitai version")
+            version = self._request("https://civitai.com/api/v1/model-versions/" + str(item["version_id"]))
+            match = next((row for row in version.get("files", []) if row.get("id") == item["file_id"]), None)
+            if not match or (match.get("hashes") or {}).get("SHA256", "").lower() != item["sha256"] or match.get("name") != item["file"]:
+                raise ValueError("Civitai file changed; search again")
+            destination = self.model_dir / item["destination"]
+            root = self.model_dir.resolve()
+            if not destination.parent.resolve().is_relative_to(root) or destination.is_symlink():
+                raise ValueError("Unsafe model destination")
+            if destination.exists():
+                raise ValueError("A file with this name already exists; move it before installing")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            stage = destination.with_name("." + destination.name + "." + job_id + ".part")
+            headers = {"User-Agent": USER_AGENT}
+            if self.token():
+                headers["Authorization"] = "Bearer " + self.token()
+            self._job(job_id, stage="downloading " + item["file"])
+            opener = urllib.request.build_opener(NoCredentialRedirect())
+            digest = hashlib.sha256()
+            with opener.open(urllib.request.Request(item["download_url"], headers=headers), timeout=90) as response, stage.open("wb") as output:
+                while chunk := response.read(4 * 2**20):
+                    output.write(chunk)
+                    digest.update(chunk)
+            self._job(job_id, stage="verifying SHA256")
+            if digest.hexdigest() != item["sha256"]:
+                raise ValueError("Downloaded SHA256 does not match Civitai metadata")
+            if abs(stage.stat().st_size - item["size_kb"] * 1024) > max(1024 * 1024, item["size_kb"] * 1024 * 0.01):
+                raise ValueError("Downloaded file size does not match Civitai metadata")
+            os.replace(stage, destination)
+            with self.connect() as db:
+                db.execute("INSERT INTO civitai_models VALUES(?,?,?,?,?,?,?,?,?,?)",
+                           (item["id"], item["role"], item["name"], item["source_url"], item["destination"],
+                            item["sha256"], item["size_kb"], now(), item["base_model"], int(item["profile_ready"])))
+            self._job(job_id, status="completed", stage="installed in ComfyUI", ended_at=now())
+        except Exception as exc:
+            self._job(job_id, status="failed", stage="failed", error=f"{type(exc).__name__}: {str(exc)[:250]}", ended_at=now())
+        finally:
+            if stage:
+                stage.unlink(missing_ok=True)
+
+    def uninstall(self, ident, active_names=()):
+        row = next((item for item in self.installed() if item["id"] == ident), None)
+        if not row:
+            raise ValueError("Model is not installed from Civitai")
+        name = Path(row["destination"]).name
+        if name in active_names:
+            raise ValueError("Select a different model in Task profiles before uninstalling")
+        destination = self.model_dir / row["destination"]
+        if destination.is_symlink() or not destination.parent.resolve().is_relative_to(self.model_dir.resolve()):
+            raise ValueError("Unsafe model destination")
+        if destination.is_file():
+            digest = hashlib.sha256()
+            with destination.open("rb") as stream:
+                while chunk := stream.read(4 * 2**20):
+                    digest.update(chunk)
+            if digest.hexdigest() != row["sha256"]:
+                raise ValueError("File differs from the installed model; review it manually")
+            destination.unlink()
+        with self.connect() as db:
+            db.execute("DELETE FROM civitai_models WHERE id=?", (ident,))
+CIVITAI_CATALOG
+
 cat > "$INSTALL_DIR/gpu_control/multimodal_jobs.py" <<'MULTIMODAL_JOBS'
 """Durable, owner-scoped jobs for CPU and GPU media tasks."""
 import datetime as dt
@@ -8040,7 +8916,7 @@ import time
 import uuid
 
 
-CPU_KINDS = frozenset({"pdf", "ocr", "transcription", "speech"})
+CPU_KINDS = frozenset({"pdf", "ocr", "transcription", "speech", "audio_model_install"})
 GPU_KINDS = frozenset({"image", "image_edit", "video"})
 KINDS = CPU_KINDS | GPU_KINDS
 
@@ -8342,6 +9218,26 @@ def transcription(job, payload):
         return {"text": text, "language": info.language, "duration": info.duration}
 
 
+def install_audio_model(job):
+    """Download only worker-supported models into the same cache used at inference."""
+    role = job["request"].get("role")
+    model = job["request"].get("model")
+    if role == "transcription" and model in {"tiny", "base", "small"}:
+        from faster_whisper.utils import download_model
+        cache = Path(os.environ.get("ASR_MODEL_DIR", "/app/data/asr-models"))
+        cache.mkdir(parents=True, exist_ok=True)
+        download_model(model, cache_dir=str(cache))
+        return {"role": role, "model": model, "installed": True}
+    if role == "speech" and model in PIPER_VOICES:
+        cache = Path(os.environ.get("PIPER_VOICE_DIR", "/app/data/multimodal/piper-voices"))
+        cache.mkdir(parents=True, exist_ok=True)
+        with PIPER_DOWNLOAD_LOCK:
+            run([sys.executable, "-m", "piper.download_voices", model,
+                 "--data-dir", str(cache)], timeout=300)
+        return {"role": role, "model": model, "installed": True}
+    raise ValueError("Unsupported audio model")
+
+
 def speech(job):
     text = job["request"].get("input", "")
     voice = job["request"].get("voice", "en")
@@ -8625,7 +9521,8 @@ CONTROLLER = os.environ.get("MULTIMODAL_CONTROLLER", "http://gpu-control:8001")
 ROUTES = {"/v1/documents/parse": "pdf", "/v1/ocr": "ocr",
           "/v1/audio/transcriptions": "transcription", "/v1/audio/speech": "speech",
           "/v1/images/generations": "image", "/v1/images/edits": "image_edit",
-          "/v1/videos/generations": "video"}
+          "/v1/videos/generations": "video",
+          "/internal/audio-models/install": "audio_model_install"}
 
 
 def controller(action, ident):
@@ -8658,6 +9555,9 @@ def worker(kinds):
             elif kind == "speech":
                 result, artifact, mime = workers.speech(job)
                 store.complete(job["id"], result, artifact, mime)
+            elif kind == "audio_model_install":
+                store.update(job["id"], stage="downloading audio model")
+                store.complete(job["id"], workers.install_audio_model(job))
             elif kind in ("image", "image_edit", "video"):
                 prepared = None
                 if kind == "image_edit":
@@ -8743,6 +9643,13 @@ class Handler(BaseHTTPRequestHandler):
             private = request.pop("private", False)
             if type(private) is not bool:
                 raise ValueError("private must be true or false")
+            if kind == "audio_model_install":
+                if owner != "switcher-controller" or private:
+                    raise ValueError("Audio model installation is controller-only")
+                if (request.get("role"), request.get("model")) not in {
+                    ("transcription", size) for size in ("tiny", "base", "small")
+                } | {("speech", voice) for voice in ("en_US-lessac-medium", "en_US-joe-medium")}:
+                    raise ValueError("Unsupported audio model")
             if private:
                 request["_private"] = True
             profile = select_task_models(ROOT, os.environ.get("COMFY_MODEL_DIR", "/app/media_models"))
@@ -8938,13 +9845,13 @@ def select_task_models(data_root, media_root):
     audio = saved.get("audio") if isinstance(saved.get("audio"), dict) else {}
     checkpoints = media_root / "checkpoints"
     diffusion = media_root / "diffusion_models"
-    base = _choice(checkpoints, (active.get("image_checkpoint"), creative.get("image_checkpoint"),
-                                 *sorted(path.name for path in checkpoints.glob("*.safetensors"))),
-                   lambda name: "inpaint" not in name.lower() and
-                   ("xl" in name.lower() or "sdxl" in name.lower()))
-    inpaint = _choice(checkpoints, (active.get("image_edit_checkpoint"), creative.get("image_edit_checkpoint"),
-                                    *sorted(path.name for path in checkpoints.glob("*inpaint*.safetensors"))),
-                      lambda name: "inpaint" in name.lower())
+    base = (_choice(checkpoints, (active.get("image_checkpoint"), creative.get("image_checkpoint"))) or
+            _choice(checkpoints, sorted(path.name for path in checkpoints.glob("*.safetensors")),
+                    lambda name: "inpaint" not in name.lower() and
+                    ("xl" in name.lower() or "sdxl" in name.lower())))
+    inpaint = (_choice(checkpoints, (active.get("image_edit_checkpoint"), creative.get("image_edit_checkpoint"))) or
+               _choice(checkpoints, sorted(path.name for path in checkpoints.glob("*inpaint*.safetensors")),
+                       lambda name: "inpaint" in name.lower()))
     complete_video = all((media_root / item).is_file() for item in
                          ("text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "vae/wan_2.1_vae.safetensors"))
     video_model = (_choice(diffusion, (active.get("video_model"), video.get("video_model"),
@@ -8982,7 +9889,7 @@ RECIPES = (
 
 
 def recommend(hardware, modes, media_ready, worker_enabled, checkpoints=(), current=None,
-              video_bundles=(), image_checkpoints=None):
+              video_bundles=(), image_checkpoints=None, edit_checkpoints=None):
     """Rank installed text workloads using detected RAM/VRAM; no model download."""
     vram = (hardware.get("vram_mib") or 0) / 1024
     ram = hardware.get("ram_gib") or 0
@@ -8995,7 +9902,8 @@ def recommend(hardware, modes, media_ready, worker_enabled, checkpoints=(), curr
     chosen = current if current in modes else next((mode for mode in preferred if mode in modes), next(iter(sorted(modes)), None))
     if chosen is None:
         return []
-    edit_choices = [name for name in checkpoints if "inpaint" in name.lower()]
+    edit_choices = list(edit_checkpoints if edit_checkpoints is not None else
+                        (name for name in checkpoints if "inpaint" in name.lower()))
     image_checkpoints = list(image_checkpoints if image_checkpoints is not None else
                              (name for name in checkpoints if "inpaint" not in name.lower()))
     video_choices = list(video_bundles)
@@ -9136,6 +10044,8 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
          planner_installed=False, planner_state="not created"):
     esc = lambda value: html.escape(str(value), quote=True)
     model_info = model_info or {}
+    selected_id = next((row["id"] for row in rows if active and row["id"] == active.get("id")),
+                       rows[0]["id"] if rows else "")
     cards = []
     for row in rows:
         state = "Available" if row["available"] else "Unavailable"
@@ -9199,7 +10109,10 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
         if row["tts_models"]:
             comparisons += _comparison(esc, "Speech generation", row["tts_models"],
                                        model_info.get("tts", {}), row["tts_model"], row["base"])
-        cards.append(f'<section class="card"><div class="eyebrow">{esc(state)}</div><h2>{esc(row["name"])}</h2>'
+        cards.append(f'<section class="profile-panel" id="profile-panel-{esc(row["id"])}" '
+                     f'role="tabpanel" aria-labelledby="profile-tab-{esc(row["id"])}"'
+                     f'{"" if row["id"] == selected_id else " hidden"}>'
+                     f'<div class="eyebrow">{esc(state)}</div><h2>{esc(row["name"])}</h2>'
                      f'<p>{esc(row["use"])}</p><p>Language model: {esc(row["text_mode"])} via '
                      '<code>local-llm-api</code>. PDF/OCR and audio run as queued CPU work. '
                      f'Image generation: {"queued on ComfyUI" if row["image_checkpoint"] else "not configured"}. '
@@ -9239,7 +10152,23 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
              "".join(f'<tr><td>{esc(item["created_at"])}</td><td>{esc(item["kind"])}</td>'
                      f'<td>{esc(item["status"])}</td><td>{esc(item["stage"])}</td></tr>' for item in jobs) +
              '</tbody></table></section>')
-    return shell("Multimodal profiles", body + "".join(cards) + queue)
+    tabs = "".join(
+        f'<button type="button" role="tab" id="profile-tab-{esc(row["id"])}" '
+        f'aria-controls="profile-panel-{esc(row["id"])}" '
+        f'aria-selected="{str(row["id"] == selected_id).lower()}" '
+        f'tabindex="{0 if row["id"] == selected_id else -1}" '
+        f'data-profile-tab="{esc(row["id"])}">{esc(row["name"])}</button>'
+        for row in rows)
+    tab_script = '<script src="/assets/operation_poll.js?v=profiles-3" defer></script>'
+    tab_style = '''<style>.profile-tab-list{display:flex;gap:.45rem;overflow-x:auto;padding:.25rem 0 .8rem;
+      border-bottom:1px solid #3b5558}.profile-tab-list button{flex:0 0 auto;background:#203438;color:#d9e8e4;
+      border:1px solid #49636a}.profile-tab-list button[aria-selected="true"]{background:#e9b977;
+      color:#172126;border-color:#f5ce96}.profile-panel[hidden]{display:none}.profile-panel h2{margin-top:1.2rem}
+      </style>'''
+    profile_card = (f'<section class="card profile-tabs-card">{tab_style}'
+                    f'<div class="profile-tab-list" role="tablist" aria-label="Task profile">{tabs}</div>'
+                    + "".join(cards) + tab_script + '</section>') if rows else ""
+    return shell("Multimodal profiles", body + profile_card + queue)
 MULTIMODAL_PROFILES
 
 cat > "$INSTALL_DIR/gpu_control/image_edit.py" <<'IMAGE_EDIT_WORKER'

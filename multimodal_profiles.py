@@ -18,7 +18,7 @@ RECIPES = (
 
 
 def recommend(hardware, modes, media_ready, worker_enabled, checkpoints=(), current=None,
-              video_bundles=(), image_checkpoints=None):
+              video_bundles=(), image_checkpoints=None, edit_checkpoints=None):
     """Rank installed text workloads using detected RAM/VRAM; no model download."""
     vram = (hardware.get("vram_mib") or 0) / 1024
     ram = hardware.get("ram_gib") or 0
@@ -31,7 +31,8 @@ def recommend(hardware, modes, media_ready, worker_enabled, checkpoints=(), curr
     chosen = current if current in modes else next((mode for mode in preferred if mode in modes), next(iter(sorted(modes)), None))
     if chosen is None:
         return []
-    edit_choices = [name for name in checkpoints if "inpaint" in name.lower()]
+    edit_choices = list(edit_checkpoints if edit_checkpoints is not None else
+                        (name for name in checkpoints if "inpaint" in name.lower()))
     image_checkpoints = list(image_checkpoints if image_checkpoints is not None else
                              (name for name in checkpoints if "inpaint" not in name.lower()))
     video_choices = list(video_bundles)
@@ -172,6 +173,8 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
          planner_installed=False, planner_state="not created"):
     esc = lambda value: html.escape(str(value), quote=True)
     model_info = model_info or {}
+    selected_id = next((row["id"] for row in rows if active and row["id"] == active.get("id")),
+                       rows[0]["id"] if rows else "")
     cards = []
     for row in rows:
         state = "Available" if row["available"] else "Unavailable"
@@ -235,7 +238,10 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
         if row["tts_models"]:
             comparisons += _comparison(esc, "Speech generation", row["tts_models"],
                                        model_info.get("tts", {}), row["tts_model"], row["base"])
-        cards.append(f'<section class="card"><div class="eyebrow">{esc(state)}</div><h2>{esc(row["name"])}</h2>'
+        cards.append(f'<section class="profile-panel" id="profile-panel-{esc(row["id"])}" '
+                     f'role="tabpanel" aria-labelledby="profile-tab-{esc(row["id"])}"'
+                     f'{"" if row["id"] == selected_id else " hidden"}>'
+                     f'<div class="eyebrow">{esc(state)}</div><h2>{esc(row["name"])}</h2>'
                      f'<p>{esc(row["use"])}</p><p>Language model: {esc(row["text_mode"])} via '
                      '<code>local-llm-api</code>. PDF/OCR and audio run as queued CPU work. '
                      f'Image generation: {"queued on ComfyUI" if row["image_checkpoint"] else "not configured"}. '
@@ -275,4 +281,20 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
              "".join(f'<tr><td>{esc(item["created_at"])}</td><td>{esc(item["kind"])}</td>'
                      f'<td>{esc(item["status"])}</td><td>{esc(item["stage"])}</td></tr>' for item in jobs) +
              '</tbody></table></section>')
-    return shell("Multimodal profiles", body + "".join(cards) + queue)
+    tabs = "".join(
+        f'<button type="button" role="tab" id="profile-tab-{esc(row["id"])}" '
+        f'aria-controls="profile-panel-{esc(row["id"])}" '
+        f'aria-selected="{str(row["id"] == selected_id).lower()}" '
+        f'tabindex="{0 if row["id"] == selected_id else -1}" '
+        f'data-profile-tab="{esc(row["id"])}">{esc(row["name"])}</button>'
+        for row in rows)
+    tab_script = '<script src="/assets/operation_poll.js?v=profiles-3" defer></script>'
+    tab_style = '''<style>.profile-tab-list{display:flex;gap:.45rem;overflow-x:auto;padding:.25rem 0 .8rem;
+      border-bottom:1px solid #3b5558}.profile-tab-list button{flex:0 0 auto;background:#203438;color:#d9e8e4;
+      border:1px solid #49636a}.profile-tab-list button[aria-selected="true"]{background:#e9b977;
+      color:#172126;border-color:#f5ce96}.profile-panel[hidden]{display:none}.profile-panel h2{margin-top:1.2rem}
+      </style>'''
+    profile_card = (f'<section class="card profile-tabs-card">{tab_style}'
+                    f'<div class="profile-tab-list" role="tablist" aria-label="Task profile">{tabs}</div>'
+                    + "".join(cards) + tab_script + '</section>') if rows else ""
+    return shell("Multimodal profiles", body + profile_card + queue)
