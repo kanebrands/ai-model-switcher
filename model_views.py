@@ -424,12 +424,15 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
         for item in civitai_search.get('items', []):
             state = ('Installed' if item['id'] in civitai_installed_ids else
                      civitai_running.get(item['id'], 'Available'))
+            profile_fit = ('SDXL inpainting candidate for Task profiles; test an edit' if tab == 'inpainting' and item['profile_ready'] else
+                           'SDXL image candidate for Task profiles; test a render' if tab == 'image' and item['profile_ready'] else
+                           'Manual ComfyUI workflow; companion files may be needed')
             button = (f'<form method="post" action="/models/civitai/install"><input type="hidden" name="token" value="{esc(csrf)}">'
                       f'<input type="hidden" name="role" value="{tab}"><input type="hidden" name="candidate" value="{esc(item["id"])}">'
                       f'<button type="submit"{" disabled" if state != "Available" else ""}>{"Download and install" if state == "Available" else esc(state)}</button></form>')
             civitai_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br><a href="{esc(item["source_url"])}" target="_blank" rel="noopener noreferrer">Civitai source</a></td>'
                                    f'<td>{esc(item["base_model"])}</td><td>{esc(item["file"])}</td><td>{esc(item["size_gb"])} GB</td>'
-                                   f'<td>{"Profile selectable (SDXL)" if item["profile_ready"] else "Manual ComfyUI workflow; companion files may be needed"}</td>'
+                                   f'<td>{esc(profile_fit)}</td>'
                                    f'<td>{esc(state)}</td><td>{button}</td></tr>')
         civitai_installed_rows = []
         for item in civitai_installed:
@@ -445,11 +448,11 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                                           f'<td>{esc(item["destination"])}</td><td>{esc(item["installed_at"])}</td>'
                                           f'<td>{select_link} {delete}</td></tr>')
         civitai_block = ''
-        if tab in ('image', 'video'):
+        if tab in ('image', 'inpainting', 'video'):
             civitai_block = (f'<h3>Search Civitai {tab} checkpoints</h3>'
                              '<p class="note">Results require a published SafeTensor or GGUF file and a SHA256 checksum. '
-                             'A checkpoint may need other ComfyUI files or a manual workflow. Only SDXL image checkpoints are selectable by the built-in image profile; '
-                             'installing a video checkpoint alone does not enable a video profile.</p>'
+                             'A checkpoint may need other ComfyUI files or a manual workflow. SDXL image and inpainting checkpoints can be selected in Task profiles after installation, but should be test rendered; '
+                             'other architectures remain manual. Installing a video checkpoint alone does not enable a video profile.</p>'
                              f'<form method="post" action="/models/civitai/search"><input type="hidden" name="token" value="{esc(csrf)}">'
                              f'<input type="hidden" name="role" value="{tab}"><label for="civitai-{tab}">Search Civitai</label> '
                              f'<input id="civitai-{tab}" name="query" type="text" maxlength="100" required value="{esc(civitai_search.get("query", ""))}" placeholder="Model name"> '

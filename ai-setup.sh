@@ -1123,9 +1123,15 @@ def profile_recommendations():
     image_checkpoints = [name for name in checkpoints if
                          ("inpaint" not in name.lower() and ("xl" in name.lower() or "sdxl" in name.lower()))
                          or name in supported_image_files]
-    edit_checkpoints = [name for name in checkpoints if "inpaint" in name.lower() or
-                        name in {Path(item["destination"]).name for item in owned_media
-                                 if item["role"] == "inpainting" and item["destination"].startswith("checkpoints/")}]
+    civitai_inpaint = CIVITAI.installed("inpainting")
+    unsupported_inpaint = {Path(item["destination"]).name for item in civitai_inpaint
+                           if not item.get("profile_ready")}
+    selectable_inpaint = {Path(item["destination"]).name for item in owned_media
+                          if item["role"] == "inpainting" and item["destination"].startswith("checkpoints/")}
+    selectable_inpaint.update(Path(item["destination"]).name for item in civitai_inpaint
+                              if item.get("profile_ready") and item["destination"].startswith("checkpoints/"))
+    edit_checkpoints = [name for name in checkpoints if name in selectable_inpaint or
+                        ("inpaint" in name.lower() and name not in unsupported_inpaint)]
     media_ready = (hardware.get("gpu_provider") == "nvidia" and
                    workload_state(MEDIA) != "not created")
     media_models = Path("/app/media_models")
@@ -1984,7 +1990,7 @@ class Handler(BaseHTTPRequestHandler):
                                                   "API ID changed. Update API clients and Open WebUI to use the new ID." if
                                                   urllib.parse.parse_qs(path.query).get("renamed") == ["1"] else "",
                                                   media_query=query.get("media_query", [""])[0],
-                                                  civitai={role: CIVITAI.latest(role) for role in ("image", "video")},
+                                                  civitai={role: CIVITAI.latest(role) for role in ("image", "inpainting", "video")},
                                                   civitai_installed=CIVITAI.installed(),
                                                   civitai_jobs=CIVITAI.jobs(), civitai_token_set=CIVITAI.token_set(),
                                                   media_search={role: MEDIA_MANAGER.latest_search(role) for role in ("image", "inpainting", "video")},
@@ -2394,7 +2400,11 @@ class Handler(BaseHTTPRequestHandler):
                 if self.path == "/models/civitai/search":
                     CIVITAI.search(role, fields.get("query", [""])[0])
                 elif self.path == "/models/civitai/install":
-                    CIVITAI.start_install(fields.get("candidate", [""])[0])
+                    candidate_id = fields.get("candidate", [""])[0]
+                    candidate = CIVITAI.candidate(candidate_id)
+                    if not candidate or candidate["role"] != role:
+                        raise ValueError("Select a Civitai result from this tab")
+                    CIVITAI.start_install(candidate_id)
                 elif self.path == "/models/civitai/token":
                     if fields.get("remove") == ["1"]:
                         CIVITAI.save_token("")
@@ -2416,7 +2426,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(502, "Civitai request failed: " + str(exc)[:140])
                 return
             self.send_response(303)
-            self.send_header("Location", "/models?tab=" + (role if role in ("image", "video") else "system"))
+            self.send_header("Location", "/models?tab=" + (role if role in ("image", "inpainting", "video") else "system"))
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -5485,12 +5495,15 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
         for item in civitai_search.get('items', []):
             state = ('Installed' if item['id'] in civitai_installed_ids else
                      civitai_running.get(item['id'], 'Available'))
+            profile_fit = ('SDXL inpainting candidate for Task profiles; test an edit' if tab == 'inpainting' and item['profile_ready'] else
+                           'SDXL image candidate for Task profiles; test a render' if tab == 'image' and item['profile_ready'] else
+                           'Manual ComfyUI workflow; companion files may be needed')
             button = (f'<form method="post" action="/models/civitai/install"><input type="hidden" name="token" value="{esc(csrf)}">'
                       f'<input type="hidden" name="role" value="{tab}"><input type="hidden" name="candidate" value="{esc(item["id"])}">'
                       f'<button type="submit"{" disabled" if state != "Available" else ""}>{"Download and install" if state == "Available" else esc(state)}</button></form>')
             civitai_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br><a href="{esc(item["source_url"])}" target="_blank" rel="noopener noreferrer">Civitai source</a></td>'
                                    f'<td>{esc(item["base_model"])}</td><td>{esc(item["file"])}</td><td>{esc(item["size_gb"])} GB</td>'
-                                   f'<td>{"Profile selectable (SDXL)" if item["profile_ready"] else "Manual ComfyUI workflow; companion files may be needed"}</td>'
+                                   f'<td>{esc(profile_fit)}</td>'
                                    f'<td>{esc(state)}</td><td>{button}</td></tr>')
         civitai_installed_rows = []
         for item in civitai_installed:
@@ -5506,11 +5519,11 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                                           f'<td>{esc(item["destination"])}</td><td>{esc(item["installed_at"])}</td>'
                                           f'<td>{select_link} {delete}</td></tr>')
         civitai_block = ''
-        if tab in ('image', 'video'):
+        if tab in ('image', 'inpainting', 'video'):
             civitai_block = (f'<h3>Search Civitai {tab} checkpoints</h3>'
                              '<p class="note">Results require a published SafeTensor or GGUF file and a SHA256 checksum. '
-                             'A checkpoint may need other ComfyUI files or a manual workflow. Only SDXL image checkpoints are selectable by the built-in image profile; '
-                             'installing a video checkpoint alone does not enable a video profile.</p>'
+                             'A checkpoint may need other ComfyUI files or a manual workflow. SDXL image and inpainting checkpoints can be selected in Task profiles after installation, but should be test rendered; '
+                             'other architectures remain manual. Installing a video checkpoint alone does not enable a video profile.</p>'
                              f'<form method="post" action="/models/civitai/search"><input type="hidden" name="token" value="{esc(csrf)}">'
                              f'<input type="hidden" name="role" value="{tab}"><label for="civitai-{tab}">Search Civitai</label> '
                              f'<input id="civitai-{tab}" name="query" type="text" maxlength="100" required value="{esc(civitai_search.get("query", ""))}" placeholder="Model name"> '
@@ -8654,8 +8667,9 @@ import urllib.request
 import uuid
 
 
-ROLES = ("image", "video")
+ROLES = ("image", "inpainting", "video")
 VIDEO_BASE = ("wan", "ltx", "hunyuan", "mochi", "cogvideo", "video")
+INPAINT_NAME = re.compile(r"in[\s_-]?paint", re.I)
 USER_AGENT = "ai-model-switcher/1"
 
 
@@ -8667,18 +8681,24 @@ def safe_filename(value):
     return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9_.-]+\.(?:safetensors|gguf)", value, re.I))
 
 
-def classify(base):
-    return "video" if any(word in (base or "").lower() for word in VIDEO_BASE) else "image"
+def classify(base, *names):
+    if any(word in (base.lower() if isinstance(base, str) else "") for word in VIDEO_BASE):
+        return "video"
+    if any(INPAINT_NAME.search(value) for value in (base, *names) if isinstance(value, str)):
+        return "inpainting"
+    return "image"
 
 
 def candidate_from_model(model, role):
     if model.get("type") != "Checkpoint" or model.get("mode") or not isinstance(model.get("id"), int):
         return None
     for version in model.get("modelVersions", [])[:3]:
-        if classify(version.get("baseModel")) != role or not isinstance(version.get("id"), int):
+        if not isinstance(version.get("id"), int):
             continue
         for item in version.get("files", []):
             if item.get("type") != "Model" or not item.get("primary") or not safe_filename(item.get("name")):
+                continue
+            if classify(version.get("baseModel"), model.get("name"), version.get("name"), item["name"]) != role:
                 continue
             digest = (item.get("hashes") or {}).get("SHA256", "").lower()
             size_kb = item.get("sizeKB")
@@ -8693,9 +8713,9 @@ def candidate_from_model(model, role):
             parsed = urllib.parse.urlsplit(download)
             if parsed.scheme != "https" or parsed.hostname != "civitai.com" or not parsed.path.startswith("/api/download/models/"):
                 continue
-            base = version.get("baseModel") or "Unknown"
-            profile_ready = role == "image" and "sdxl" in base.lower() and "inpaint" not in model.get("name", "").lower()
-            folder = "checkpoints" if role == "image" and not item["name"].lower().endswith(".gguf") else "diffusion_models"
+            base = version.get("baseModel") if isinstance(version.get("baseModel"), str) else "Unknown"
+            profile_ready = role in ("image", "inpainting") and "sdxl" in base.lower() and item["name"].lower().endswith(".safetensors")
+            folder = "checkpoints" if role in ("image", "inpainting") and item["name"].lower().endswith(".safetensors") else "diffusion_models"
             return {"id": f'civitai-{version["id"]}-{item["id"]}', "role": role,
                     "model_id": model["id"], "version_id": version["id"], "file_id": item["id"],
                     "name": model.get("name", item["name"]), "file": item["name"],
@@ -8771,7 +8791,7 @@ class CivitaiCatalog:
 
     def search(self, role, query):
         if role not in ROLES or not isinstance(query, str) or not 2 <= len(query.strip()) <= 100:
-            raise ValueError("Enter a 2–100 character image or video search")
+            raise ValueError("Enter a 2–100 character image, inpainting, or video search")
         query = query.strip()
         url = "https://civitai.com/api/v1/models?" + urllib.parse.urlencode(
             {"query": query, "types": "Checkpoint", "limit": 30, "nsfw": "true"})

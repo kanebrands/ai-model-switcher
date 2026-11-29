@@ -176,9 +176,15 @@ def profile_recommendations():
     image_checkpoints = [name for name in checkpoints if
                          ("inpaint" not in name.lower() and ("xl" in name.lower() or "sdxl" in name.lower()))
                          or name in supported_image_files]
-    edit_checkpoints = [name for name in checkpoints if "inpaint" in name.lower() or
-                        name in {Path(item["destination"]).name for item in owned_media
-                                 if item["role"] == "inpainting" and item["destination"].startswith("checkpoints/")}]
+    civitai_inpaint = CIVITAI.installed("inpainting")
+    unsupported_inpaint = {Path(item["destination"]).name for item in civitai_inpaint
+                           if not item.get("profile_ready")}
+    selectable_inpaint = {Path(item["destination"]).name for item in owned_media
+                          if item["role"] == "inpainting" and item["destination"].startswith("checkpoints/")}
+    selectable_inpaint.update(Path(item["destination"]).name for item in civitai_inpaint
+                              if item.get("profile_ready") and item["destination"].startswith("checkpoints/"))
+    edit_checkpoints = [name for name in checkpoints if name in selectable_inpaint or
+                        ("inpaint" in name.lower() and name not in unsupported_inpaint)]
     media_ready = (hardware.get("gpu_provider") == "nvidia" and
                    workload_state(MEDIA) != "not created")
     media_models = Path("/app/media_models")
@@ -1037,7 +1043,7 @@ class Handler(BaseHTTPRequestHandler):
                                                   "API ID changed. Update API clients and Open WebUI to use the new ID." if
                                                   urllib.parse.parse_qs(path.query).get("renamed") == ["1"] else "",
                                                   media_query=query.get("media_query", [""])[0],
-                                                  civitai={role: CIVITAI.latest(role) for role in ("image", "video")},
+                                                  civitai={role: CIVITAI.latest(role) for role in ("image", "inpainting", "video")},
                                                   civitai_installed=CIVITAI.installed(),
                                                   civitai_jobs=CIVITAI.jobs(), civitai_token_set=CIVITAI.token_set(),
                                                   media_search={role: MEDIA_MANAGER.latest_search(role) for role in ("image", "inpainting", "video")},
@@ -1447,7 +1453,11 @@ class Handler(BaseHTTPRequestHandler):
                 if self.path == "/models/civitai/search":
                     CIVITAI.search(role, fields.get("query", [""])[0])
                 elif self.path == "/models/civitai/install":
-                    CIVITAI.start_install(fields.get("candidate", [""])[0])
+                    candidate_id = fields.get("candidate", [""])[0]
+                    candidate = CIVITAI.candidate(candidate_id)
+                    if not candidate or candidate["role"] != role:
+                        raise ValueError("Select a Civitai result from this tab")
+                    CIVITAI.start_install(candidate_id)
                 elif self.path == "/models/civitai/token":
                     if fields.get("remove") == ["1"]:
                         CIVITAI.save_token("")
@@ -1469,7 +1479,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(502, "Civitai request failed: " + str(exc)[:140])
                 return
             self.send_response(303)
-            self.send_header("Location", "/models?tab=" + (role if role in ("image", "video") else "system"))
+            self.send_header("Location", "/models?tab=" + (role if role in ("image", "inpainting", "video") else "system"))
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()

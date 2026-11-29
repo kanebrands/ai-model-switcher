@@ -13,8 +13,9 @@ import urllib.request
 import uuid
 
 
-ROLES = ("image", "video")
+ROLES = ("image", "inpainting", "video")
 VIDEO_BASE = ("wan", "ltx", "hunyuan", "mochi", "cogvideo", "video")
+INPAINT_NAME = re.compile(r"in[\s_-]?paint", re.I)
 USER_AGENT = "ai-model-switcher/1"
 
 
@@ -26,18 +27,24 @@ def safe_filename(value):
     return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9_.-]+\.(?:safetensors|gguf)", value, re.I))
 
 
-def classify(base):
-    return "video" if any(word in (base or "").lower() for word in VIDEO_BASE) else "image"
+def classify(base, *names):
+    if any(word in (base.lower() if isinstance(base, str) else "") for word in VIDEO_BASE):
+        return "video"
+    if any(INPAINT_NAME.search(value) for value in (base, *names) if isinstance(value, str)):
+        return "inpainting"
+    return "image"
 
 
 def candidate_from_model(model, role):
     if model.get("type") != "Checkpoint" or model.get("mode") or not isinstance(model.get("id"), int):
         return None
     for version in model.get("modelVersions", [])[:3]:
-        if classify(version.get("baseModel")) != role or not isinstance(version.get("id"), int):
+        if not isinstance(version.get("id"), int):
             continue
         for item in version.get("files", []):
             if item.get("type") != "Model" or not item.get("primary") or not safe_filename(item.get("name")):
+                continue
+            if classify(version.get("baseModel"), model.get("name"), version.get("name"), item["name"]) != role:
                 continue
             digest = (item.get("hashes") or {}).get("SHA256", "").lower()
             size_kb = item.get("sizeKB")
@@ -52,9 +59,9 @@ def candidate_from_model(model, role):
             parsed = urllib.parse.urlsplit(download)
             if parsed.scheme != "https" or parsed.hostname != "civitai.com" or not parsed.path.startswith("/api/download/models/"):
                 continue
-            base = version.get("baseModel") or "Unknown"
-            profile_ready = role == "image" and "sdxl" in base.lower() and "inpaint" not in model.get("name", "").lower()
-            folder = "checkpoints" if role == "image" and not item["name"].lower().endswith(".gguf") else "diffusion_models"
+            base = version.get("baseModel") if isinstance(version.get("baseModel"), str) else "Unknown"
+            profile_ready = role in ("image", "inpainting") and "sdxl" in base.lower() and item["name"].lower().endswith(".safetensors")
+            folder = "checkpoints" if role in ("image", "inpainting") and item["name"].lower().endswith(".safetensors") else "diffusion_models"
             return {"id": f'civitai-{version["id"]}-{item["id"]}', "role": role,
                     "model_id": model["id"], "version_id": version["id"], "file_id": item["id"],
                     "name": model.get("name", item["name"]), "file": item["name"],
@@ -130,7 +137,7 @@ class CivitaiCatalog:
 
     def search(self, role, query):
         if role not in ROLES or not isinstance(query, str) or not 2 <= len(query.strip()) <= 100:
-            raise ValueError("Enter a 2–100 character image or video search")
+            raise ValueError("Enter a 2–100 character image, inpainting, or video search")
         query = query.strip()
         url = "https://civitai.com/api/v1/models?" + urllib.parse.urlencode(
             {"query": query, "types": "Checkpoint", "limit": 30, "nsfw": "true"})

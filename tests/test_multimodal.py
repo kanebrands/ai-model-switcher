@@ -117,6 +117,11 @@ class MultimodalTests(unittest.TestCase):
         self.assertTrue(general["image"])
         self.assertEqual(general["image_checkpoint"], "sd_xl_base_1.0.safetensors")
         self.assertEqual(general["asr_models"], ["tiny", "base", "small"])
+        inpaint = recommend({"ram_gib": 128, "vram_mib": 24576}, ["qwen4b"], True, True,
+                            ["sd_xl_base_1.0.safetensors", "masked-model.safetensors"], "qwen4b",
+                            image_checkpoints=["sd_xl_base_1.0.safetensors"],
+                            edit_checkpoints=["masked-model.safetensors"])
+        self.assertEqual(inpaint[0]["image_edit_checkpoint"], "masked-model.safetensors")
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "active.json"
             save(target, creative)
