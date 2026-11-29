@@ -786,7 +786,7 @@ class Handler(BaseHTTPRequestHandler):
 <title>AI Model Switcher</title><style>{benchmark_views.STYLE}{home_style}{sharing_views.USAGE_STYLE}</style>
 <main><nav aria-label="Main navigation"><a href="/">AI Model Switcher</a><a href="/models">Find models</a><a href="/benchmarks">Benchmarks</a><a href="/profiles">Task profiles</a><a href="/image-edit">Image editor</a><a href="/sharing">Client sharing</a><a href="/harnesses">Coding harnesses</a></nav>
 <header class="hero"><div class="hero-copy"><div class="eyebrow">Local AI / Control desk</div><h1>AI Model Switcher</h1><p>Manage local workloads and model context from one place.</p><div class="active-line"><span class="active-caption">Active workload</span><span class="active-badge {'is-ready' if snapshot['state'] == 'ready' else 'is-failed' if snapshot['state'] == 'failed' else ''}" data-workload-badge>{h(badge_label)}</span><strong data-workload-label>{h(mode)}</strong></div><p class="active-detail" role="status" data-workload-detail>{h(snapshot['detail'])}</p>{profile_banner}<div class="api-connection"><label>Stable API model ID<input type="text" readonly value="local-llm-api" data-copy-field aria-label="Copyable stable API model ID"></label><label>OpenAI API base URL<input type="text" class="api-base" readonly value="{h(PUBLIC_API_URL)}" data-copy-field aria-label="Copyable OpenAI API base URL">{api_port_note}</label></div><p class="api-note">Use <code>local-llm-api</code> as the model in your harness to reach the currently loaded language model. Wait for “Ready to use” before sending requests.</p></div></header>
-<script src="/assets/operation_poll.js?v=queue-1" defer></script>
+<script src="/assets/operation_poll.js?v=queue-2" defer></script>
 {'<p class="message" role="status" data-operation-monitor="/operations/status?scope=home">Checking operation status…</p>' if context_status['busy'] or webui_status['checking'] or webui_status['busy'] else ''}
 {webui_card}
 {webui_result}
@@ -818,6 +818,20 @@ class Handler(BaseHTTPRequestHandler):
         if path.path == "/profiles/queue":
             items, error = active_queue()
             data = json.dumps({"jobs": items, "error": error}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path.path == "/profiles/recent":
+            try:
+                rows = multimodal_profiles.recent_jobs("/app/data/multimodal/jobs.sqlite3", BENCHMARKS.path)
+            except Exception as exc:
+                self.send_error(503, "Could not read recent jobs: " + str(exc))
+                return
+            data = json.dumps({"jobs": rows}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
@@ -889,15 +903,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 hardware, rows = profile_recommendations()
                 active = multimodal_profiles.load(PROFILE_PATH)
-                db_path = Path("/app/data/multimodal/jobs.sqlite3")
-                jobs = []
-                if db_path.is_file():
-                    db = sqlite3.connect(db_path)
-                    try:
-                        db.row_factory = sqlite3.Row
-                        jobs = db.execute("SELECT kind,status,stage,created_at FROM jobs ORDER BY rowid DESC LIMIT 20").fetchall()
-                    finally:
-                        db.close()
+                jobs = multimodal_profiles.recent_jobs("/app/data/multimodal/jobs.sqlite3", BENCHMARKS.path)
             except Exception as exc:
                 self.send_error(503, "Could not read profile recommendations: " + str(exc))
                 return

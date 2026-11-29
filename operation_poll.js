@@ -228,3 +228,70 @@
   }
   refresh();
 })();
+
+/* Recent task and model download history, including expandable failures. */
+(() => {
+  const root = document.querySelector('[data-recent-jobs]');
+  if (!root) return;
+  const body = root.querySelector('[data-recent-rows]');
+  let previous = '';
+  async function refresh() {
+    if (!document.hidden) {
+      try {
+        const response = await fetch('/profiles/recent', {cache: 'no-store', credentials: 'same-origin'});
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        const snapshot = JSON.stringify(data.jobs);
+        if (snapshot !== previous) {
+          previous = snapshot;
+          const open = new Set([...body.querySelectorAll('tr[data-recent-id]')]
+            .filter(row => row.querySelector('details[open]')).map(row => row.dataset.recentId));
+          const rows = data.jobs.map(item => {
+            const row = document.createElement('tr');
+            row.dataset.recentId = item.id;
+            for (const value of [item.created_at, item.source, item.name]) {
+              const cell = document.createElement('td'); cell.textContent = value || '—'; row.append(cell);
+            }
+            const status = document.createElement('td');
+            if (item.status === 'failed') {
+              const details = document.createElement('details');
+              details.open = open.has(item.id);
+              const summary = document.createElement('summary'); summary.textContent = 'Failed'; details.append(summary);
+              const reason = document.createElement('p');
+              reason.textContent = 'Reason: ' + (item.error || 'No error detail was recorded for this job.');
+              details.append(reason);
+              for (const [key, label] of [['source_url', 'Model source'], ['download_url', 'Attempted download URL']]) {
+                const value = item[key];
+                if (!value) continue;
+                try {
+                  const url = new URL(value);
+                  if (url.protocol !== 'https:' || !['huggingface.co', 'civitai.com'].includes(url.hostname)) continue;
+                  const line = document.createElement('p');
+                  line.textContent = label + ': ';
+                  const link = document.createElement('a'); link.href = url.href; link.textContent = url.href;
+                  link.target = '_blank'; link.rel = 'noopener noreferrer'; line.append(link); details.append(line);
+                } catch (_) {}
+              }
+              if (item.filename) {
+                const file = document.createElement('p'); file.textContent = 'File: ' + item.filename; details.append(file);
+              }
+              status.append(details);
+            } else status.textContent = item.status;
+            row.append(status);
+            const stage = document.createElement('td'); stage.textContent = item.stage || '—'; row.append(stage);
+            return row;
+          });
+          if (!rows.length) {
+            const row = document.createElement('tr'); const cell = document.createElement('td');
+            cell.colSpan = 5; cell.textContent = 'No recent jobs.'; row.append(cell); rows.push(row);
+          }
+          body.replaceChildren(...rows);
+        }
+      } catch (_) {
+        // Keep the last successful history visible during a transient read failure.
+      }
+    }
+    setTimeout(refresh, 5000);
+  }
+  refresh();
+})();

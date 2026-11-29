@@ -2,6 +2,8 @@
 import html
 import json
 from pathlib import Path
+import sqlite3
+import urllib.parse
 import uuid
 
 from benchmark_views import shell
@@ -15,6 +17,66 @@ RECIPES = (
     ("video", "Video studio", "Text-to-video clips through ComfyUI", "base"),
     ("audio", "Audio desk", "Speech transcription and speech generation", "small"),
 )
+
+
+def recent_jobs(task_db_path, catalog_db_path, limit=50):
+    """Recent durable task and download records; never expose prompts or API keys."""
+    rows = []
+    task_db_path = Path(task_db_path)
+    if task_db_path.is_file():
+        with sqlite3.connect(task_db_path) as db:
+            for ident, kind, status, stage, created, error in db.execute(
+                    "SELECT id,kind,status,stage,created_at,error FROM jobs ORDER BY rowid DESC LIMIT 50"):
+                rows.append({"id": ident, "source": "Task", "name": kind, "status": status, "stage": stage,
+                             "created_at": created, "error": error, "source_url": None,
+                             "download_url": None, "filename": None})
+    with sqlite3.connect(catalog_db_path) as db:
+        def saved_items(table):
+            found = {}
+            try:
+                records = db.execute("SELECT items_json FROM " + table + " ORDER BY rowid DESC LIMIT 30").fetchall()
+            except sqlite3.OperationalError:
+                return found
+            for (raw,) in records:
+                try:
+                    for item in json.loads(raw or "[]"):
+                        if isinstance(item, dict) and item.get("id"):
+                            found.setdefault(item["id"], item)
+                except (ValueError, TypeError):
+                    continue
+            return found
+        from model_catalog import BY_ID
+        from media_catalog import MEDIA_BY_ID
+        model_searches = saved_items("model_searches")
+        media_searches = saved_items("media_searches")
+        civitai_searches = saved_items("civitai_searches")
+        for table, source in (("model_jobs", "Hugging Face · language"),
+                              ("media_jobs", "Hugging Face · media"), ("civitai_jobs", "Civitai")):
+            for ident, name, status, stage, created, error in db.execute(
+                    "SELECT id,candidate_id,status,stage,started_at,error FROM " + table +
+                    " ORDER BY rowid DESC LIMIT 50"):
+                candidate = ((model_searches.get(name) or BY_ID.get(name, {})) if table == "model_jobs" else
+                             (media_searches.get(name) or MEDIA_BY_ID.get(name, {})) if table == "media_jobs" else
+                             civitai_searches.get(name, {}))
+                repo = candidate.get("repo")
+                if not repo and table == "media_jobs":
+                    files = candidate.get("files") or ()
+                    repo = files[0][0] if files else None
+                source_url = candidate.get("source_url") if table == "civitai_jobs" else (
+                    "https://huggingface.co/" + urllib.parse.quote(repo, safe="/") if repo else None)
+                attempted = candidate.get("download_url") if table == "civitai_jobs" else None
+                if attempted:
+                    parsed = urllib.parse.urlsplit(attempted)
+                    attempted = (urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+                                 if parsed.scheme == "https" and parsed.hostname == "civitai.com" else None)
+                filename = candidate.get("file") if table == "model_jobs" else (
+                    candidate.get("file") or candidate.get("destination") if table == "civitai_jobs" else
+                    (candidate.get("files") or ((None, None, None),))[0][1])
+                rows.append({"id": ident, "source": source, "name": candidate.get("name") or name, "status": status,
+                             "stage": stage, "created_at": created, "error": error,
+                             "source_url": source_url, "download_url": attempted, "filename": filename})
+    rows.sort(key=lambda item: item["created_at"] or "", reverse=True)
+    return rows[:limit]
 
 
 def recommend(hardware, modes, media_ready, worker_enabled, checkpoints=(), current=None,
@@ -301,12 +363,33 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
             f'OpenAI compatible. This is one-step routing, not an autonomous multi-step agent.</p>{planner_install}'
             '<p><a href="/models">Find image and video models</a> · '
             '<a href="/image-edit">Open image editor</a> · <a href="/">Back to switcher</a></p></section>')
-    queue = ('<section class="card"><h2>Recent task jobs</h2><p>Jobs stay in the durable queue across worker restarts. '
-             'Use the authenticated API job URL to retrieve each result.</p><table><thead><tr><th>Started UTC</th>'
-             '<th>Task</th><th>Status</th><th>Stage</th></tr></thead><tbody>' +
-             "".join(f'<tr><td>{esc(item["created_at"])}</td><td>{esc(item["kind"])}</td>'
-                     f'<td>{esc(item["status"])}</td><td>{esc(item["stage"])}</td></tr>' for item in jobs) +
-             '</tbody></table></section>')
+    def status_cell(item):
+        if item["status"] == "failed":
+            details = ('<p><strong>Reason:</strong> ' +
+                       esc(item.get("error") or "No error detail was recorded for this job.") + '</p>')
+            for key, label in (("source_url", "Model source"), ("download_url", "Attempted download URL")):
+                url = item.get(key)
+                if url:
+                    parsed = urllib.parse.urlsplit(url)
+                    if parsed.scheme == "https" and parsed.hostname in ("huggingface.co", "civitai.com"):
+                        details += f'<p><strong>{label}:</strong> <a href="{esc(url)}" rel="noopener noreferrer" target="_blank">{esc(url)}</a></p>'
+            if item.get("filename"):
+                details += '<p><strong>File:</strong> ' + esc(item["filename"]) + '</p>'
+            return '<details><summary>Failed</summary>' + details + '</details>'
+        return esc(item["status"])
+    queue = ('<style>.recent-jobs .table-wrap{overflow-x:auto}.recent-jobs table{min-width:46rem}'
+             '.recent-jobs td:nth-child(3),.recent-jobs td:nth-child(5){overflow-wrap:anywhere}'
+             '.recent-jobs td details{margin:0}.recent-jobs td details p{max-width:34rem;white-space:normal}</style>'
+             '<section class="card recent-jobs" data-recent-jobs><h2>Recent jobs</h2>'
+             '<p>Completed, failed, and cancelled task jobs and model downloads. Click <strong>Failed</strong> to see '
+             'the recorded reason. Task results remain available through the authenticated API job URL; private jobs '
+             'are omitted from history.</p><div class="table-wrap"><table><thead><tr><th>Submitted UTC</th>'
+             '<th>Source</th><th>Job</th><th>Status</th><th>Stage</th></tr></thead><tbody data-recent-rows>' +
+            "".join(f'<tr data-recent-id="{esc(item["id"])}"><td>{esc(item["created_at"])}</td><td>{esc(item["source"])}</td>'
+                     f'<td>{esc(item["name"])}</td><td>{status_cell(item)}</td>'
+                     f'<td>{esc(item["stage"])}</td></tr>' for item in jobs) +
+             ('' if jobs else '<tr><td colspan="5">No recent jobs.</td></tr>') +
+             '</tbody></table></div></section>')
     tabs = "".join(
         f'<button type="button" role="tab" id="profile-tab-{esc(row["id"])}" '
         f'aria-controls="profile-panel-{esc(row["id"])}" '
@@ -314,7 +397,7 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
         f'tabindex="{0 if row["id"] == selected_id else -1}" '
         f'data-profile-tab="{esc(row["id"])}">{esc(row["name"])}</button>'
         for row in rows)
-    tab_script = '<script src="/assets/operation_poll.js?v=queue-1" defer></script>'
+    tab_script = '<script src="/assets/operation_poll.js?v=queue-2" defer></script>'
     tab_style = '''<style>.profile-tab-list{display:flex;gap:.45rem;overflow-x:auto;padding:.25rem 0 .8rem;
       border-bottom:1px solid #3b5558}.profile-tab-list button{flex:0 0 auto;background:#203438;color:#d9e8e4;
       border:1px solid #49636a}.profile-tab-list button[aria-selected="true"]{background:#e9b977;

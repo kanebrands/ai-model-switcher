@@ -1,5 +1,6 @@
 """Cancellation releases queued reservations and never publishes cancelled results."""
 import os
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -7,10 +8,11 @@ import uuid
 from unittest.mock import patch
 
 from civitai_catalog import CivitaiCatalog
+from benchmarks import docker_api
 from media_catalog import MediaManager
 from model_catalog import ModelManager
 from multimodal_jobs import JobStore, PrivateJobStore, CPU_KINDS
-from multimodal_profiles import live_queue_card
+from multimodal_profiles import live_queue_card, recent_jobs, page
 
 
 class QueueCancellationTests(unittest.TestCase):
@@ -121,6 +123,54 @@ class QueueCancellationTests(unittest.TestCase):
                 for table, ident in (("model_jobs", ids[0]), ("media_jobs", ids[1]),
                                      ("civitai_jobs", ids[2])):
                     self.assertEqual(conn.execute(f"SELECT status FROM {table} WHERE id=?", (ident,)).fetchone()[0], "cancelled")
+
+    def test_recent_history_combines_sources_and_explains_failure(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+                "MODEL_DIR": folder, "MODEL_HOST_DIR": folder, "MODEL_NETWORK": "test",
+                "MEDIA_MODEL_DIR": folder, "MEDIA_HOST_DIR": folder}):
+            db_path = str(Path(folder) / "catalog.db")
+            task_path = str(Path(folder) / "tasks.db")
+            task_store = JobStore(task_path, Path(folder) / "artifacts")
+            task_store.submit("owner", "ocr", {}, b"image")
+            manager = ModelManager(db_path, "key")
+            MediaManager(db_path)
+            CivitaiCatalog(db_path, Path(folder), Path(folder) / "token")
+            with manager.connect() as db:
+                db.execute("INSERT INTO model_jobs(id,candidate_id,started_at,status,stage,error) VALUES(?,?,?,?,?,?)",
+                           (str(uuid.uuid4()), "qwen3-06b-planner", "2026-11-29T00:00:00+00:00",
+                            "completed", "installed", None))
+                db.execute("INSERT INTO media_jobs(id,candidate_id,started_at,status,stage,error) VALUES(?,?,?,?,?,?)",
+                           (str(uuid.uuid4()), "sdxl-base", "2026-11-29T00:01:00+00:00",
+                            "failed", "failed", "Docker API 400: invalid mount"))
+                db.execute("INSERT INTO civitai_jobs VALUES(?,?,?,?,?,?,?,?)",
+                           (str(uuid.uuid4()), "civitai-1-2", "image", "failed", "failed",
+                            "2026-11-29T00:02:00+00:00", "2026-11-29T00:03:00+00:00", "HTTPError: HTTP Error 401"))
+                item = {"id": "civitai-1-2", "name": "Example", "file": "example.safetensors",
+                        "source_url": "https://civitai.com/models/1?modelVersionId=2",
+                        "download_url": "https://civitai.com/api/download/models/2"}
+                db.execute("INSERT INTO civitai_searches VALUES(?,?,?,?,?,?)",
+                           (str(uuid.uuid4()), "image", "example", "today", json.dumps([item]), None))
+            jobs = recent_jobs(task_path, db_path)
+            self.assertEqual({job["source"] for job in jobs},
+                             {"Task", "Hugging Face · language", "Hugging Face · media", "Civitai"})
+            self.assertEqual(next(job["name"] for job in jobs if job["source"] == "Civitai"), "Example")
+            rendered = page([], None, {"gpu": "CPU only", "ram_gib": 16}, "csrf", jobs=jobs)
+            self.assertIn("HTTPError: HTTP Error 401", rendered)
+            self.assertIn("https://civitai.com/api/download/models/2", rendered)
+            self.assertIn("Docker API 400: invalid mount", rendered)
+            self.assertIn("<summary>Failed</summary>", rendered)
+
+    def test_docker_error_records_detail_without_api_key(self):
+        class Response:
+            status = 400
+            def read(self):
+                return b'{"message":"invalid mount using secret-example"}'
+        with patch.dict(os.environ, {"BENCHMARK_API_KEY": "secret-example"}), \
+             patch("benchmarks.http.client.HTTPConnection") as connection, \
+             patch("benchmarks.socket.socket"):
+            connection.return_value.getresponse.return_value = Response()
+            with self.assertRaisesRegex(RuntimeError, "Docker API 400: invalid mount using \\[redacted\\]"):
+                docker_api("GET", "/test")
 
 
 if __name__ == "__main__":

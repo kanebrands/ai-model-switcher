@@ -1733,7 +1733,7 @@ class Handler(BaseHTTPRequestHandler):
 <title>AI Model Switcher</title><style>{benchmark_views.STYLE}{home_style}{sharing_views.USAGE_STYLE}</style>
 <main><nav aria-label="Main navigation"><a href="/">AI Model Switcher</a><a href="/models">Find models</a><a href="/benchmarks">Benchmarks</a><a href="/profiles">Task profiles</a><a href="/image-edit">Image editor</a><a href="/sharing">Client sharing</a><a href="/harnesses">Coding harnesses</a></nav>
 <header class="hero"><div class="hero-copy"><div class="eyebrow">Local AI / Control desk</div><h1>AI Model Switcher</h1><p>Manage local workloads and model context from one place.</p><div class="active-line"><span class="active-caption">Active workload</span><span class="active-badge {'is-ready' if snapshot['state'] == 'ready' else 'is-failed' if snapshot['state'] == 'failed' else ''}" data-workload-badge>{h(badge_label)}</span><strong data-workload-label>{h(mode)}</strong></div><p class="active-detail" role="status" data-workload-detail>{h(snapshot['detail'])}</p>{profile_banner}<div class="api-connection"><label>Stable API model ID<input type="text" readonly value="local-llm-api" data-copy-field aria-label="Copyable stable API model ID"></label><label>OpenAI API base URL<input type="text" class="api-base" readonly value="{h(PUBLIC_API_URL)}" data-copy-field aria-label="Copyable OpenAI API base URL">{api_port_note}</label></div><p class="api-note">Use <code>local-llm-api</code> as the model in your harness to reach the currently loaded language model. Wait for “Ready to use” before sending requests.</p></div></header>
-<script src="/assets/operation_poll.js?v=queue-1" defer></script>
+<script src="/assets/operation_poll.js?v=queue-2" defer></script>
 {'<p class="message" role="status" data-operation-monitor="/operations/status?scope=home">Checking operation status…</p>' if context_status['busy'] or webui_status['checking'] or webui_status['busy'] else ''}
 {webui_card}
 {webui_result}
@@ -1765,6 +1765,20 @@ class Handler(BaseHTTPRequestHandler):
         if path.path == "/profiles/queue":
             items, error = active_queue()
             data = json.dumps({"jobs": items, "error": error}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path.path == "/profiles/recent":
+            try:
+                rows = multimodal_profiles.recent_jobs("/app/data/multimodal/jobs.sqlite3", BENCHMARKS.path)
+            except Exception as exc:
+                self.send_error(503, "Could not read recent jobs: " + str(exc))
+                return
+            data = json.dumps({"jobs": rows}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
@@ -1836,15 +1850,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 hardware, rows = profile_recommendations()
                 active = multimodal_profiles.load(PROFILE_PATH)
-                db_path = Path("/app/data/multimodal/jobs.sqlite3")
-                jobs = []
-                if db_path.is_file():
-                    db = sqlite3.connect(db_path)
-                    try:
-                        db.row_factory = sqlite3.Row
-                        jobs = db.execute("SELECT kind,status,stage,created_at FROM jobs ORDER BY rowid DESC LIMIT 20").fetchall()
-                    finally:
-                        db.close()
+                jobs = multimodal_profiles.recent_jobs("/app/data/multimodal/jobs.sqlite3", BENCHMARKS.path)
             except Exception as exc:
                 self.send_error(503, "Could not read profile recommendations: " + str(exc))
                 return
@@ -3200,7 +3206,16 @@ def docker_api(method, path, body=None):
         response = connection.getresponse()
         raw = response.read()
         if response.status >= 400:
-            raise RuntimeError(f"Docker API {response.status}")
+            try:
+                detail = json.loads(raw).get("message", "")
+            except (ValueError, AttributeError):
+                detail = raw.decode("utf-8", "replace")
+            detail = str(detail).replace("\n", " ").strip()
+            for name in ("BENCHMARK_API_KEY", "AI_API_KEY"):
+                secret = os.environ.get(name)
+                if secret:
+                    detail = detail.replace(secret, "[redacted]")
+            raise RuntimeError(f"Docker API {response.status}" + (": " + detail[:300] if detail else ""))
         return json.loads(raw) if raw and response.getheader("Content-Type", "").startswith("application/json") else raw
     finally:
         connection.close()
@@ -4110,6 +4125,73 @@ cat > "$INSTALL_DIR/gpu_control/operation_poll.js" <<'OPERATION_POLL'
       }
     }
     if (schedule) setTimeout(refresh, 3000);
+  }
+  refresh();
+})();
+
+/* Recent task and model download history, including expandable failures. */
+(() => {
+  const root = document.querySelector('[data-recent-jobs]');
+  if (!root) return;
+  const body = root.querySelector('[data-recent-rows]');
+  let previous = '';
+  async function refresh() {
+    if (!document.hidden) {
+      try {
+        const response = await fetch('/profiles/recent', {cache: 'no-store', credentials: 'same-origin'});
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        const snapshot = JSON.stringify(data.jobs);
+        if (snapshot !== previous) {
+          previous = snapshot;
+          const open = new Set([...body.querySelectorAll('tr[data-recent-id]')]
+            .filter(row => row.querySelector('details[open]')).map(row => row.dataset.recentId));
+          const rows = data.jobs.map(item => {
+            const row = document.createElement('tr');
+            row.dataset.recentId = item.id;
+            for (const value of [item.created_at, item.source, item.name]) {
+              const cell = document.createElement('td'); cell.textContent = value || '—'; row.append(cell);
+            }
+            const status = document.createElement('td');
+            if (item.status === 'failed') {
+              const details = document.createElement('details');
+              details.open = open.has(item.id);
+              const summary = document.createElement('summary'); summary.textContent = 'Failed'; details.append(summary);
+              const reason = document.createElement('p');
+              reason.textContent = 'Reason: ' + (item.error || 'No error detail was recorded for this job.');
+              details.append(reason);
+              for (const [key, label] of [['source_url', 'Model source'], ['download_url', 'Attempted download URL']]) {
+                const value = item[key];
+                if (!value) continue;
+                try {
+                  const url = new URL(value);
+                  if (url.protocol !== 'https:' || !['huggingface.co', 'civitai.com'].includes(url.hostname)) continue;
+                  const line = document.createElement('p');
+                  line.textContent = label + ': ';
+                  const link = document.createElement('a'); link.href = url.href; link.textContent = url.href;
+                  link.target = '_blank'; link.rel = 'noopener noreferrer'; line.append(link); details.append(line);
+                } catch (_) {}
+              }
+              if (item.filename) {
+                const file = document.createElement('p'); file.textContent = 'File: ' + item.filename; details.append(file);
+              }
+              status.append(details);
+            } else status.textContent = item.status;
+            row.append(status);
+            const stage = document.createElement('td'); stage.textContent = item.stage || '—'; row.append(stage);
+            return row;
+          });
+          if (!rows.length) {
+            const row = document.createElement('tr'); const cell = document.createElement('td');
+            cell.colSpan = 5; cell.textContent = 'No recent jobs.'; row.append(cell); rows.push(row);
+          }
+          body.replaceChildren(...rows);
+        }
+      } catch (_) {
+        // Keep the last successful history visible during a transient read failure.
+      }
+    }
+    setTimeout(refresh, 5000);
   }
   refresh();
 })();
@@ -10425,6 +10507,8 @@ cat > "$INSTALL_DIR/gpu_control/multimodal_profiles.py" <<'MULTIMODAL_PROFILES'
 import html
 import json
 from pathlib import Path
+import sqlite3
+import urllib.parse
 import uuid
 
 from benchmark_views import shell
@@ -10438,6 +10522,66 @@ RECIPES = (
     ("video", "Video studio", "Text-to-video clips through ComfyUI", "base"),
     ("audio", "Audio desk", "Speech transcription and speech generation", "small"),
 )
+
+
+def recent_jobs(task_db_path, catalog_db_path, limit=50):
+    """Recent durable task and download records; never expose prompts or API keys."""
+    rows = []
+    task_db_path = Path(task_db_path)
+    if task_db_path.is_file():
+        with sqlite3.connect(task_db_path) as db:
+            for ident, kind, status, stage, created, error in db.execute(
+                    "SELECT id,kind,status,stage,created_at,error FROM jobs ORDER BY rowid DESC LIMIT 50"):
+                rows.append({"id": ident, "source": "Task", "name": kind, "status": status, "stage": stage,
+                             "created_at": created, "error": error, "source_url": None,
+                             "download_url": None, "filename": None})
+    with sqlite3.connect(catalog_db_path) as db:
+        def saved_items(table):
+            found = {}
+            try:
+                records = db.execute("SELECT items_json FROM " + table + " ORDER BY rowid DESC LIMIT 30").fetchall()
+            except sqlite3.OperationalError:
+                return found
+            for (raw,) in records:
+                try:
+                    for item in json.loads(raw or "[]"):
+                        if isinstance(item, dict) and item.get("id"):
+                            found.setdefault(item["id"], item)
+                except (ValueError, TypeError):
+                    continue
+            return found
+        from model_catalog import BY_ID
+        from media_catalog import MEDIA_BY_ID
+        model_searches = saved_items("model_searches")
+        media_searches = saved_items("media_searches")
+        civitai_searches = saved_items("civitai_searches")
+        for table, source in (("model_jobs", "Hugging Face · language"),
+                              ("media_jobs", "Hugging Face · media"), ("civitai_jobs", "Civitai")):
+            for ident, name, status, stage, created, error in db.execute(
+                    "SELECT id,candidate_id,status,stage,started_at,error FROM " + table +
+                    " ORDER BY rowid DESC LIMIT 50"):
+                candidate = ((model_searches.get(name) or BY_ID.get(name, {})) if table == "model_jobs" else
+                             (media_searches.get(name) or MEDIA_BY_ID.get(name, {})) if table == "media_jobs" else
+                             civitai_searches.get(name, {}))
+                repo = candidate.get("repo")
+                if not repo and table == "media_jobs":
+                    files = candidate.get("files") or ()
+                    repo = files[0][0] if files else None
+                source_url = candidate.get("source_url") if table == "civitai_jobs" else (
+                    "https://huggingface.co/" + urllib.parse.quote(repo, safe="/") if repo else None)
+                attempted = candidate.get("download_url") if table == "civitai_jobs" else None
+                if attempted:
+                    parsed = urllib.parse.urlsplit(attempted)
+                    attempted = (urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+                                 if parsed.scheme == "https" and parsed.hostname == "civitai.com" else None)
+                filename = candidate.get("file") if table == "model_jobs" else (
+                    candidate.get("file") or candidate.get("destination") if table == "civitai_jobs" else
+                    (candidate.get("files") or ((None, None, None),))[0][1])
+                rows.append({"id": ident, "source": source, "name": candidate.get("name") or name, "status": status,
+                             "stage": stage, "created_at": created, "error": error,
+                             "source_url": source_url, "download_url": attempted, "filename": filename})
+    rows.sort(key=lambda item: item["created_at"] or "", reverse=True)
+    return rows[:limit]
 
 
 def recommend(hardware, modes, media_ready, worker_enabled, checkpoints=(), current=None,
@@ -10724,12 +10868,33 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
             f'OpenAI compatible. This is one-step routing, not an autonomous multi-step agent.</p>{planner_install}'
             '<p><a href="/models">Find image and video models</a> · '
             '<a href="/image-edit">Open image editor</a> · <a href="/">Back to switcher</a></p></section>')
-    queue = ('<section class="card"><h2>Recent task jobs</h2><p>Jobs stay in the durable queue across worker restarts. '
-             'Use the authenticated API job URL to retrieve each result.</p><table><thead><tr><th>Started UTC</th>'
-             '<th>Task</th><th>Status</th><th>Stage</th></tr></thead><tbody>' +
-             "".join(f'<tr><td>{esc(item["created_at"])}</td><td>{esc(item["kind"])}</td>'
-                     f'<td>{esc(item["status"])}</td><td>{esc(item["stage"])}</td></tr>' for item in jobs) +
-             '</tbody></table></section>')
+    def status_cell(item):
+        if item["status"] == "failed":
+            details = ('<p><strong>Reason:</strong> ' +
+                       esc(item.get("error") or "No error detail was recorded for this job.") + '</p>')
+            for key, label in (("source_url", "Model source"), ("download_url", "Attempted download URL")):
+                url = item.get(key)
+                if url:
+                    parsed = urllib.parse.urlsplit(url)
+                    if parsed.scheme == "https" and parsed.hostname in ("huggingface.co", "civitai.com"):
+                        details += f'<p><strong>{label}:</strong> <a href="{esc(url)}" rel="noopener noreferrer" target="_blank">{esc(url)}</a></p>'
+            if item.get("filename"):
+                details += '<p><strong>File:</strong> ' + esc(item["filename"]) + '</p>'
+            return '<details><summary>Failed</summary>' + details + '</details>'
+        return esc(item["status"])
+    queue = ('<style>.recent-jobs .table-wrap{overflow-x:auto}.recent-jobs table{min-width:46rem}'
+             '.recent-jobs td:nth-child(3),.recent-jobs td:nth-child(5){overflow-wrap:anywhere}'
+             '.recent-jobs td details{margin:0}.recent-jobs td details p{max-width:34rem;white-space:normal}</style>'
+             '<section class="card recent-jobs" data-recent-jobs><h2>Recent jobs</h2>'
+             '<p>Completed, failed, and cancelled task jobs and model downloads. Click <strong>Failed</strong> to see '
+             'the recorded reason. Task results remain available through the authenticated API job URL; private jobs '
+             'are omitted from history.</p><div class="table-wrap"><table><thead><tr><th>Submitted UTC</th>'
+             '<th>Source</th><th>Job</th><th>Status</th><th>Stage</th></tr></thead><tbody data-recent-rows>' +
+            "".join(f'<tr data-recent-id="{esc(item["id"])}"><td>{esc(item["created_at"])}</td><td>{esc(item["source"])}</td>'
+                     f'<td>{esc(item["name"])}</td><td>{status_cell(item)}</td>'
+                     f'<td>{esc(item["stage"])}</td></tr>' for item in jobs) +
+             ('' if jobs else '<tr><td colspan="5">No recent jobs.</td></tr>') +
+             '</tbody></table></div></section>')
     tabs = "".join(
         f'<button type="button" role="tab" id="profile-tab-{esc(row["id"])}" '
         f'aria-controls="profile-panel-{esc(row["id"])}" '
@@ -10737,7 +10902,7 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
         f'tabindex="{0 if row["id"] == selected_id else -1}" '
         f'data-profile-tab="{esc(row["id"])}">{esc(row["name"])}</button>'
         for row in rows)
-    tab_script = '<script src="/assets/operation_poll.js?v=queue-1" defer></script>'
+    tab_script = '<script src="/assets/operation_poll.js?v=queue-2" defer></script>'
     tab_style = '''<style>.profile-tab-list{display:flex;gap:.45rem;overflow-x:auto;padding:.25rem 0 .8rem;
       border-bottom:1px solid #3b5558}.profile-tab-list button{flex:0 0 auto;background:#203438;color:#d9e8e4;
       border:1px solid #49636a}.profile-tab-list button[aria-selected="true"]{background:#e9b977;

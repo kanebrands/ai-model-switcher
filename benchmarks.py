@@ -130,7 +130,16 @@ def docker_api(method, path, body=None):
         response = connection.getresponse()
         raw = response.read()
         if response.status >= 400:
-            raise RuntimeError(f"Docker API {response.status}")
+            try:
+                detail = json.loads(raw).get("message", "")
+            except (ValueError, AttributeError):
+                detail = raw.decode("utf-8", "replace")
+            detail = str(detail).replace("\n", " ").strip()
+            for name in ("BENCHMARK_API_KEY", "AI_API_KEY"):
+                secret = os.environ.get(name)
+                if secret:
+                    detail = detail.replace(secret, "[redacted]")
+            raise RuntimeError(f"Docker API {response.status}" + (": " + detail[:300] if detail else ""))
         return json.loads(raw) if raw and response.getheader("Content-Type", "").startswith("application/json") else raw
     finally:
         connection.close()
