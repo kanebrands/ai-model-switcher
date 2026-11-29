@@ -47,7 +47,9 @@ def worker(kinds):
             time.sleep(1)
             continue
         leased = False
+        job["_cancel_check"] = lambda ident=job["id"], owner=store: owner.cancel_requested(ident)
         try:
+            workers.check_cancelled(job)
             payload = store.input(job)
             kind = job["kind"]
             if kind == "pdf":
@@ -67,12 +69,15 @@ def worker(kinds):
                 if kind == "image_edit":
                     store.update(job["id"], stage="locating object and building mask")
                     prepared = workers.prepare_image_edit(job, payload, store.update)
+                workers.check_cancelled(job)
                 store.update(job["id"], stage="waiting for GPU")
                 controller("acquire", job["id"])
                 leased = True
+                workers.check_cancelled(job)
                 store.update(job["id"], stage="loading ComfyUI")
                 ready_by = time.monotonic() + 300
                 while True:
+                    workers.check_cancelled(job)
                     try:
                         workers.comfy_request("/system_stats", timeout=5)
                         break
@@ -98,6 +103,8 @@ def worker(kinds):
                             raise TimeoutError("Previous language model did not become ready within five minutes")
                         time.sleep(5)
                 store.complete(job["id"], result, artifact, mime)
+        except workers.JobCancelled:
+            store.mark_cancelled(job["id"])
         except Exception as exc:
             store.fail(job["id"], str(exc))
         finally:
@@ -131,6 +138,38 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         owner = self.identity()
         if owner is None:
+            return
+        if self.path == "/internal/jobs/cancel":
+            if owner != "switcher-controller":
+                self.reply(403, {"error": {"message": "Controller only"}})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 1 <= length <= 256:
+                    raise ValueError("Invalid cancellation request")
+                ident = json.loads(self.rfile.read(length))["id"]
+                job = PRIVATE_STORE.get(ident) or STORE.get(ident)
+                if not job:
+                    self.reply(404, {"error": {"message": "Job not found"}})
+                    return
+                state = (PRIVATE_STORE if "artifact_data" in job else STORE).cancel(ident)
+                if state is None:
+                    self.reply(409, {"error": {"message": "Job already finished"}})
+                    return
+                if state["backend_ref"]:
+                    for endpoint, body in (("/queue", {"delete": [state["backend_ref"]]}),
+                                           ("/interrupt", {"prompt_id": state["backend_ref"]})):
+                        try:
+                            request = urllib.request.Request(os.environ.get("COMFY_INTERNAL_URL", "http://comfyui:8188")
+                                                             + endpoint, data=json.dumps(body).encode(),
+                                                             headers={"Content-Type": "application/json"})
+                            with urllib.request.urlopen(request, timeout=5):
+                                pass
+                        except Exception:
+                            pass
+                self.reply(200, {"id": ident, "status": state["status"]})
+            except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+                self.reply(400, {"error": {"message": "Invalid cancellation request"}})
             return
         kind = ROUTES.get(self.path)
         if not kind:
@@ -259,6 +298,14 @@ class Handler(BaseHTTPRequestHandler):
         if owner is None:
             return
         path = self.path.split("?", 1)[0]
+        if path == "/internal/jobs/active":
+            if owner != "switcher-controller":
+                self.reply(403, {"error": {"message": "Controller only"}})
+                return
+            rows = [dict(row, private=False) for row in STORE.active()]
+            rows.extend(dict(row, private=True) for row in PRIVATE_STORE.active())
+            self.reply(200, {"jobs": rows})
+            return
         if path == "/v1/jobs":
             self.reply(200, {"data": [self.public(job) for job in STORE.list(owner)]})
             return

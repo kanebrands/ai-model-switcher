@@ -147,3 +147,84 @@
   }
   pollWorkload();
 })();
+
+/* Shared live queue on the main page and Task Profiles. */
+(() => {
+  const root = document.querySelector('[data-live-queue]');
+  if (!root) return;
+  const body = root.querySelector('[data-queue-rows]');
+  const error = root.querySelector('[data-queue-error]');
+  let previous = '';
+  const columns = (row, values) => values.forEach(value => {
+    const cell = document.createElement('td');
+    cell.textContent = value == null ? '—' : String(value);
+    row.append(cell);
+  });
+  async function refresh(schedule = true) {
+    if (!document.hidden) {
+      try {
+        const response = await fetch('/profiles/queue', {cache: 'no-store', credentials: 'same-origin'});
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        error.textContent = data.error || '';
+        const snapshot = JSON.stringify(data.jobs);
+        if (snapshot === previous) {
+          if (schedule) setTimeout(refresh, 3000);
+          return;
+        }
+        previous = snapshot;
+        const rows = data.jobs.map(item => {
+          const row = document.createElement('tr');
+          columns(row, [item.created_at, item.source, item.name, item.status, item.stage, item.position]);
+          const action = document.createElement('td');
+          if (['queued', 'running'].includes(item.status)) {
+            const form = document.createElement('form');
+            form.method = 'post';
+            form.action = '/profiles/cancel';
+            for (const [key, value] of Object.entries({token: root.dataset.csrf, source: item.source, id: item.id})) {
+              const hidden = document.createElement('input');
+              hidden.type = 'hidden'; hidden.name = key; hidden.value = value;
+              form.append(hidden);
+            }
+            const button = document.createElement('button');
+            button.type = 'submit'; button.textContent = 'Cancel';
+            form.append(button);
+            form.addEventListener('submit', async event => {
+              event.preventDefault();
+              button.disabled = true;
+              button.textContent = 'Requesting cancellation…';
+              try {
+                const reply = await fetch(form.action, {method: 'POST', body: new URLSearchParams(new FormData(form)),
+                                                         credentials: 'same-origin', redirect: 'manual'});
+                if (reply.status !== 303 && reply.type !== 'opaqueredirect') throw new Error(`HTTP ${reply.status}`);
+                error.textContent = 'Cancellation requested.';
+                await refresh(false);
+              } catch (_) {
+                error.textContent = 'Could not cancel this job. Refresh and try again.';
+                button.disabled = false;
+                button.textContent = 'Cancel';
+              }
+            });
+            action.append(form);
+          } else {
+            action.textContent = item.status === 'cancel_requested' ? 'Cancellation requested' : 'Finishing';
+          }
+          row.append(action);
+          return row;
+        });
+        if (!rows.length) {
+          const empty = document.createElement('tr');
+          const cell = document.createElement('td');
+          cell.colSpan = 7;
+          cell.textContent = 'No jobs are running or queued.';
+          empty.append(cell); rows.push(empty);
+        }
+        body.replaceChildren(...rows);
+      } catch (_) {
+        error.textContent = 'Live queue status is temporarily unavailable.';
+      }
+    }
+    if (schedule) setTimeout(refresh, 3000);
+  }
+  refresh();
+})();

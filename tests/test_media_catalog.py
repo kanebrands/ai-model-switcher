@@ -80,10 +80,10 @@ class MediaCatalogTests(unittest.TestCase):
 
         def docker(method, path, body=None):
             if path.startswith("/containers/create"):
-                self.assertIn("/models/.media_downloads/test--repo", body["Cmd"])
+                self.assertIn("/models/.media_downloads/test-job/test--repo", body["Cmd"])
                 return {"Id": "download"}
             if path == "/containers/download/start":
-                stage = os.path.join(self.temp.name, ".media_downloads/test--repo/weights.safetensors")
+                stage = os.path.join(self.temp.name, ".media_downloads/test-job/test--repo/weights.safetensors")
                 os.makedirs(os.path.dirname(stage), exist_ok=True)
                 with open(stage, "wb") as stream:
                     stream.write(data)

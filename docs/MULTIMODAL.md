@@ -18,6 +18,8 @@ PDF, OCR, and transcription jobs that complete within two minutes pass their ext
 
 ## Task API
 
+The **Running and queued jobs** card on Task profiles and the home page refreshes every three seconds. It combines task jobs and model downloads. Cancel removes queued work immediately and requests that running work stop at its next safe point. A running CPU step may finish before it can stop, but its cancelled result is discarded. ComfyUI receives targeted queue deletion and interrupt requests, and the previous language model is restored. Cancelled model downloads remove partial files. Finalizing installations cannot be cancelled.
+
 Use the same authenticated API origin as `/v1/chat/completions`. The task endpoints are asynchronous: `POST` returns HTTP 202 with a job ID and status URL. Poll `GET /v1/jobs/<id>`; completed JSON results appear in `result`. Binary images/audio are at `GET /v1/jobs/<id>/result`. `GET /v1/jobs` lists the current API key's recent jobs. Keys cannot read each other's jobs. Requests remain subject to gateway key authentication and admission limits. The request body limit is 24 MiB, with decoded uploads limited to 16 MiB.
 
 | Task | POST path | JSON body |

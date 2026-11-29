@@ -1481,6 +1481,39 @@ def verify_sharing_settings(expected):
         raise RuntimeError("Gateway did not load the requested sharing limits")
 
 
+def active_queue():
+    """Combine task and download queues without exposing payloads or client identities."""
+    rows = []
+    error = None
+    try:
+        request = urllib.request.Request("http://multimodal:8003/internal/jobs/active",
+                                         headers={"X-Internal-Token": os.environ["BENCHMARK_API_KEY"],
+                                                  "X-AI-Client-ID": "switcher-controller"})
+        with urllib.request.urlopen(request, timeout=4) as response:
+            tasks = json.load(response)["jobs"]
+        rows.extend({"id": item["id"], "source": "task", "name": item["kind"] + (" (private)" if item.get("private") else ""),
+                     "status": item["status"], "stage": item["stage"], "created_at": item["created_at"]}
+                    for item in tasks)
+    except Exception:
+        error = "Task worker status is unavailable; download jobs are still shown."
+    with sqlite3.connect(BENCHMARKS.path) as db:
+        db.row_factory = sqlite3.Row
+        for table, source in (("model_jobs", "language"), ("media_jobs", "media"),
+                              ("civitai_jobs", "civitai")):
+            for item in db.execute("SELECT id,candidate_id,status,stage,started_at FROM " + table +
+                                   " WHERE status IN ('queued','running','cancel_requested','finalizing') ORDER BY rowid"):
+                rows.append({"id": item["id"], "source": source, "name": item["candidate_id"],
+                             "status": item["status"], "stage": item["stage"], "created_at": item["started_at"]})
+    positions = {}
+    for row in sorted(rows, key=lambda item: item["created_at"] or ""):
+        if row["status"] == "queued":
+            positions[row["source"]] = positions.get(row["source"], 0) + 1
+            row["position"] = positions[row["source"]]
+        else:
+            row["position"] = None
+    return sorted(rows, key=lambda item: item["created_at"] or ""), error
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send_html(self, page, status=200, embeddable=False):
         data = page.encode("utf-8")
@@ -1683,8 +1716,12 @@ class Handler(BaseHTTPRequestHandler):
             all_usage_panel = f'<p class="note" role="status">API usage is temporarily unavailable: {h(type(exc).__name__)}</p>'
         else:
             all_usage_panel = sharing_views.usage_panel(all_usage, "all API keys", embedded=True, action="/")
-        gpu_card = ('' if not any(available_builtin(item) for item in ('llm','qwen4b','huihui','flint-iq4','flint-q3','deepseek','qwen38','gemma4','vision','media')) else
-                    '<section class="card"><h2>Live GPU status</h2><p class="gpu-note">GPU use and VRAM use over recent samples. Temperature and power are current readings. This panel refreshes every five seconds without reloading the switcher controls.</p><iframe class="gpu-frame" src="/gpu/graph" title="Live GPU utilization and memory graph" loading="lazy"></iframe>' + all_usage_panel + '</section>')
+        gpu_present = any(available_builtin(item) for item in ('llm','qwen4b','huihui','flint-iq4','flint-q3','deepseek','qwen38','gemma4','vision','media'))
+        gpu_card = ('<section class="card">' +
+                    ('<h2>Live GPU status</h2><p class="gpu-note">GPU use and VRAM use over recent samples. Temperature and power are current readings. This panel refreshes every five seconds without reloading the switcher controls.</p><iframe class="gpu-frame" src="/gpu/graph" title="Live GPU utilization and memory graph" loading="lazy"></iframe>' if gpu_present else '<h2>API usage</h2>')
+                    + all_usage_panel + '</section>')
+        queue_items, queue_error = active_queue()
+        queue_card = multimodal_profiles.live_queue_card(queue_items, CSRF, queue_error)
         home_style = """.home-grid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(19rem,1fr);gap:1rem;align-items:start}.home-grid .card{margin:0}.home-grid select{width:100%;margin:.45rem 0}.home-grid button{margin:.55rem .5rem .2rem 0}.home-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.3rem 1rem}.home-actions form{margin:0}.active-line{display:flex;align-items:center;gap:.8rem;flex-wrap:wrap}.active-badge{display:inline-flex;align-items:center;gap:.5rem;background:#1b3a34;border:1px solid #437864;color:#c8efd9;border-radius:99px;padding:.28rem .75rem;font-size:.82rem;font-weight:800}.active-badge:before{content:"";height:.48rem;width:.48rem;border-radius:50%;background:#82d6a2;box-shadow:0 0 0 3px #82d6a226}.services{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.6rem}.service{display:flex;flex-direction:column;gap:.3rem;background:#122126;border:1px solid #30464b;border-radius:.55rem;padding:.75rem}.service span{font-size:.8rem;color:#b5c8c7}.service strong{font-size:.82rem;overflow-wrap:anywhere}.service .ready{color:#a8e0bc}.service .idle{color:#ced8d3}details{margin:1rem 0}summary{cursor:pointer;color:#f3bf80;font-weight:700}details table{font-size:.88rem}.home-footer{display:flex;gap:.6rem;flex-wrap:wrap;margin:1.5rem 0}.home-footer a{padding:.65rem .9rem;border:1px solid #49605e;border-radius:.6rem;text-decoration:none;background:#17282b}.home-footer a:hover{background:#24393a}.message{padding:.75rem 1rem;border-left:3px solid #e9b977;background:#24302d;border-radius:.3rem}@media(max-width:900px){.home-grid{grid-template-columns:1fr}.services{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:480px){.services{grid-template-columns:1fr 1fr}.home-actions button{width:100%}}"""
         home_style += ".update-card{display:grid;grid-template-columns:1fr auto;gap:1rem;align-items:center;border-color:#8a6843;background:linear-gradient(110deg,#27332d,#1a292c)}.update-card h2{margin:.35rem 0}.update-card p{max-width:65rem}.update-card form{margin:0}@media(max-width:740px){.update-card{grid-template-columns:1fr}}"
         home_style += ".message-banner{display:flex;align-items:center;justify-content:space-between;gap:1rem}.message-banner p,.message-banner form{margin:0}.message-banner button{min-height:2.2rem;padding:.3rem .7rem;background:transparent;border-color:#c5a976;color:#f8d9a5;white-space:nowrap}.message-banner button:hover{background:#3a4437}@media(max-width:740px){.message-banner{align-items:flex-start;flex-direction:column}}"
@@ -1696,7 +1733,7 @@ class Handler(BaseHTTPRequestHandler):
 <title>AI Model Switcher</title><style>{benchmark_views.STYLE}{home_style}{sharing_views.USAGE_STYLE}</style>
 <main><nav aria-label="Main navigation"><a href="/">AI Model Switcher</a><a href="/models">Find models</a><a href="/benchmarks">Benchmarks</a><a href="/profiles">Task profiles</a><a href="/image-edit">Image editor</a><a href="/sharing">Client sharing</a><a href="/harnesses">Coding harnesses</a></nav>
 <header class="hero"><div class="hero-copy"><div class="eyebrow">Local AI / Control desk</div><h1>AI Model Switcher</h1><p>Manage local workloads and model context from one place.</p><div class="active-line"><span class="active-caption">Active workload</span><span class="active-badge {'is-ready' if snapshot['state'] == 'ready' else 'is-failed' if snapshot['state'] == 'failed' else ''}" data-workload-badge>{h(badge_label)}</span><strong data-workload-label>{h(mode)}</strong></div><p class="active-detail" role="status" data-workload-detail>{h(snapshot['detail'])}</p>{profile_banner}<div class="api-connection"><label>Stable API model ID<input type="text" readonly value="local-llm-api" data-copy-field aria-label="Copyable stable API model ID"></label><label>OpenAI API base URL<input type="text" class="api-base" readonly value="{h(PUBLIC_API_URL)}" data-copy-field aria-label="Copyable OpenAI API base URL">{api_port_note}</label></div><p class="api-note">Use <code>local-llm-api</code> as the model in your harness to reach the currently loaded language model. Wait for “Ready to use” before sending requests.</p></div></header>
-<script src="/assets/operation_poll.js?v=workload-status-1" defer></script>
+<script src="/assets/operation_poll.js?v=queue-1" defer></script>
 {'<p class="message" role="status" data-operation-monitor="/operations/status?scope=home">Checking operation status…</p>' if context_status['busy'] or webui_status['checking'] or webui_status['busy'] else ''}
 {webui_card}
 {webui_result}
@@ -1710,6 +1747,7 @@ class Handler(BaseHTTPRequestHandler):
 <section class="card"><h3>Context tuning</h3>{context_form}{context_note}<p class="note">“Tuned” means the value passed a restart and readiness test on this hardware. Testing briefly interrupts requests; a failed test restores the previous setting. Larger context uses more memory and may reduce speed.</p></section></div>
 <h2>Service status</h2><div class="services">{status_cards}</div><p><a href="/">Refresh status</a></p>
 {gpu_card}
+{queue_card}
 <p class="note">If a service fails, check ai-control.sh huihui-logs or media-logs. If Open WebUI still shows local-coder after switching, set its connection URL to http://nginx:8080/v1 in Admin → Settings → Connections.</p>
 <div class="home-footer"><a href="/models">Find models</a><a href="/benchmarks">Benchmarks and results</a><a href="/profiles">Task profiles</a><a href="/image-edit">Image editor</a><a href="/sharing">Client sharing and rate limits</a><a href="/harnesses">Coding harnesses</a><a href="{h(WEB_URL)}">Open WebUI</a>{f'<a href="{h(COMFY_URL)}">ComfyUI</a>' if available_builtin('media') else ''}</div></main></html>"""
         data = page.encode()
@@ -1724,6 +1762,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path)
+        if path.path == "/profiles/queue":
+            items, error = active_queue()
+            data = json.dumps({"jobs": items, "error": error}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path.path == "/image-edit":
             query = urllib.parse.parse_qs(path.query)
             job_id = query.get("job", [None])[0]
@@ -1800,11 +1848,13 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self.send_error(503, "Could not read profile recommendations: " + str(exc))
                 return
+            queue_items, queue_error = active_queue()
             self._send_html(multimodal_profiles.page(rows, active, hardware, CSRF, jobs,
                                                      profile_model_info({mode for row in rows
                                                                          for mode in row["text_modes"]}),
                                                      planner_installed=(Path(os.environ["MODEL_DIR"]) / PLANNER_FILENAME).is_file(),
-                                                     planner_state=workload_state(PLANNER)))
+                                                     planner_state=workload_state(PLANNER),
+                                                     live_jobs=queue_items, queue_error=queue_error))
             return
         if path.path == "/assets/operation_poll.js":
             try:
@@ -2371,7 +2421,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
-        if self.path not in ("/switch", "/benchmark", "/context/tune", "/benchmarks/delete", "/profiles/apply", "/models/install", "/models/uninstall", "/models/rename",
+        if self.path not in ("/switch", "/benchmark", "/context/tune", "/benchmarks/delete", "/profiles/apply", "/profiles/cancel", "/models/install", "/models/uninstall", "/models/rename",
                              "/models/media/install", "/models/media/search", "/models/media/uninstall", "/models/audio/search", "/models/audio/install", "/models/audio/uninstall", "/models/refresh", "/models/search", "/models/hardware/rescan", "/models/discovered/install", "/models/hybrid", "/models/hybrid/apply",
                              "/models/civitai/search", "/models/civitai/install", "/models/civitai/token", "/models/civitai/uninstall",
                              "/models/engine/check", "/models/engine/update", "/webui/update", "/webui/update/dismiss",
@@ -2393,6 +2443,36 @@ class Handler(BaseHTTPRequestHandler):
         fields = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"), strict_parsing=True)
         if fields.get("token") != [CSRF]:
             self.send_error(403, "Invalid request")
+            return
+        if self.path == "/profiles/cancel":
+            source = fields.get("source", [""])[0]
+            ident = fields.get("id", [""])[0]
+            try:
+                uuid.UUID(ident)
+                if source == "task":
+                    request = urllib.request.Request("http://multimodal:8003/internal/jobs/cancel",
+                                                     data=json.dumps({"id": ident}).encode(),
+                                                     headers={"Content-Type": "application/json",
+                                                              "X-Internal-Token": os.environ["BENCHMARK_API_KEY"],
+                                                              "X-AI-Client-ID": "switcher-controller"})
+                    with urllib.request.urlopen(request, timeout=15):
+                        pass
+                else:
+                    manager = {"language": MODEL_MANAGER, "media": MEDIA_MANAGER, "civitai": CIVITAI}.get(source)
+                    if not manager:
+                        raise ValueError("Unknown job source")
+                    manager.cancel_install(ident)
+            except (ValueError, urllib.error.HTTPError) as exc:
+                self.send_error(409, str(exc))
+                return
+            except (OSError, urllib.error.URLError) as exc:
+                self.send_error(502, "Cancellation request failed: " + str(exc)[:140])
+                return
+            self.send_response(303)
+            self.send_header("Location", "/profiles" if self.headers.get("Referer", "").endswith("/profiles") else "/")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
             return
         if self.path.startswith("/models/civitai/"):
             role = fields.get("role", [""])[0]
@@ -3952,6 +4032,87 @@ cat > "$INSTALL_DIR/gpu_control/operation_poll.js" <<'OPERATION_POLL'
   }
   pollWorkload();
 })();
+
+/* Shared live queue on the main page and Task Profiles. */
+(() => {
+  const root = document.querySelector('[data-live-queue]');
+  if (!root) return;
+  const body = root.querySelector('[data-queue-rows]');
+  const error = root.querySelector('[data-queue-error]');
+  let previous = '';
+  const columns = (row, values) => values.forEach(value => {
+    const cell = document.createElement('td');
+    cell.textContent = value == null ? '—' : String(value);
+    row.append(cell);
+  });
+  async function refresh(schedule = true) {
+    if (!document.hidden) {
+      try {
+        const response = await fetch('/profiles/queue', {cache: 'no-store', credentials: 'same-origin'});
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        error.textContent = data.error || '';
+        const snapshot = JSON.stringify(data.jobs);
+        if (snapshot === previous) {
+          if (schedule) setTimeout(refresh, 3000);
+          return;
+        }
+        previous = snapshot;
+        const rows = data.jobs.map(item => {
+          const row = document.createElement('tr');
+          columns(row, [item.created_at, item.source, item.name, item.status, item.stage, item.position]);
+          const action = document.createElement('td');
+          if (['queued', 'running'].includes(item.status)) {
+            const form = document.createElement('form');
+            form.method = 'post';
+            form.action = '/profiles/cancel';
+            for (const [key, value] of Object.entries({token: root.dataset.csrf, source: item.source, id: item.id})) {
+              const hidden = document.createElement('input');
+              hidden.type = 'hidden'; hidden.name = key; hidden.value = value;
+              form.append(hidden);
+            }
+            const button = document.createElement('button');
+            button.type = 'submit'; button.textContent = 'Cancel';
+            form.append(button);
+            form.addEventListener('submit', async event => {
+              event.preventDefault();
+              button.disabled = true;
+              button.textContent = 'Requesting cancellation…';
+              try {
+                const reply = await fetch(form.action, {method: 'POST', body: new URLSearchParams(new FormData(form)),
+                                                         credentials: 'same-origin', redirect: 'manual'});
+                if (reply.status !== 303 && reply.type !== 'opaqueredirect') throw new Error(`HTTP ${reply.status}`);
+                error.textContent = 'Cancellation requested.';
+                await refresh(false);
+              } catch (_) {
+                error.textContent = 'Could not cancel this job. Refresh and try again.';
+                button.disabled = false;
+                button.textContent = 'Cancel';
+              }
+            });
+            action.append(form);
+          } else {
+            action.textContent = item.status === 'cancel_requested' ? 'Cancellation requested' : 'Finishing';
+          }
+          row.append(action);
+          return row;
+        });
+        if (!rows.length) {
+          const empty = document.createElement('tr');
+          const cell = document.createElement('td');
+          cell.colSpan = 7;
+          cell.textContent = 'No jobs are running or queued.';
+          empty.append(cell); rows.push(empty);
+        }
+        body.replaceChildren(...rows);
+      } catch (_) {
+        error.textContent = 'Live queue status is temporarily unavailable.';
+      }
+    }
+    if (schedule) setTimeout(refresh, 3000);
+  }
+  refresh();
+})();
 OPERATION_POLL
 
 cat > "$INSTALL_DIR/gpu_control/harness_views.py" <<'HARNESS_VIEWS'
@@ -4062,6 +4223,10 @@ from model_artifacts import artifact_sets, SAFE_PATH
 from hybrid_memory import memory_plan
 
 from benchmarks import MODELS, docker_api, docker_exec, docker_stream_text
+
+
+class DownloadCancelled(Exception):
+    pass
 
 
 # These are reviewed GGUF files, not arbitrary user-supplied repositories or code.
@@ -4216,10 +4381,21 @@ class ModelManager:
             db.execute("""CREATE TABLE IF NOT EXISTS model_jobs (
                 id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL, started_at TEXT NOT NULL,
                 ended_at TEXT, status TEXT NOT NULL, stage TEXT NOT NULL, error TEXT)""")
-            db.execute("UPDATE model_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running')", (now(),))
+            cancelled_on_restart = [tuple(row) for row in db.execute(
+                "SELECT id,candidate_id FROM model_jobs WHERE status='cancel_requested'")]
+            db.execute("UPDATE model_jobs SET status='cancelled',stage='cancelled during restart',ended_at=? "
+                       "WHERE status='cancel_requested'", (now(),))
+            db.execute("UPDATE model_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running','cancel_requested','finalizing')", (now(),))
             db.execute("""CREATE TABLE IF NOT EXISTS hardware_state (
                 id INTEGER PRIMARY KEY CHECK(id=1), fingerprint TEXT NOT NULL,
                 changed_at TEXT NOT NULL)""")
+        for ident, candidate_id in cancelled_on_restart:
+            if re.fullmatch(r"[a-z0-9-]{2,64}", candidate_id):
+                shutil.rmtree(os.path.join(self.model_dir, ".catalog_downloads", candidate_id), ignore_errors=True)
+            try:
+                docker_api("DELETE", "/containers/local-ai-hf-download-" + ident[:12] + "?force=1")
+            except Exception:
+                pass
         for item in self.installed():
             MODELS["hf-" + item["candidate_id"]] = (item["alias"], item["container"])
 
@@ -4425,6 +4601,39 @@ class ModelManager:
             columns = ", ".join(f"{key}=?" for key in values)
             db.execute(f"UPDATE model_jobs SET {columns} WHERE id=?", (*values.values(), job_id))
 
+    def cancel_install(self, job_id):
+        with self.lock:
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT status FROM model_jobs WHERE id=?", (job_id,)).fetchone()
+                if not row or row["status"] not in ("queued", "running", "cancel_requested"):
+                    raise ValueError("Download is finished or cannot be cancelled during finalization")
+                pending = next((item for item in self.pending_installs if item[0] == job_id), None)
+                if pending:
+                    self.pending_installs.remove(pending)
+                    self.reserved_bytes = max(0, self.reserved_bytes - int(pending[2]["size"] * 1.2))
+                status = "cancelled" if pending else "cancel_requested"
+                db.execute("UPDATE model_jobs SET status=?,stage=?,ended_at=? WHERE id=?",
+                           (status, "cancelled before starting" if pending else "cancellation requested",
+                            now() if pending else None, job_id))
+        if status == "cancel_requested":
+            try:
+                docker_api("DELETE", "/containers/local-ai-hf-download-" + job_id[:12] + "?force=1")
+            except RuntimeError:
+                pass
+        return status
+
+    def _check_download(self, job_id, final=False):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status FROM model_jobs WHERE id=?", (job_id,)).fetchone()
+            if not row or row["status"] in ("cancel_requested", "cancelled"):
+                raise DownloadCancelled()
+            if final:
+                if row["status"] != "running":
+                    raise DownloadCancelled()
+                db.execute("UPDATE model_jobs SET status='finalizing',stage='publishing verified model' WHERE id=?", (job_id,))
+
     def _probe_hardware(self):
         info = docker_api("GET", "/info")
         ram = info["MemTotal"]
@@ -4615,7 +4824,7 @@ class ModelManager:
             if any(item["candidate_id"] == candidate_id for item in installed):
                 raise ValueError("Model already installed")
             with self.connect() as db:
-                if db.execute("SELECT 1 FROM model_jobs WHERE candidate_id=? AND status IN ('queued','running')",
+                if db.execute("SELECT 1 FROM model_jobs WHERE candidate_id=? AND status IN ('queued','running','cancel_requested','finalizing')",
                               (candidate_id,)).fetchone():
                     raise ValueError("This model is already queued or downloading")
             metadata = self._metadata(candidate)
@@ -4768,10 +4977,14 @@ class ModelManager:
     def _install(self, job_id, candidate, metadata, context_tokens, runtime="gpu", hardware=None, plan=None):
         downloader = None
         serving = None
+        stage_dir = ".catalog_downloads/" + candidate["id"]
         try:
-            self._job(job_id, status="running", stage="downloading")
+            with self.connect() as db:
+                started = db.execute("UPDATE model_jobs SET status='running',stage='downloading' WHERE id=? AND status='queued'", (job_id,)).rowcount
+            if not started:
+                raise DownloadCancelled()
             name = "local-ai-hf-download-" + job_id[:12]
-            stage_dir = ".catalog_downloads/" + candidate["id"]
+            self._check_download(job_id)
             files = metadata.get("files") or [{"path": candidate["file"], "size": metadata["size"], "sha256": metadata["sha256"]}]
             if not files or any(not SAFE_PATH.fullmatch(item["path"]) or ".." in item["path"].split("/") for item in files):
                 raise ValueError("Unsafe model file set")
@@ -4781,8 +4994,10 @@ class ModelManager:
                       "/models/" + stage_dir, json.dumps(files)],
                       "HostConfig": {"Binds": [self.host_dir + ":/models"], "NetworkMode": "bridge", "Memory": 512 * 2**20}}
             downloader = docker_api("POST", "/containers/create?name=" + name, config)["Id"]
+            self._check_download(job_id)
             docker_api("POST", f"/containers/{downloader}/start")
             for tick in range(4320):
+                self._check_download(job_id)
                 state = docker_api("GET", f"/containers/{downloader}/json")["State"]
                 if not state.get("Running"):
                     if state.get("ExitCode") != 0:
@@ -4801,6 +5016,7 @@ class ModelManager:
                 raise TimeoutError("Download exceeded six hours")
             self._job(job_id, stage="verifying downloaded files")
             for item in files:
+                self._check_download(job_id)
                 path = os.path.join(self.model_dir, stage_dir, item["path"])
                 if os.path.islink(path) or os.path.getsize(path) != item["size"]:
                     raise ValueError("Downloaded file size does not match Hugging Face")
@@ -4808,9 +5024,11 @@ class ModelManager:
                     digest = hashlib.sha256()
                     with open(path, "rb") as stream:
                         while chunk := stream.read(4 * 2**20):
+                            self._check_download(job_id)
                             digest.update(chunk)
                     if digest.hexdigest() != item["sha256"]:
                         raise ValueError("Downloaded file SHA256 does not match Hugging Face")
+            self._check_download(job_id, final=True)
             model_format = metadata.get("format", "gguf")
             if model_format == "gguf" and len(files) == 1 and "/" not in candidate["file"]:
                 filename = candidate["file"]
@@ -4843,8 +5061,17 @@ class ModelManager:
             MODELS["hf-" + candidate["id"]] = (alias, container)
             serving = None
             self._job(job_id, status="completed", stage="installed; ready to select", ended_at=now())
+        except DownloadCancelled:
+            self._job(job_id, status="cancelled", stage="cancelled; partial download removed", ended_at=now())
+            shutil.rmtree(os.path.join(self.model_dir, stage_dir), ignore_errors=True)
         except Exception as exc:
-            self._job(job_id, status="failed", stage="failed", ended_at=now(), error=f"{type(exc).__name__}: {str(exc)[:250]}")
+            try:
+                self._check_download(job_id)
+            except DownloadCancelled:
+                self._job(job_id, status="cancelled", stage="cancelled; partial download removed", ended_at=now())
+                shutil.rmtree(os.path.join(self.model_dir, stage_dir), ignore_errors=True)
+            else:
+                self._job(job_id, status="failed", stage="failed", ended_at=now(), error=f"{type(exc).__name__}: {str(exc)[:250]}")
         finally:
             for container_id in (downloader, serving):
                 if container_id:
@@ -8235,7 +8462,7 @@ import urllib.request
 import uuid
 
 from benchmarks import docker_api, docker_stream_text
-from model_catalog import DOWNLOAD_IMAGE, DOWNLOAD_SCRIPT
+from model_catalog import DOWNLOAD_IMAGE, DOWNLOAD_SCRIPT, DownloadCancelled
 
 
 def file(repo, source, destination):
@@ -8346,13 +8573,22 @@ class MediaManager:
             db.execute("""CREATE TABLE IF NOT EXISTS media_jobs (
                 id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL, started_at TEXT NOT NULL,
                 ended_at TEXT, status TEXT NOT NULL, stage TEXT NOT NULL, error TEXT)""")
-            db.execute("UPDATE media_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running')", (utc_now(),))
+            cancelled_on_restart = [row[0] for row in db.execute("SELECT id FROM media_jobs WHERE status='cancel_requested'")]
+            db.execute("UPDATE media_jobs SET status='cancelled',stage='cancelled during restart',ended_at=? WHERE status='cancel_requested'", (utc_now(),))
+            db.execute("UPDATE media_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running','cancel_requested','finalizing')", (utc_now(),))
             db.execute("""CREATE TABLE IF NOT EXISTS media_searches
                 (id TEXT PRIMARY KEY, role TEXT, query TEXT, created_at TEXT, items_json TEXT)""")
             db.execute("""CREATE TABLE IF NOT EXISTS media_owned
                 (candidate_id TEXT PRIMARY KEY, role TEXT NOT NULL, name TEXT NOT NULL,
                  repo TEXT NOT NULL, destination TEXT NOT NULL, sha256 TEXT NOT NULL,
                  size INTEGER NOT NULL, installed_at TEXT NOT NULL)""")
+        for ident in cancelled_on_restart:
+            for number in range(1, 20):
+                try:
+                    docker_api("DELETE", f"/containers/local-ai-media-download-{ident[:12]}-{number}?force=1")
+                except Exception:
+                    pass
+            shutil.rmtree(os.path.join(self.path, ".media_downloads", ident), ignore_errors=True)
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=20)
@@ -8473,6 +8709,40 @@ class MediaManager:
             columns = ", ".join(f"{key}=?" for key in values)
             db.execute(f"UPDATE media_jobs SET {columns} WHERE id=?", (*values.values(), job_id))
 
+    def cancel_install(self, job_id):
+        with self.lock:
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT status FROM media_jobs WHERE id=?", (job_id,)).fetchone()
+                if not row or row["status"] not in ("queued", "running", "cancel_requested"):
+                    raise ValueError("Download is finished or cannot be cancelled during finalization")
+                pending = next((item for item in self.pending_installs if item[0] == job_id), None)
+                if pending:
+                    self.pending_installs.remove(pending)
+                    self.reserved_bytes = max(0, self.reserved_bytes - pending[2])
+                status = "cancelled" if pending else "cancel_requested"
+                db.execute("UPDATE media_jobs SET status=?,stage=?,ended_at=? WHERE id=?",
+                           (status, "cancelled before starting" if pending else "cancellation requested",
+                            utc_now() if pending else None, job_id))
+        if status == "cancel_requested":
+            for number in range(1, 20):
+                try:
+                    docker_api("DELETE", f"/containers/local-ai-media-download-{job_id[:12]}-{number}?force=1")
+                except RuntimeError:
+                    pass
+        return status
+
+    def _check_download(self, job_id, final=False):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status FROM media_jobs WHERE id=?", (job_id,)).fetchone()
+            if not row or row["status"] in ("cancel_requested", "cancelled"):
+                raise DownloadCancelled()
+            if final:
+                if row["status"] != "running":
+                    raise DownloadCancelled()
+                db.execute("UPDATE media_jobs SET status='finalizing',stage='finishing installation' WHERE id=?", (job_id,))
+
     def _repo(self, repo):
         cached = self.cache.get(repo)
         if cached and time.monotonic() - cached[0] < 1800:
@@ -8548,7 +8818,7 @@ class MediaManager:
             raise ValueError("Unknown media model")
         with self.lock:
             with self.connect() as db:
-                if db.execute("SELECT 1 FROM media_jobs WHERE candidate_id=? AND status IN ('queued','running')",
+                if db.execute("SELECT 1 FROM media_jobs WHERE candidate_id=? AND status IN ('queued','running','cancel_requested','finalizing')",
                               (candidate_id,)).fetchone():
                     raise ValueError("This media model is already queued or downloading")
             if not candidate.get("role") and (not hardware["vram_mib"] or hardware["vram_mib"] < candidate["vram"] * 1024 or hardware["ram_gib"] < candidate["ram"]):
@@ -8587,16 +8857,24 @@ class MediaManager:
             raise ValueError("SHA256 does not match Hugging Face: " + item["destination"])
 
     def _install(self, job_id, files, reserve=0):
+        created = []
+        stages = []
+        owned_id = None
         try:
-            self._job(job_id, status="running", stage="checking existing files")
+            with self.connect() as db:
+                started = db.execute("UPDATE media_jobs SET status='running',stage='checking existing files' WHERE id=? AND status='queued'", (job_id,)).rowcount
+            if not started:
+                raise DownloadCancelled()
             for number, item in enumerate(files, 1):
+                self._check_download(job_id)
                 destination = self._destination(item)
                 if os.path.exists(destination):
                     self._verify(destination, item)
                     continue
                 repo_folder = item["repo"].replace("/", "--")
-                staged_root = ".media_downloads/" + repo_folder
+                staged_root = ".media_downloads/" + job_id + "/" + repo_folder
                 stage = os.path.join(self.path, staged_root, item["source"])
+                stages.append(stage)
                 self._job(job_id, stage=f"downloading {number}/{len(files)}: {os.path.basename(destination)}")
                 name = "local-ai-media-download-" + job_id[:12] + "-" + str(number)
                 source_url = ("https://huggingface.co/" + urllib.parse.quote(item["repo"], safe="/") +
@@ -8608,8 +8886,10 @@ class MediaManager:
                 container = None
                 try:
                     container = docker_api("POST", "/containers/create?name=" + name, config)["Id"]
+                    self._check_download(job_id)
                     docker_api("POST", f"/containers/{container}/start")
                     for _ in range(1440):
+                        self._check_download(job_id)
                         state = docker_api("GET", f"/containers/{container}/json")["State"]
                         if not state.get("Running"):
                             if state.get("ExitCode") != 0:
@@ -8621,27 +8901,58 @@ class MediaManager:
                         raise TimeoutError("Download exceeded two hours")
                 finally:
                     if container:
-                        docker_api("DELETE", f"/containers/{container}?force=1")
+                        try:
+                            docker_api("DELETE", f"/containers/{container}?force=1")
+                        except RuntimeError:
+                            pass
                 self._job(job_id, stage=f"verifying {number}/{len(files)}: {os.path.basename(destination)}")
+                self._check_download(job_id)
                 self._verify(stage, item)
                 os.makedirs(os.path.dirname(destination), exist_ok=True)
                 destination = self._destination(item)
                 if os.path.exists(destination):
                     self._verify(destination, item)
                 else:
+                    self._check_download(job_id)
                     os.replace(stage, destination)
+                    created.append(destination)
                     if number == 1:
                         with self.connect() as db:
                             candidate_id = db.execute("SELECT candidate_id FROM media_jobs WHERE id=?", (job_id,)).fetchone()[0]
+                            owned_id = candidate_id
                             candidate = MEDIA_BY_ID.get(candidate_id) or self.searched_candidate(candidate_id)
                             db.execute("INSERT OR REPLACE INTO media_owned VALUES(?,?,?,?,?,?,?,?)",
                                        (candidate_id, (candidate or {}).get("role", (candidate or {}).get("kind", "")).lower(),
                                         (candidate or {}).get("name", os.path.basename(item["destination"])),
                                         item["repo"], item["destination"], item["sha256"], item["size"], utc_now()))
+            self._check_download(job_id, final=True)
             self._job(job_id, status="completed", stage="installed; select its workflow in ComfyUI", ended_at=utc_now())
+        except DownloadCancelled:
+            for destination in created:
+                os.unlink(destination)
+            if owned_id:
+                with self.connect() as db:
+                    db.execute("DELETE FROM media_owned WHERE candidate_id=?", (owned_id,))
+            self._job(job_id, status="cancelled", stage="cancelled; partial download removed", ended_at=utc_now())
         except Exception as exc:
-            self._job(job_id, status="failed", stage="failed", ended_at=utc_now(), error=f"{type(exc).__name__}: {str(exc)[:300]}")
+            try:
+                self._check_download(job_id)
+            except DownloadCancelled:
+                for destination in created:
+                    os.unlink(destination)
+                if owned_id:
+                    with self.connect() as db:
+                        db.execute("DELETE FROM media_owned WHERE candidate_id=?", (owned_id,))
+                self._job(job_id, status="cancelled", stage="cancelled; partial download removed", ended_at=utc_now())
+            else:
+                self._job(job_id, status="failed", stage="failed", ended_at=utc_now(), error=f"{type(exc).__name__}: {str(exc)[:300]}")
         finally:
+            for stage in stages:
+                try:
+                    os.unlink(stage)
+                except FileNotFoundError:
+                    pass
+            shutil.rmtree(os.path.join(self.path, ".media_downloads", job_id), ignore_errors=True)
             with self.lock:
                 self.reserved_bytes = max(0, self.reserved_bytes - reserve)
                 if self.pending_installs:
@@ -8671,6 +8982,10 @@ ROLES = ("image", "inpainting", "video")
 VIDEO_BASE = ("wan", "ltx", "hunyuan", "mochi", "cogvideo", "video")
 INPAINT_NAME = re.compile(r"in[\s_-]?paint", re.I)
 USER_AGENT = "ai-model-switcher/1"
+
+
+class DownloadCancelled(Exception):
+    pass
 
 
 def now():
@@ -8756,7 +9071,14 @@ class CivitaiCatalog:
             db.execute("""CREATE TABLE IF NOT EXISTS civitai_jobs
                 (id TEXT PRIMARY KEY, candidate_id TEXT, role TEXT, status TEXT, stage TEXT,
                  started_at TEXT, ended_at TEXT, error TEXT)""")
-            db.execute("UPDATE civitai_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running')", (now(),))
+            cancelled_on_restart = [row[0] for row in db.execute(
+                "SELECT id FROM civitai_jobs WHERE status='cancel_requested'")]
+            db.execute("UPDATE civitai_jobs SET status='cancelled',stage='cancelled during restart',ended_at=? "
+                       "WHERE status='cancel_requested'", (now(),))
+            db.execute("UPDATE civitai_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running','cancel_requested','finalizing')", (now(),))
+        for ident in cancelled_on_restart:
+            for stage in self.model_dir.rglob("*." + ident + ".part"):
+                stage.unlink(missing_ok=True)
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=20)
@@ -8820,6 +9142,33 @@ class CivitaiCatalog:
         with self.connect() as db:
             return [dict(row) for row in db.execute("SELECT * FROM civitai_jobs ORDER BY rowid DESC LIMIT 20")]
 
+    def cancel_install(self, job_id):
+        with self.lock:
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT status FROM civitai_jobs WHERE id=?", (job_id,)).fetchone()
+                if not row or row["status"] not in ("queued", "running", "cancel_requested"):
+                    raise ValueError("Download is finished or cannot be cancelled during finalization")
+                pending = next((entry for entry in self.pending if entry[0] == job_id), None)
+                if pending:
+                    self.pending.remove(pending)
+                status = "cancelled" if pending else "cancel_requested"
+                db.execute("UPDATE civitai_jobs SET status=?,stage=?,ended_at=? WHERE id=?",
+                           (status, "cancelled before starting" if pending else "cancellation requested",
+                            now() if pending else None, job_id))
+        return status
+
+    def _check_download(self, job_id, final=False):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status FROM civitai_jobs WHERE id=?", (job_id,)).fetchone()
+            if not row or row["status"] in ("cancel_requested", "cancelled"):
+                raise DownloadCancelled()
+            if final:
+                if row["status"] != "running":
+                    raise DownloadCancelled()
+                db.execute("UPDATE civitai_jobs SET status='finalizing',stage='publishing verified model' WHERE id=?", (job_id,))
+
     def candidate(self, ident):
         with self.connect() as db:
             rows = db.execute("SELECT items_json FROM civitai_searches ORDER BY rowid DESC LIMIT 20").fetchall()
@@ -8862,8 +9211,12 @@ class CivitaiCatalog:
     def _install(self, job_id, item):
         stage = None
         try:
-            self._job(job_id, status="running", stage="rechecking Civitai version")
+            with self.connect() as db:
+                started = db.execute("UPDATE civitai_jobs SET status='running',stage='rechecking Civitai version' WHERE id=? AND status='queued'", (job_id,)).rowcount
+            if not started:
+                raise DownloadCancelled()
             version = self._request("https://civitai.com/api/v1/model-versions/" + str(item["version_id"]))
+            self._check_download(job_id)
             match = next((row for row in version.get("files", []) if row.get("id") == item["file_id"]), None)
             if not match or (match.get("hashes") or {}).get("SHA256", "").lower() != item["sha256"] or match.get("name") != item["file"]:
                 raise ValueError("Civitai file changed; search again")
@@ -8883,19 +9236,24 @@ class CivitaiCatalog:
             digest = hashlib.sha256()
             with opener.open(urllib.request.Request(item["download_url"], headers=headers), timeout=90) as response, stage.open("wb") as output:
                 while chunk := response.read(4 * 2**20):
+                    self._check_download(job_id)
                     output.write(chunk)
                     digest.update(chunk)
+            self._check_download(job_id)
             self._job(job_id, stage="verifying SHA256")
             if digest.hexdigest() != item["sha256"]:
                 raise ValueError("Downloaded SHA256 does not match Civitai metadata")
             if abs(stage.stat().st_size - item["size_kb"] * 1024) > max(1024 * 1024, item["size_kb"] * 1024 * 0.01):
                 raise ValueError("Downloaded file size does not match Civitai metadata")
+            self._check_download(job_id, final=True)
             os.replace(stage, destination)
             with self.connect() as db:
                 db.execute("INSERT INTO civitai_models VALUES(?,?,?,?,?,?,?,?,?,?)",
                            (item["id"], item["role"], item["name"], item["source_url"], item["destination"],
                             item["sha256"], item["size_kb"], now(), item["base_model"], int(item["profile_ready"])))
             self._job(job_id, status="completed", stage="installed in ComfyUI", ended_at=now())
+        except DownloadCancelled:
+            self._job(job_id, status="cancelled", stage="cancelled; partial download removed", ended_at=now())
         except Exception as exc:
             self._job(job_id, status="failed", stage="failed", error=f"{type(exc).__name__}: {str(exc)[:250]}", ended_at=now())
         finally:
@@ -8960,9 +9318,16 @@ class JobStore:
                 result_name TEXT, result_type TEXT, result_json TEXT, error TEXT,
                 backend_ref TEXT)""")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_pending ON jobs(status,kind,created_at)")
+            cancelled_on_restart = [row[0] for row in db.execute(
+                "SELECT id FROM jobs WHERE status='cancel_requested'")]
             # A single worker process owns this database. On restart, resume unfinished work.
             db.execute("UPDATE jobs SET status='queued', stage='resuming after worker restart', "
                        "updated_at=? WHERE status='running'", (utc_now(),))
+            db.execute("UPDATE jobs SET status='cancelled', stage='cancelled during worker restart', "
+                       "completed_at=?, updated_at=? WHERE status='cancel_requested'", (utc_now(), utc_now()))
+        for ident in cancelled_on_restart:
+            (self.artifact_dir / (ident + ".input")).unlink(missing_ok=True)
+            (self.artifact_dir / (ident + ".result")).unlink(missing_ok=True)
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=30)
@@ -9018,6 +9383,38 @@ class JobStore:
         value["result"] = json.loads(value.pop("result_json")) if value.get("result_json") else None
         return value
 
+    def active(self):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT id,kind,status,stage,created_at,started_at,backend_ref FROM jobs "
+                "WHERE status IN ('queued','running','cancel_requested') ORDER BY rowid")]
+
+    def cancel(self, ident):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status,backend_ref FROM jobs WHERE id=?", (ident,)).fetchone()
+            if not row or row["status"] not in ("queued", "running", "cancel_requested"):
+                return None
+            status = "cancelled" if row["status"] == "queued" else "cancel_requested"
+            db.execute("UPDATE jobs SET status=?,stage=?,updated_at=?,completed_at=? WHERE id=?",
+                       (status, "cancelled before starting" if status == "cancelled" else "cancellation requested",
+                        utc_now(), utc_now() if status == "cancelled" else None, ident))
+        if status == "cancelled":
+            (self.artifact_dir / (ident + ".input")).unlink(missing_ok=True)
+        return {"status": status, "backend_ref": row["backend_ref"]}
+
+    def cancel_requested(self, ident):
+        with self.connect() as db:
+            row = db.execute("SELECT status FROM jobs WHERE id=?", (ident,)).fetchone()
+        return bool(row and row["status"] in ("cancel_requested", "cancelled"))
+
+    def mark_cancelled(self, ident):
+        with self.connect() as db:
+            db.execute("UPDATE jobs SET status='cancelled',stage='cancelled',completed_at=?,updated_at=? "
+                       "WHERE id=? AND status IN ('running','cancel_requested')", (utc_now(), utc_now(), ident))
+        (self.artifact_dir / (ident + ".input")).unlink(missing_ok=True)
+        (self.artifact_dir / (ident + ".result")).unlink(missing_ok=True)
+
     def claim(self, kinds):
         if not kinds or not set(kinds) <= KINDS:
             raise ValueError("Invalid job kinds")
@@ -9041,18 +9438,35 @@ class JobStore:
             db.execute(f"UPDATE jobs SET {columns} WHERE id=?", (*values.values(), ident))
 
     def complete(self, ident, result=None, artifact=None, content_type=None):
+        if self.cancel_requested(ident):
+            self.mark_cancelled(ident)
+            return
         name = ident + ".result" if artifact is not None else None
         if name:
             (self.artifact_dir / name).unlink(missing_ok=True)
             self._save_file(name, artifact)
-        self.update(ident, status="completed", stage="ready", completed_at=utc_now(),
-                    result_name=name, result_type=content_type,
-                    result_json=json.dumps(result) if result is not None else None)
+        with self.connect() as db:
+            changed = db.execute("UPDATE jobs SET status='completed',stage='ready',completed_at=?,updated_at=?,"
+                                 "result_name=?,result_type=?,result_json=? WHERE id=? AND status IN ('running','queued')",
+                                 (utc_now(), utc_now(), name, content_type,
+                                  json.dumps(result) if result is not None else None, ident)).rowcount
+        if not changed:
+            if name:
+                (self.artifact_dir / name).unlink(missing_ok=True)
+            self.mark_cancelled(ident)
         input_name = ident + ".input"
         (self.artifact_dir / input_name).unlink(missing_ok=True)
 
     def fail(self, ident, reason):
-        self.update(ident, status="failed", stage="failed", completed_at=utc_now(), error=str(reason)[:500])
+        if self.cancel_requested(ident):
+            self.mark_cancelled(ident)
+            return
+        with self.connect() as db:
+            changed = db.execute("UPDATE jobs SET status='failed',stage='failed',completed_at=?,updated_at=?,error=? "
+                                 "WHERE id=? AND status='running'",
+                                 (utc_now(), utc_now(), str(reason)[:500], ident)).rowcount
+        if not changed:
+            self.mark_cancelled(ident)
         (self.artifact_dir / (ident + ".input")).unlink(missing_ok=True)
 
     def artifact(self, job):
@@ -9085,7 +9499,7 @@ class PrivateJobStore:
     def _purge(self):
         cutoff = time.monotonic() - self.ttl_seconds
         for ident, row in list(self.jobs.items()):
-            if row["status"] in ("completed", "failed") and row["finished_mono"] < cutoff:
+            if row["status"] in ("completed", "failed", "cancelled") and row["finished_mono"] < cutoff:
                 del self.jobs[ident]
 
     def submit(self, owner, kind, request, payload=b""):
@@ -9113,6 +9527,37 @@ class PrivateJobStore:
                 return None
             return dict(row)
 
+    def active(self):
+        with self.lock:
+            self._purge()
+            return [{key: row[key] for key in ("id", "kind", "status", "stage", "created_at", "started_at", "backend_ref")}
+                    for row in self.jobs.values() if row["status"] in ("queued", "running", "cancel_requested")]
+
+    def cancel(self, ident):
+        with self.lock:
+            row = self.jobs.get(ident)
+            if row is None or row["status"] not in ("queued", "running", "cancel_requested"):
+                return None
+            row["status"] = "cancelled" if row["status"] == "queued" else "cancel_requested"
+            row["stage"] = "cancelled before starting" if row["status"] == "cancelled" else "cancellation requested"
+            row["updated_at"] = utc_now()
+            if row["status"] == "cancelled":
+                row.update(request={}, payload=b"", completed_at=utc_now(), finished_mono=time.monotonic())
+            return {"status": row["status"], "backend_ref": row["backend_ref"]}
+
+    def cancel_requested(self, ident):
+        with self.lock:
+            row = self.jobs.get(ident)
+            return bool(row and row["status"] in ("cancel_requested", "cancelled"))
+
+    def mark_cancelled(self, ident):
+        with self.lock:
+            row = self.jobs.get(ident)
+            if row is not None:
+                row.update(status="cancelled", stage="cancelled", completed_at=utc_now(),
+                           updated_at=utc_now(), request={}, payload=b"", result=None,
+                           artifact_data=None, finished_mono=time.monotonic())
+
     def claim(self, kinds):
         with self.lock:
             self._purge()
@@ -9136,6 +9581,9 @@ class PrivateJobStore:
     def complete(self, ident, result=None, artifact=None, content_type=None):
         with self.lock:
             row = self.jobs[ident]
+            if row["status"] in ("cancel_requested", "cancelled"):
+                self.mark_cancelled(ident)
+                return
             row.update(status="completed", stage="ready", completed_at=utc_now(),
                        updated_at=utc_now(), request={}, payload=b"", result=result,
                        artifact_data=artifact, result_name=ident + ".result" if artifact is not None else None,
@@ -9144,6 +9592,9 @@ class PrivateJobStore:
     def fail(self, ident, reason):
         with self.lock:
             row = self.jobs[ident]
+            if row["status"] in ("cancel_requested", "cancelled"):
+                self.mark_cancelled(ident)
+                return
             row.update(status="failed", stage="failed", completed_at=utc_now(), updated_at=utc_now(),
                        request={}, payload=b"", error=str(reason)[:500], finished_mono=time.monotonic())
 
@@ -9293,6 +9744,16 @@ def comfy_request(path, body=None, timeout=30):
                                      headers={"Content-Type": "application/json"} if data else {})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.load(response)
+
+
+class JobCancelled(Exception):
+    """A worker noticed a cancellation request at a safe checkpoint."""
+
+
+def check_cancelled(job):
+    callback = job.get("_cancel_check")
+    if callback and callback():
+        raise JobCancelled("Task cancelled")
 
 
 def sdxl_workflow(prompt, checkpoint, width, height, steps):
@@ -9455,14 +9916,21 @@ def video(job, update):
 
 def render_workflow(job, workflow, update, output_node="10", output_extension=None,
                     timeout=900, size_limit=32 * 1024 * 1024, private_key=None):
+    check_cancelled(job)
     reply = comfy_request("/prompt", {"prompt": workflow, "client_id": job["id"]})
     ref = reply.get("prompt_id")
     if not ref:
         raise RuntimeError("ComfyUI rejected the workflow")
     update(job["id"], backend_ref=ref, stage="rendering in ComfyUI")
     deadline = time.monotonic() + timeout
+    cancelled = False
     try:
         while time.monotonic() < deadline:
+            try:
+                check_cancelled(job)
+            except JobCancelled:
+                cancelled = True
+                raise
             history = comfy_request("/history/" + ref).get(ref)
             if history:
                 if history.get("status", {}).get("status_str") == "error":
@@ -9492,10 +9960,20 @@ def render_workflow(job, workflow, update, output_node="10", output_extension=No
             time.sleep(3)
         raise TimeoutError("ComfyUI job timed out")
     finally:
-        if private_key:
+        if private_key or cancelled:
+            base = os.environ.get("COMFY_INTERNAL_URL", "http://comfyui:8188")
+            if cancelled:
+                for endpoint, body in (("/queue", {"delete": [ref]}),
+                                       ("/interrupt", {"prompt_id": ref})):
+                    try:
+                        request = urllib.request.Request(base + endpoint, data=json.dumps(body).encode(),
+                                                         headers={"Content-Type": "application/json"})
+                        with urllib.request.urlopen(request, timeout=10):
+                            pass
+                    except Exception:
+                        pass
             try:
-                request = urllib.request.Request(os.environ.get("COMFY_INTERNAL_URL", "http://comfyui:8188")
-                                                 + "/history", data=json.dumps({"delete": [ref]}).encode(),
+                request = urllib.request.Request(base + "/history", data=json.dumps({"delete": [ref]}).encode(),
                                                  headers={"Content-Type": "application/json"})
                 with urllib.request.urlopen(request, timeout=10):
                     pass
@@ -9563,7 +10041,9 @@ def worker(kinds):
             time.sleep(1)
             continue
         leased = False
+        job["_cancel_check"] = lambda ident=job["id"], owner=store: owner.cancel_requested(ident)
         try:
+            workers.check_cancelled(job)
             payload = store.input(job)
             kind = job["kind"]
             if kind == "pdf":
@@ -9583,12 +10063,15 @@ def worker(kinds):
                 if kind == "image_edit":
                     store.update(job["id"], stage="locating object and building mask")
                     prepared = workers.prepare_image_edit(job, payload, store.update)
+                workers.check_cancelled(job)
                 store.update(job["id"], stage="waiting for GPU")
                 controller("acquire", job["id"])
                 leased = True
+                workers.check_cancelled(job)
                 store.update(job["id"], stage="loading ComfyUI")
                 ready_by = time.monotonic() + 300
                 while True:
+                    workers.check_cancelled(job)
                     try:
                         workers.comfy_request("/system_stats", timeout=5)
                         break
@@ -9614,6 +10097,8 @@ def worker(kinds):
                             raise TimeoutError("Previous language model did not become ready within five minutes")
                         time.sleep(5)
                 store.complete(job["id"], result, artifact, mime)
+        except workers.JobCancelled:
+            store.mark_cancelled(job["id"])
         except Exception as exc:
             store.fail(job["id"], str(exc))
         finally:
@@ -9647,6 +10132,38 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         owner = self.identity()
         if owner is None:
+            return
+        if self.path == "/internal/jobs/cancel":
+            if owner != "switcher-controller":
+                self.reply(403, {"error": {"message": "Controller only"}})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 1 <= length <= 256:
+                    raise ValueError("Invalid cancellation request")
+                ident = json.loads(self.rfile.read(length))["id"]
+                job = PRIVATE_STORE.get(ident) or STORE.get(ident)
+                if not job:
+                    self.reply(404, {"error": {"message": "Job not found"}})
+                    return
+                state = (PRIVATE_STORE if "artifact_data" in job else STORE).cancel(ident)
+                if state is None:
+                    self.reply(409, {"error": {"message": "Job already finished"}})
+                    return
+                if state["backend_ref"]:
+                    for endpoint, body in (("/queue", {"delete": [state["backend_ref"]]}),
+                                           ("/interrupt", {"prompt_id": state["backend_ref"]})):
+                        try:
+                            request = urllib.request.Request(os.environ.get("COMFY_INTERNAL_URL", "http://comfyui:8188")
+                                                             + endpoint, data=json.dumps(body).encode(),
+                                                             headers={"Content-Type": "application/json"})
+                            with urllib.request.urlopen(request, timeout=5):
+                                pass
+                        except Exception:
+                            pass
+                self.reply(200, {"id": ident, "status": state["status"]})
+            except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+                self.reply(400, {"error": {"message": "Invalid cancellation request"}})
             return
         kind = ROUTES.get(self.path)
         if not kind:
@@ -9775,6 +10292,14 @@ class Handler(BaseHTTPRequestHandler):
         if owner is None:
             return
         path = self.path.split("?", 1)[0]
+        if path == "/internal/jobs/active":
+            if owner != "switcher-controller":
+                self.reply(403, {"error": {"message": "Controller only"}})
+                return
+            rows = [dict(row, private=False) for row in STORE.active()]
+            rows.extend(dict(row, private=True) for row in PRIVATE_STORE.active())
+            self.reply(200, {"jobs": rows})
+            return
         if path == "/v1/jobs":
             self.reply(200, {"data": [self.public(job) for job in STORE.list(owner)]})
             return
@@ -10060,8 +10585,30 @@ def _comparison(esc, title, choices, details, selected, role, prefer_ablit=False
             '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div></details>')
 
 
+def live_queue_card(items, csrf, error=None):
+    esc = lambda value: html.escape(str(value), quote=True)
+    rows = ''.join('<tr><td>' + esc(item['created_at']) + '</td><td>' + esc(item['source']) + '</td>'
+                   '<td>' + esc(item['name']) + '</td><td>' + esc(item['status']) + '</td><td>'
+                   + esc(item['stage']) + '</td><td>' + esc(item.get('position') or '—') + '</td><td>'
+                   + (f'<form method="post" action="/profiles/cancel"><input type="hidden" name="token" value="{esc(csrf)}">'
+                      f'<input type="hidden" name="source" value="{esc(item["source"])}">'
+                      f'<input type="hidden" name="id" value="{esc(item["id"])}">'
+                      '<button type="submit">Cancel</button></form>'
+                      if item['status'] in ('queued', 'running') else 'Cancellation requested'
+                      if item['status'] == 'cancel_requested' else 'Finishing') + '</td></tr>' for item in items)
+    return ('<section class="card live-queue" data-live-queue data-csrf="' + esc(csrf) + '">'
+            '<h2>Running and queued jobs</h2><p>Task jobs and model downloads appear here while active. '
+            'Cancel removes queued work immediately; running work stops at its next safe point and partial downloads are removed. '
+            'A finalizing installation has already published its verified files and cannot be cancelled.</p>'
+            '<p data-queue-error role="status">' + esc(error or '') + '</p>'
+            '<div class="table-wrap"><table><thead><tr><th>Submitted UTC</th><th>Source</th><th>Job</th>'
+            '<th>Status</th><th>Stage</th><th>Queue</th><th>Action</th></tr></thead>'
+            '<tbody data-queue-rows>' + (rows or '<tr><td colspan="7">No jobs are running or queued.</td></tr>')
+            + '</tbody></table></div></section>')
+
+
 def page(rows, active, hardware, csrf, jobs=(), model_info=None,
-         planner_installed=False, planner_state="not created"):
+         planner_installed=False, planner_state="not created", live_jobs=(), queue_error=None):
     esc = lambda value: html.escape(str(value), quote=True)
     model_info = model_info or {}
     selected_id = next((row["id"] for row in rows if active and row["id"] == active.get("id")),
@@ -10179,7 +10726,7 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
         f'tabindex="{0 if row["id"] == selected_id else -1}" '
         f'data-profile-tab="{esc(row["id"])}">{esc(row["name"])}</button>'
         for row in rows)
-    tab_script = '<script src="/assets/operation_poll.js?v=profiles-3" defer></script>'
+    tab_script = '<script src="/assets/operation_poll.js?v=queue-1" defer></script>'
     tab_style = '''<style>.profile-tab-list{display:flex;gap:.45rem;overflow-x:auto;padding:.25rem 0 .8rem;
       border-bottom:1px solid #3b5558}.profile-tab-list button{flex:0 0 auto;background:#203438;color:#d9e8e4;
       border:1px solid #49636a}.profile-tab-list button[aria-selected="true"]{background:#e9b977;
@@ -10188,7 +10735,7 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
     profile_card = (f'<section class="card profile-tabs-card">{tab_style}'
                     f'<div class="profile-tab-list" role="tablist" aria-label="Task profile">{tabs}</div>'
                     + "".join(cards) + tab_script + '</section>') if rows else ""
-    return shell("Multimodal profiles", body + profile_card + queue)
+    return shell("Multimodal profiles", body + profile_card + live_queue_card(live_jobs, csrf, queue_error) + queue)
 MULTIMODAL_PROFILES
 
 cat > "$INSTALL_DIR/gpu_control/image_edit.py" <<'IMAGE_EDIT_WORKER'

@@ -21,6 +21,10 @@ from hybrid_memory import memory_plan
 from benchmarks import MODELS, docker_api, docker_exec, docker_stream_text
 
 
+class DownloadCancelled(Exception):
+    pass
+
+
 # These are reviewed GGUF files, not arbitrary user-supplied repositories or code.
 # Features describe intended use, not measured performance on this host.
 CATALOG = (
@@ -173,10 +177,21 @@ class ModelManager:
             db.execute("""CREATE TABLE IF NOT EXISTS model_jobs (
                 id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL, started_at TEXT NOT NULL,
                 ended_at TEXT, status TEXT NOT NULL, stage TEXT NOT NULL, error TEXT)""")
-            db.execute("UPDATE model_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running')", (now(),))
+            cancelled_on_restart = [tuple(row) for row in db.execute(
+                "SELECT id,candidate_id FROM model_jobs WHERE status='cancel_requested'")]
+            db.execute("UPDATE model_jobs SET status='cancelled',stage='cancelled during restart',ended_at=? "
+                       "WHERE status='cancel_requested'", (now(),))
+            db.execute("UPDATE model_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running','cancel_requested','finalizing')", (now(),))
             db.execute("""CREATE TABLE IF NOT EXISTS hardware_state (
                 id INTEGER PRIMARY KEY CHECK(id=1), fingerprint TEXT NOT NULL,
                 changed_at TEXT NOT NULL)""")
+        for ident, candidate_id in cancelled_on_restart:
+            if re.fullmatch(r"[a-z0-9-]{2,64}", candidate_id):
+                shutil.rmtree(os.path.join(self.model_dir, ".catalog_downloads", candidate_id), ignore_errors=True)
+            try:
+                docker_api("DELETE", "/containers/local-ai-hf-download-" + ident[:12] + "?force=1")
+            except Exception:
+                pass
         for item in self.installed():
             MODELS["hf-" + item["candidate_id"]] = (item["alias"], item["container"])
 
@@ -382,6 +397,39 @@ class ModelManager:
             columns = ", ".join(f"{key}=?" for key in values)
             db.execute(f"UPDATE model_jobs SET {columns} WHERE id=?", (*values.values(), job_id))
 
+    def cancel_install(self, job_id):
+        with self.lock:
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT status FROM model_jobs WHERE id=?", (job_id,)).fetchone()
+                if not row or row["status"] not in ("queued", "running", "cancel_requested"):
+                    raise ValueError("Download is finished or cannot be cancelled during finalization")
+                pending = next((item for item in self.pending_installs if item[0] == job_id), None)
+                if pending:
+                    self.pending_installs.remove(pending)
+                    self.reserved_bytes = max(0, self.reserved_bytes - int(pending[2]["size"] * 1.2))
+                status = "cancelled" if pending else "cancel_requested"
+                db.execute("UPDATE model_jobs SET status=?,stage=?,ended_at=? WHERE id=?",
+                           (status, "cancelled before starting" if pending else "cancellation requested",
+                            now() if pending else None, job_id))
+        if status == "cancel_requested":
+            try:
+                docker_api("DELETE", "/containers/local-ai-hf-download-" + job_id[:12] + "?force=1")
+            except RuntimeError:
+                pass
+        return status
+
+    def _check_download(self, job_id, final=False):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status FROM model_jobs WHERE id=?", (job_id,)).fetchone()
+            if not row or row["status"] in ("cancel_requested", "cancelled"):
+                raise DownloadCancelled()
+            if final:
+                if row["status"] != "running":
+                    raise DownloadCancelled()
+                db.execute("UPDATE model_jobs SET status='finalizing',stage='publishing verified model' WHERE id=?", (job_id,))
+
     def _probe_hardware(self):
         info = docker_api("GET", "/info")
         ram = info["MemTotal"]
@@ -572,7 +620,7 @@ class ModelManager:
             if any(item["candidate_id"] == candidate_id for item in installed):
                 raise ValueError("Model already installed")
             with self.connect() as db:
-                if db.execute("SELECT 1 FROM model_jobs WHERE candidate_id=? AND status IN ('queued','running')",
+                if db.execute("SELECT 1 FROM model_jobs WHERE candidate_id=? AND status IN ('queued','running','cancel_requested','finalizing')",
                               (candidate_id,)).fetchone():
                     raise ValueError("This model is already queued or downloading")
             metadata = self._metadata(candidate)
@@ -725,10 +773,14 @@ class ModelManager:
     def _install(self, job_id, candidate, metadata, context_tokens, runtime="gpu", hardware=None, plan=None):
         downloader = None
         serving = None
+        stage_dir = ".catalog_downloads/" + candidate["id"]
         try:
-            self._job(job_id, status="running", stage="downloading")
+            with self.connect() as db:
+                started = db.execute("UPDATE model_jobs SET status='running',stage='downloading' WHERE id=? AND status='queued'", (job_id,)).rowcount
+            if not started:
+                raise DownloadCancelled()
             name = "local-ai-hf-download-" + job_id[:12]
-            stage_dir = ".catalog_downloads/" + candidate["id"]
+            self._check_download(job_id)
             files = metadata.get("files") or [{"path": candidate["file"], "size": metadata["size"], "sha256": metadata["sha256"]}]
             if not files or any(not SAFE_PATH.fullmatch(item["path"]) or ".." in item["path"].split("/") for item in files):
                 raise ValueError("Unsafe model file set")
@@ -738,8 +790,10 @@ class ModelManager:
                       "/models/" + stage_dir, json.dumps(files)],
                       "HostConfig": {"Binds": [self.host_dir + ":/models"], "NetworkMode": "bridge", "Memory": 512 * 2**20}}
             downloader = docker_api("POST", "/containers/create?name=" + name, config)["Id"]
+            self._check_download(job_id)
             docker_api("POST", f"/containers/{downloader}/start")
             for tick in range(4320):
+                self._check_download(job_id)
                 state = docker_api("GET", f"/containers/{downloader}/json")["State"]
                 if not state.get("Running"):
                     if state.get("ExitCode") != 0:
@@ -758,6 +812,7 @@ class ModelManager:
                 raise TimeoutError("Download exceeded six hours")
             self._job(job_id, stage="verifying downloaded files")
             for item in files:
+                self._check_download(job_id)
                 path = os.path.join(self.model_dir, stage_dir, item["path"])
                 if os.path.islink(path) or os.path.getsize(path) != item["size"]:
                     raise ValueError("Downloaded file size does not match Hugging Face")
@@ -765,9 +820,11 @@ class ModelManager:
                     digest = hashlib.sha256()
                     with open(path, "rb") as stream:
                         while chunk := stream.read(4 * 2**20):
+                            self._check_download(job_id)
                             digest.update(chunk)
                     if digest.hexdigest() != item["sha256"]:
                         raise ValueError("Downloaded file SHA256 does not match Hugging Face")
+            self._check_download(job_id, final=True)
             model_format = metadata.get("format", "gguf")
             if model_format == "gguf" and len(files) == 1 and "/" not in candidate["file"]:
                 filename = candidate["file"]
@@ -800,8 +857,17 @@ class ModelManager:
             MODELS["hf-" + candidate["id"]] = (alias, container)
             serving = None
             self._job(job_id, status="completed", stage="installed; ready to select", ended_at=now())
+        except DownloadCancelled:
+            self._job(job_id, status="cancelled", stage="cancelled; partial download removed", ended_at=now())
+            shutil.rmtree(os.path.join(self.model_dir, stage_dir), ignore_errors=True)
         except Exception as exc:
-            self._job(job_id, status="failed", stage="failed", ended_at=now(), error=f"{type(exc).__name__}: {str(exc)[:250]}")
+            try:
+                self._check_download(job_id)
+            except DownloadCancelled:
+                self._job(job_id, status="cancelled", stage="cancelled; partial download removed", ended_at=now())
+                shutil.rmtree(os.path.join(self.model_dir, stage_dir), ignore_errors=True)
+            else:
+                self._job(job_id, status="failed", stage="failed", ended_at=now(), error=f"{type(exc).__name__}: {str(exc)[:250]}")
         finally:
             for container_id in (downloader, serving):
                 if container_id:

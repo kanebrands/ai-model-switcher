@@ -14,7 +14,7 @@ import urllib.request
 import uuid
 
 from benchmarks import docker_api, docker_stream_text
-from model_catalog import DOWNLOAD_IMAGE, DOWNLOAD_SCRIPT
+from model_catalog import DOWNLOAD_IMAGE, DOWNLOAD_SCRIPT, DownloadCancelled
 
 
 def file(repo, source, destination):
@@ -125,13 +125,22 @@ class MediaManager:
             db.execute("""CREATE TABLE IF NOT EXISTS media_jobs (
                 id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL, started_at TEXT NOT NULL,
                 ended_at TEXT, status TEXT NOT NULL, stage TEXT NOT NULL, error TEXT)""")
-            db.execute("UPDATE media_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running')", (utc_now(),))
+            cancelled_on_restart = [row[0] for row in db.execute("SELECT id FROM media_jobs WHERE status='cancel_requested'")]
+            db.execute("UPDATE media_jobs SET status='cancelled',stage='cancelled during restart',ended_at=? WHERE status='cancel_requested'", (utc_now(),))
+            db.execute("UPDATE media_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running','cancel_requested','finalizing')", (utc_now(),))
             db.execute("""CREATE TABLE IF NOT EXISTS media_searches
                 (id TEXT PRIMARY KEY, role TEXT, query TEXT, created_at TEXT, items_json TEXT)""")
             db.execute("""CREATE TABLE IF NOT EXISTS media_owned
                 (candidate_id TEXT PRIMARY KEY, role TEXT NOT NULL, name TEXT NOT NULL,
                  repo TEXT NOT NULL, destination TEXT NOT NULL, sha256 TEXT NOT NULL,
                  size INTEGER NOT NULL, installed_at TEXT NOT NULL)""")
+        for ident in cancelled_on_restart:
+            for number in range(1, 20):
+                try:
+                    docker_api("DELETE", f"/containers/local-ai-media-download-{ident[:12]}-{number}?force=1")
+                except Exception:
+                    pass
+            shutil.rmtree(os.path.join(self.path, ".media_downloads", ident), ignore_errors=True)
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=20)
@@ -252,6 +261,40 @@ class MediaManager:
             columns = ", ".join(f"{key}=?" for key in values)
             db.execute(f"UPDATE media_jobs SET {columns} WHERE id=?", (*values.values(), job_id))
 
+    def cancel_install(self, job_id):
+        with self.lock:
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT status FROM media_jobs WHERE id=?", (job_id,)).fetchone()
+                if not row or row["status"] not in ("queued", "running", "cancel_requested"):
+                    raise ValueError("Download is finished or cannot be cancelled during finalization")
+                pending = next((item for item in self.pending_installs if item[0] == job_id), None)
+                if pending:
+                    self.pending_installs.remove(pending)
+                    self.reserved_bytes = max(0, self.reserved_bytes - pending[2])
+                status = "cancelled" if pending else "cancel_requested"
+                db.execute("UPDATE media_jobs SET status=?,stage=?,ended_at=? WHERE id=?",
+                           (status, "cancelled before starting" if pending else "cancellation requested",
+                            utc_now() if pending else None, job_id))
+        if status == "cancel_requested":
+            for number in range(1, 20):
+                try:
+                    docker_api("DELETE", f"/containers/local-ai-media-download-{job_id[:12]}-{number}?force=1")
+                except RuntimeError:
+                    pass
+        return status
+
+    def _check_download(self, job_id, final=False):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status FROM media_jobs WHERE id=?", (job_id,)).fetchone()
+            if not row or row["status"] in ("cancel_requested", "cancelled"):
+                raise DownloadCancelled()
+            if final:
+                if row["status"] != "running":
+                    raise DownloadCancelled()
+                db.execute("UPDATE media_jobs SET status='finalizing',stage='finishing installation' WHERE id=?", (job_id,))
+
     def _repo(self, repo):
         cached = self.cache.get(repo)
         if cached and time.monotonic() - cached[0] < 1800:
@@ -327,7 +370,7 @@ class MediaManager:
             raise ValueError("Unknown media model")
         with self.lock:
             with self.connect() as db:
-                if db.execute("SELECT 1 FROM media_jobs WHERE candidate_id=? AND status IN ('queued','running')",
+                if db.execute("SELECT 1 FROM media_jobs WHERE candidate_id=? AND status IN ('queued','running','cancel_requested','finalizing')",
                               (candidate_id,)).fetchone():
                     raise ValueError("This media model is already queued or downloading")
             if not candidate.get("role") and (not hardware["vram_mib"] or hardware["vram_mib"] < candidate["vram"] * 1024 or hardware["ram_gib"] < candidate["ram"]):
@@ -366,16 +409,24 @@ class MediaManager:
             raise ValueError("SHA256 does not match Hugging Face: " + item["destination"])
 
     def _install(self, job_id, files, reserve=0):
+        created = []
+        stages = []
+        owned_id = None
         try:
-            self._job(job_id, status="running", stage="checking existing files")
+            with self.connect() as db:
+                started = db.execute("UPDATE media_jobs SET status='running',stage='checking existing files' WHERE id=? AND status='queued'", (job_id,)).rowcount
+            if not started:
+                raise DownloadCancelled()
             for number, item in enumerate(files, 1):
+                self._check_download(job_id)
                 destination = self._destination(item)
                 if os.path.exists(destination):
                     self._verify(destination, item)
                     continue
                 repo_folder = item["repo"].replace("/", "--")
-                staged_root = ".media_downloads/" + repo_folder
+                staged_root = ".media_downloads/" + job_id + "/" + repo_folder
                 stage = os.path.join(self.path, staged_root, item["source"])
+                stages.append(stage)
                 self._job(job_id, stage=f"downloading {number}/{len(files)}: {os.path.basename(destination)}")
                 name = "local-ai-media-download-" + job_id[:12] + "-" + str(number)
                 source_url = ("https://huggingface.co/" + urllib.parse.quote(item["repo"], safe="/") +
@@ -387,8 +438,10 @@ class MediaManager:
                 container = None
                 try:
                     container = docker_api("POST", "/containers/create?name=" + name, config)["Id"]
+                    self._check_download(job_id)
                     docker_api("POST", f"/containers/{container}/start")
                     for _ in range(1440):
+                        self._check_download(job_id)
                         state = docker_api("GET", f"/containers/{container}/json")["State"]
                         if not state.get("Running"):
                             if state.get("ExitCode") != 0:
@@ -400,27 +453,58 @@ class MediaManager:
                         raise TimeoutError("Download exceeded two hours")
                 finally:
                     if container:
-                        docker_api("DELETE", f"/containers/{container}?force=1")
+                        try:
+                            docker_api("DELETE", f"/containers/{container}?force=1")
+                        except RuntimeError:
+                            pass
                 self._job(job_id, stage=f"verifying {number}/{len(files)}: {os.path.basename(destination)}")
+                self._check_download(job_id)
                 self._verify(stage, item)
                 os.makedirs(os.path.dirname(destination), exist_ok=True)
                 destination = self._destination(item)
                 if os.path.exists(destination):
                     self._verify(destination, item)
                 else:
+                    self._check_download(job_id)
                     os.replace(stage, destination)
+                    created.append(destination)
                     if number == 1:
                         with self.connect() as db:
                             candidate_id = db.execute("SELECT candidate_id FROM media_jobs WHERE id=?", (job_id,)).fetchone()[0]
+                            owned_id = candidate_id
                             candidate = MEDIA_BY_ID.get(candidate_id) or self.searched_candidate(candidate_id)
                             db.execute("INSERT OR REPLACE INTO media_owned VALUES(?,?,?,?,?,?,?,?)",
                                        (candidate_id, (candidate or {}).get("role", (candidate or {}).get("kind", "")).lower(),
                                         (candidate or {}).get("name", os.path.basename(item["destination"])),
                                         item["repo"], item["destination"], item["sha256"], item["size"], utc_now()))
+            self._check_download(job_id, final=True)
             self._job(job_id, status="completed", stage="installed; select its workflow in ComfyUI", ended_at=utc_now())
+        except DownloadCancelled:
+            for destination in created:
+                os.unlink(destination)
+            if owned_id:
+                with self.connect() as db:
+                    db.execute("DELETE FROM media_owned WHERE candidate_id=?", (owned_id,))
+            self._job(job_id, status="cancelled", stage="cancelled; partial download removed", ended_at=utc_now())
         except Exception as exc:
-            self._job(job_id, status="failed", stage="failed", ended_at=utc_now(), error=f"{type(exc).__name__}: {str(exc)[:300]}")
+            try:
+                self._check_download(job_id)
+            except DownloadCancelled:
+                for destination in created:
+                    os.unlink(destination)
+                if owned_id:
+                    with self.connect() as db:
+                        db.execute("DELETE FROM media_owned WHERE candidate_id=?", (owned_id,))
+                self._job(job_id, status="cancelled", stage="cancelled; partial download removed", ended_at=utc_now())
+            else:
+                self._job(job_id, status="failed", stage="failed", ended_at=utc_now(), error=f"{type(exc).__name__}: {str(exc)[:300]}")
         finally:
+            for stage in stages:
+                try:
+                    os.unlink(stage)
+                except FileNotFoundError:
+                    pass
+            shutil.rmtree(os.path.join(self.path, ".media_downloads", job_id), ignore_errors=True)
             with self.lock:
                 self.reserved_bytes = max(0, self.reserved_bytes - reserve)
                 if self.pending_installs:

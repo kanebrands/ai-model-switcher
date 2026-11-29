@@ -33,9 +33,16 @@ class JobStore:
                 result_name TEXT, result_type TEXT, result_json TEXT, error TEXT,
                 backend_ref TEXT)""")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_pending ON jobs(status,kind,created_at)")
+            cancelled_on_restart = [row[0] for row in db.execute(
+                "SELECT id FROM jobs WHERE status='cancel_requested'")]
             # A single worker process owns this database. On restart, resume unfinished work.
             db.execute("UPDATE jobs SET status='queued', stage='resuming after worker restart', "
                        "updated_at=? WHERE status='running'", (utc_now(),))
+            db.execute("UPDATE jobs SET status='cancelled', stage='cancelled during worker restart', "
+                       "completed_at=?, updated_at=? WHERE status='cancel_requested'", (utc_now(), utc_now()))
+        for ident in cancelled_on_restart:
+            (self.artifact_dir / (ident + ".input")).unlink(missing_ok=True)
+            (self.artifact_dir / (ident + ".result")).unlink(missing_ok=True)
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=30)
@@ -91,6 +98,38 @@ class JobStore:
         value["result"] = json.loads(value.pop("result_json")) if value.get("result_json") else None
         return value
 
+    def active(self):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT id,kind,status,stage,created_at,started_at,backend_ref FROM jobs "
+                "WHERE status IN ('queued','running','cancel_requested') ORDER BY rowid")]
+
+    def cancel(self, ident):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status,backend_ref FROM jobs WHERE id=?", (ident,)).fetchone()
+            if not row or row["status"] not in ("queued", "running", "cancel_requested"):
+                return None
+            status = "cancelled" if row["status"] == "queued" else "cancel_requested"
+            db.execute("UPDATE jobs SET status=?,stage=?,updated_at=?,completed_at=? WHERE id=?",
+                       (status, "cancelled before starting" if status == "cancelled" else "cancellation requested",
+                        utc_now(), utc_now() if status == "cancelled" else None, ident))
+        if status == "cancelled":
+            (self.artifact_dir / (ident + ".input")).unlink(missing_ok=True)
+        return {"status": status, "backend_ref": row["backend_ref"]}
+
+    def cancel_requested(self, ident):
+        with self.connect() as db:
+            row = db.execute("SELECT status FROM jobs WHERE id=?", (ident,)).fetchone()
+        return bool(row and row["status"] in ("cancel_requested", "cancelled"))
+
+    def mark_cancelled(self, ident):
+        with self.connect() as db:
+            db.execute("UPDATE jobs SET status='cancelled',stage='cancelled',completed_at=?,updated_at=? "
+                       "WHERE id=? AND status IN ('running','cancel_requested')", (utc_now(), utc_now(), ident))
+        (self.artifact_dir / (ident + ".input")).unlink(missing_ok=True)
+        (self.artifact_dir / (ident + ".result")).unlink(missing_ok=True)
+
     def claim(self, kinds):
         if not kinds or not set(kinds) <= KINDS:
             raise ValueError("Invalid job kinds")
@@ -114,18 +153,35 @@ class JobStore:
             db.execute(f"UPDATE jobs SET {columns} WHERE id=?", (*values.values(), ident))
 
     def complete(self, ident, result=None, artifact=None, content_type=None):
+        if self.cancel_requested(ident):
+            self.mark_cancelled(ident)
+            return
         name = ident + ".result" if artifact is not None else None
         if name:
             (self.artifact_dir / name).unlink(missing_ok=True)
             self._save_file(name, artifact)
-        self.update(ident, status="completed", stage="ready", completed_at=utc_now(),
-                    result_name=name, result_type=content_type,
-                    result_json=json.dumps(result) if result is not None else None)
+        with self.connect() as db:
+            changed = db.execute("UPDATE jobs SET status='completed',stage='ready',completed_at=?,updated_at=?,"
+                                 "result_name=?,result_type=?,result_json=? WHERE id=? AND status IN ('running','queued')",
+                                 (utc_now(), utc_now(), name, content_type,
+                                  json.dumps(result) if result is not None else None, ident)).rowcount
+        if not changed:
+            if name:
+                (self.artifact_dir / name).unlink(missing_ok=True)
+            self.mark_cancelled(ident)
         input_name = ident + ".input"
         (self.artifact_dir / input_name).unlink(missing_ok=True)
 
     def fail(self, ident, reason):
-        self.update(ident, status="failed", stage="failed", completed_at=utc_now(), error=str(reason)[:500])
+        if self.cancel_requested(ident):
+            self.mark_cancelled(ident)
+            return
+        with self.connect() as db:
+            changed = db.execute("UPDATE jobs SET status='failed',stage='failed',completed_at=?,updated_at=?,error=? "
+                                 "WHERE id=? AND status='running'",
+                                 (utc_now(), utc_now(), str(reason)[:500], ident)).rowcount
+        if not changed:
+            self.mark_cancelled(ident)
         (self.artifact_dir / (ident + ".input")).unlink(missing_ok=True)
 
     def artifact(self, job):
@@ -158,7 +214,7 @@ class PrivateJobStore:
     def _purge(self):
         cutoff = time.monotonic() - self.ttl_seconds
         for ident, row in list(self.jobs.items()):
-            if row["status"] in ("completed", "failed") and row["finished_mono"] < cutoff:
+            if row["status"] in ("completed", "failed", "cancelled") and row["finished_mono"] < cutoff:
                 del self.jobs[ident]
 
     def submit(self, owner, kind, request, payload=b""):
@@ -186,6 +242,37 @@ class PrivateJobStore:
                 return None
             return dict(row)
 
+    def active(self):
+        with self.lock:
+            self._purge()
+            return [{key: row[key] for key in ("id", "kind", "status", "stage", "created_at", "started_at", "backend_ref")}
+                    for row in self.jobs.values() if row["status"] in ("queued", "running", "cancel_requested")]
+
+    def cancel(self, ident):
+        with self.lock:
+            row = self.jobs.get(ident)
+            if row is None or row["status"] not in ("queued", "running", "cancel_requested"):
+                return None
+            row["status"] = "cancelled" if row["status"] == "queued" else "cancel_requested"
+            row["stage"] = "cancelled before starting" if row["status"] == "cancelled" else "cancellation requested"
+            row["updated_at"] = utc_now()
+            if row["status"] == "cancelled":
+                row.update(request={}, payload=b"", completed_at=utc_now(), finished_mono=time.monotonic())
+            return {"status": row["status"], "backend_ref": row["backend_ref"]}
+
+    def cancel_requested(self, ident):
+        with self.lock:
+            row = self.jobs.get(ident)
+            return bool(row and row["status"] in ("cancel_requested", "cancelled"))
+
+    def mark_cancelled(self, ident):
+        with self.lock:
+            row = self.jobs.get(ident)
+            if row is not None:
+                row.update(status="cancelled", stage="cancelled", completed_at=utc_now(),
+                           updated_at=utc_now(), request={}, payload=b"", result=None,
+                           artifact_data=None, finished_mono=time.monotonic())
+
     def claim(self, kinds):
         with self.lock:
             self._purge()
@@ -209,6 +296,9 @@ class PrivateJobStore:
     def complete(self, ident, result=None, artifact=None, content_type=None):
         with self.lock:
             row = self.jobs[ident]
+            if row["status"] in ("cancel_requested", "cancelled"):
+                self.mark_cancelled(ident)
+                return
             row.update(status="completed", stage="ready", completed_at=utc_now(),
                        updated_at=utc_now(), request={}, payload=b"", result=result,
                        artifact_data=artifact, result_name=ident + ".result" if artifact is not None else None,
@@ -217,6 +307,9 @@ class PrivateJobStore:
     def fail(self, ident, reason):
         with self.lock:
             row = self.jobs[ident]
+            if row["status"] in ("cancel_requested", "cancelled"):
+                self.mark_cancelled(ident)
+                return
             row.update(status="failed", stage="failed", completed_at=utc_now(), updated_at=utc_now(),
                        request={}, payload=b"", error=str(reason)[:500], finished_mono=time.monotonic())
 

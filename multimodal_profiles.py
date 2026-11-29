@@ -169,8 +169,30 @@ def _comparison(esc, title, choices, details, selected, role, prefer_ablit=False
             '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div></details>')
 
 
+def live_queue_card(items, csrf, error=None):
+    esc = lambda value: html.escape(str(value), quote=True)
+    rows = ''.join('<tr><td>' + esc(item['created_at']) + '</td><td>' + esc(item['source']) + '</td>'
+                   '<td>' + esc(item['name']) + '</td><td>' + esc(item['status']) + '</td><td>'
+                   + esc(item['stage']) + '</td><td>' + esc(item.get('position') or '—') + '</td><td>'
+                   + (f'<form method="post" action="/profiles/cancel"><input type="hidden" name="token" value="{esc(csrf)}">'
+                      f'<input type="hidden" name="source" value="{esc(item["source"])}">'
+                      f'<input type="hidden" name="id" value="{esc(item["id"])}">'
+                      '<button type="submit">Cancel</button></form>'
+                      if item['status'] in ('queued', 'running') else 'Cancellation requested'
+                      if item['status'] == 'cancel_requested' else 'Finishing') + '</td></tr>' for item in items)
+    return ('<section class="card live-queue" data-live-queue data-csrf="' + esc(csrf) + '">'
+            '<h2>Running and queued jobs</h2><p>Task jobs and model downloads appear here while active. '
+            'Cancel removes queued work immediately; running work stops at its next safe point and partial downloads are removed. '
+            'A finalizing installation has already published its verified files and cannot be cancelled.</p>'
+            '<p data-queue-error role="status">' + esc(error or '') + '</p>'
+            '<div class="table-wrap"><table><thead><tr><th>Submitted UTC</th><th>Source</th><th>Job</th>'
+            '<th>Status</th><th>Stage</th><th>Queue</th><th>Action</th></tr></thead>'
+            '<tbody data-queue-rows>' + (rows or '<tr><td colspan="7">No jobs are running or queued.</td></tr>')
+            + '</tbody></table></div></section>')
+
+
 def page(rows, active, hardware, csrf, jobs=(), model_info=None,
-         planner_installed=False, planner_state="not created"):
+         planner_installed=False, planner_state="not created", live_jobs=(), queue_error=None):
     esc = lambda value: html.escape(str(value), quote=True)
     model_info = model_info or {}
     selected_id = next((row["id"] for row in rows if active and row["id"] == active.get("id")),
@@ -288,7 +310,7 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
         f'tabindex="{0 if row["id"] == selected_id else -1}" '
         f'data-profile-tab="{esc(row["id"])}">{esc(row["name"])}</button>'
         for row in rows)
-    tab_script = '<script src="/assets/operation_poll.js?v=profiles-3" defer></script>'
+    tab_script = '<script src="/assets/operation_poll.js?v=queue-1" defer></script>'
     tab_style = '''<style>.profile-tab-list{display:flex;gap:.45rem;overflow-x:auto;padding:.25rem 0 .8rem;
       border-bottom:1px solid #3b5558}.profile-tab-list button{flex:0 0 auto;background:#203438;color:#d9e8e4;
       border:1px solid #49636a}.profile-tab-list button[aria-selected="true"]{background:#e9b977;
@@ -297,4 +319,4 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
     profile_card = (f'<section class="card profile-tabs-card">{tab_style}'
                     f'<div class="profile-tab-list" role="tablist" aria-label="Task profile">{tabs}</div>'
                     + "".join(cards) + tab_script + '</section>') if rows else ""
-    return shell("Multimodal profiles", body + profile_card + queue)
+    return shell("Multimodal profiles", body + profile_card + live_queue_card(live_jobs, csrf, queue_error) + queue)

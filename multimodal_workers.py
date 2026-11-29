@@ -130,6 +130,16 @@ def comfy_request(path, body=None, timeout=30):
         return json.load(response)
 
 
+class JobCancelled(Exception):
+    """A worker noticed a cancellation request at a safe checkpoint."""
+
+
+def check_cancelled(job):
+    callback = job.get("_cancel_check")
+    if callback and callback():
+        raise JobCancelled("Task cancelled")
+
+
 def sdxl_workflow(prompt, checkpoint, width, height, steps):
     return {
         "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": checkpoint}},
@@ -290,14 +300,21 @@ def video(job, update):
 
 def render_workflow(job, workflow, update, output_node="10", output_extension=None,
                     timeout=900, size_limit=32 * 1024 * 1024, private_key=None):
+    check_cancelled(job)
     reply = comfy_request("/prompt", {"prompt": workflow, "client_id": job["id"]})
     ref = reply.get("prompt_id")
     if not ref:
         raise RuntimeError("ComfyUI rejected the workflow")
     update(job["id"], backend_ref=ref, stage="rendering in ComfyUI")
     deadline = time.monotonic() + timeout
+    cancelled = False
     try:
         while time.monotonic() < deadline:
+            try:
+                check_cancelled(job)
+            except JobCancelled:
+                cancelled = True
+                raise
             history = comfy_request("/history/" + ref).get(ref)
             if history:
                 if history.get("status", {}).get("status_str") == "error":
@@ -327,10 +344,20 @@ def render_workflow(job, workflow, update, output_node="10", output_extension=No
             time.sleep(3)
         raise TimeoutError("ComfyUI job timed out")
     finally:
-        if private_key:
+        if private_key or cancelled:
+            base = os.environ.get("COMFY_INTERNAL_URL", "http://comfyui:8188")
+            if cancelled:
+                for endpoint, body in (("/queue", {"delete": [ref]}),
+                                       ("/interrupt", {"prompt_id": ref})):
+                    try:
+                        request = urllib.request.Request(base + endpoint, data=json.dumps(body).encode(),
+                                                         headers={"Content-Type": "application/json"})
+                        with urllib.request.urlopen(request, timeout=10):
+                            pass
+                    except Exception:
+                        pass
             try:
-                request = urllib.request.Request(os.environ.get("COMFY_INTERNAL_URL", "http://comfyui:8188")
-                                                 + "/history", data=json.dumps({"delete": [ref]}).encode(),
+                request = urllib.request.Request(base + "/history", data=json.dumps({"delete": [ref]}).encode(),
                                                  headers={"Content-Type": "application/json"})
                 with urllib.request.urlopen(request, timeout=10):
                     pass

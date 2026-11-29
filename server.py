@@ -534,6 +534,39 @@ def verify_sharing_settings(expected):
         raise RuntimeError("Gateway did not load the requested sharing limits")
 
 
+def active_queue():
+    """Combine task and download queues without exposing payloads or client identities."""
+    rows = []
+    error = None
+    try:
+        request = urllib.request.Request("http://multimodal:8003/internal/jobs/active",
+                                         headers={"X-Internal-Token": os.environ["BENCHMARK_API_KEY"],
+                                                  "X-AI-Client-ID": "switcher-controller"})
+        with urllib.request.urlopen(request, timeout=4) as response:
+            tasks = json.load(response)["jobs"]
+        rows.extend({"id": item["id"], "source": "task", "name": item["kind"] + (" (private)" if item.get("private") else ""),
+                     "status": item["status"], "stage": item["stage"], "created_at": item["created_at"]}
+                    for item in tasks)
+    except Exception:
+        error = "Task worker status is unavailable; download jobs are still shown."
+    with sqlite3.connect(BENCHMARKS.path) as db:
+        db.row_factory = sqlite3.Row
+        for table, source in (("model_jobs", "language"), ("media_jobs", "media"),
+                              ("civitai_jobs", "civitai")):
+            for item in db.execute("SELECT id,candidate_id,status,stage,started_at FROM " + table +
+                                   " WHERE status IN ('queued','running','cancel_requested','finalizing') ORDER BY rowid"):
+                rows.append({"id": item["id"], "source": source, "name": item["candidate_id"],
+                             "status": item["status"], "stage": item["stage"], "created_at": item["started_at"]})
+    positions = {}
+    for row in sorted(rows, key=lambda item: item["created_at"] or ""):
+        if row["status"] == "queued":
+            positions[row["source"]] = positions.get(row["source"], 0) + 1
+            row["position"] = positions[row["source"]]
+        else:
+            row["position"] = None
+    return sorted(rows, key=lambda item: item["created_at"] or ""), error
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send_html(self, page, status=200, embeddable=False):
         data = page.encode("utf-8")
@@ -736,8 +769,12 @@ class Handler(BaseHTTPRequestHandler):
             all_usage_panel = f'<p class="note" role="status">API usage is temporarily unavailable: {h(type(exc).__name__)}</p>'
         else:
             all_usage_panel = sharing_views.usage_panel(all_usage, "all API keys", embedded=True, action="/")
-        gpu_card = ('' if not any(available_builtin(item) for item in ('llm','qwen4b','huihui','flint-iq4','flint-q3','deepseek','qwen38','gemma4','vision','media')) else
-                    '<section class="card"><h2>Live GPU status</h2><p class="gpu-note">GPU use and VRAM use over recent samples. Temperature and power are current readings. This panel refreshes every five seconds without reloading the switcher controls.</p><iframe class="gpu-frame" src="/gpu/graph" title="Live GPU utilization and memory graph" loading="lazy"></iframe>' + all_usage_panel + '</section>')
+        gpu_present = any(available_builtin(item) for item in ('llm','qwen4b','huihui','flint-iq4','flint-q3','deepseek','qwen38','gemma4','vision','media'))
+        gpu_card = ('<section class="card">' +
+                    ('<h2>Live GPU status</h2><p class="gpu-note">GPU use and VRAM use over recent samples. Temperature and power are current readings. This panel refreshes every five seconds without reloading the switcher controls.</p><iframe class="gpu-frame" src="/gpu/graph" title="Live GPU utilization and memory graph" loading="lazy"></iframe>' if gpu_present else '<h2>API usage</h2>')
+                    + all_usage_panel + '</section>')
+        queue_items, queue_error = active_queue()
+        queue_card = multimodal_profiles.live_queue_card(queue_items, CSRF, queue_error)
         home_style = """.home-grid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(19rem,1fr);gap:1rem;align-items:start}.home-grid .card{margin:0}.home-grid select{width:100%;margin:.45rem 0}.home-grid button{margin:.55rem .5rem .2rem 0}.home-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.3rem 1rem}.home-actions form{margin:0}.active-line{display:flex;align-items:center;gap:.8rem;flex-wrap:wrap}.active-badge{display:inline-flex;align-items:center;gap:.5rem;background:#1b3a34;border:1px solid #437864;color:#c8efd9;border-radius:99px;padding:.28rem .75rem;font-size:.82rem;font-weight:800}.active-badge:before{content:"";height:.48rem;width:.48rem;border-radius:50%;background:#82d6a2;box-shadow:0 0 0 3px #82d6a226}.services{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.6rem}.service{display:flex;flex-direction:column;gap:.3rem;background:#122126;border:1px solid #30464b;border-radius:.55rem;padding:.75rem}.service span{font-size:.8rem;color:#b5c8c7}.service strong{font-size:.82rem;overflow-wrap:anywhere}.service .ready{color:#a8e0bc}.service .idle{color:#ced8d3}details{margin:1rem 0}summary{cursor:pointer;color:#f3bf80;font-weight:700}details table{font-size:.88rem}.home-footer{display:flex;gap:.6rem;flex-wrap:wrap;margin:1.5rem 0}.home-footer a{padding:.65rem .9rem;border:1px solid #49605e;border-radius:.6rem;text-decoration:none;background:#17282b}.home-footer a:hover{background:#24393a}.message{padding:.75rem 1rem;border-left:3px solid #e9b977;background:#24302d;border-radius:.3rem}@media(max-width:900px){.home-grid{grid-template-columns:1fr}.services{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:480px){.services{grid-template-columns:1fr 1fr}.home-actions button{width:100%}}"""
         home_style += ".update-card{display:grid;grid-template-columns:1fr auto;gap:1rem;align-items:center;border-color:#8a6843;background:linear-gradient(110deg,#27332d,#1a292c)}.update-card h2{margin:.35rem 0}.update-card p{max-width:65rem}.update-card form{margin:0}@media(max-width:740px){.update-card{grid-template-columns:1fr}}"
         home_style += ".message-banner{display:flex;align-items:center;justify-content:space-between;gap:1rem}.message-banner p,.message-banner form{margin:0}.message-banner button{min-height:2.2rem;padding:.3rem .7rem;background:transparent;border-color:#c5a976;color:#f8d9a5;white-space:nowrap}.message-banner button:hover{background:#3a4437}@media(max-width:740px){.message-banner{align-items:flex-start;flex-direction:column}}"
@@ -749,7 +786,7 @@ class Handler(BaseHTTPRequestHandler):
 <title>AI Model Switcher</title><style>{benchmark_views.STYLE}{home_style}{sharing_views.USAGE_STYLE}</style>
 <main><nav aria-label="Main navigation"><a href="/">AI Model Switcher</a><a href="/models">Find models</a><a href="/benchmarks">Benchmarks</a><a href="/profiles">Task profiles</a><a href="/image-edit">Image editor</a><a href="/sharing">Client sharing</a><a href="/harnesses">Coding harnesses</a></nav>
 <header class="hero"><div class="hero-copy"><div class="eyebrow">Local AI / Control desk</div><h1>AI Model Switcher</h1><p>Manage local workloads and model context from one place.</p><div class="active-line"><span class="active-caption">Active workload</span><span class="active-badge {'is-ready' if snapshot['state'] == 'ready' else 'is-failed' if snapshot['state'] == 'failed' else ''}" data-workload-badge>{h(badge_label)}</span><strong data-workload-label>{h(mode)}</strong></div><p class="active-detail" role="status" data-workload-detail>{h(snapshot['detail'])}</p>{profile_banner}<div class="api-connection"><label>Stable API model ID<input type="text" readonly value="local-llm-api" data-copy-field aria-label="Copyable stable API model ID"></label><label>OpenAI API base URL<input type="text" class="api-base" readonly value="{h(PUBLIC_API_URL)}" data-copy-field aria-label="Copyable OpenAI API base URL">{api_port_note}</label></div><p class="api-note">Use <code>local-llm-api</code> as the model in your harness to reach the currently loaded language model. Wait for “Ready to use” before sending requests.</p></div></header>
-<script src="/assets/operation_poll.js?v=workload-status-1" defer></script>
+<script src="/assets/operation_poll.js?v=queue-1" defer></script>
 {'<p class="message" role="status" data-operation-monitor="/operations/status?scope=home">Checking operation status…</p>' if context_status['busy'] or webui_status['checking'] or webui_status['busy'] else ''}
 {webui_card}
 {webui_result}
@@ -763,6 +800,7 @@ class Handler(BaseHTTPRequestHandler):
 <section class="card"><h3>Context tuning</h3>{context_form}{context_note}<p class="note">“Tuned” means the value passed a restart and readiness test on this hardware. Testing briefly interrupts requests; a failed test restores the previous setting. Larger context uses more memory and may reduce speed.</p></section></div>
 <h2>Service status</h2><div class="services">{status_cards}</div><p><a href="/">Refresh status</a></p>
 {gpu_card}
+{queue_card}
 <p class="note">If a service fails, check ai-control.sh huihui-logs or media-logs. If Open WebUI still shows local-coder after switching, set its connection URL to http://nginx:8080/v1 in Admin → Settings → Connections.</p>
 <div class="home-footer"><a href="/models">Find models</a><a href="/benchmarks">Benchmarks and results</a><a href="/profiles">Task profiles</a><a href="/image-edit">Image editor</a><a href="/sharing">Client sharing and rate limits</a><a href="/harnesses">Coding harnesses</a><a href="{h(WEB_URL)}">Open WebUI</a>{f'<a href="{h(COMFY_URL)}">ComfyUI</a>' if available_builtin('media') else ''}</div></main></html>"""
         data = page.encode()
@@ -777,6 +815,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path)
+        if path.path == "/profiles/queue":
+            items, error = active_queue()
+            data = json.dumps({"jobs": items, "error": error}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path.path == "/image-edit":
             query = urllib.parse.parse_qs(path.query)
             job_id = query.get("job", [None])[0]
@@ -853,11 +901,13 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self.send_error(503, "Could not read profile recommendations: " + str(exc))
                 return
+            queue_items, queue_error = active_queue()
             self._send_html(multimodal_profiles.page(rows, active, hardware, CSRF, jobs,
                                                      profile_model_info({mode for row in rows
                                                                          for mode in row["text_modes"]}),
                                                      planner_installed=(Path(os.environ["MODEL_DIR"]) / PLANNER_FILENAME).is_file(),
-                                                     planner_state=workload_state(PLANNER)))
+                                                     planner_state=workload_state(PLANNER),
+                                                     live_jobs=queue_items, queue_error=queue_error))
             return
         if path.path == "/assets/operation_poll.js":
             try:
@@ -1424,7 +1474,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
-        if self.path not in ("/switch", "/benchmark", "/context/tune", "/benchmarks/delete", "/profiles/apply", "/models/install", "/models/uninstall", "/models/rename",
+        if self.path not in ("/switch", "/benchmark", "/context/tune", "/benchmarks/delete", "/profiles/apply", "/profiles/cancel", "/models/install", "/models/uninstall", "/models/rename",
                              "/models/media/install", "/models/media/search", "/models/media/uninstall", "/models/audio/search", "/models/audio/install", "/models/audio/uninstall", "/models/refresh", "/models/search", "/models/hardware/rescan", "/models/discovered/install", "/models/hybrid", "/models/hybrid/apply",
                              "/models/civitai/search", "/models/civitai/install", "/models/civitai/token", "/models/civitai/uninstall",
                              "/models/engine/check", "/models/engine/update", "/webui/update", "/webui/update/dismiss",
@@ -1446,6 +1496,36 @@ class Handler(BaseHTTPRequestHandler):
         fields = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"), strict_parsing=True)
         if fields.get("token") != [CSRF]:
             self.send_error(403, "Invalid request")
+            return
+        if self.path == "/profiles/cancel":
+            source = fields.get("source", [""])[0]
+            ident = fields.get("id", [""])[0]
+            try:
+                uuid.UUID(ident)
+                if source == "task":
+                    request = urllib.request.Request("http://multimodal:8003/internal/jobs/cancel",
+                                                     data=json.dumps({"id": ident}).encode(),
+                                                     headers={"Content-Type": "application/json",
+                                                              "X-Internal-Token": os.environ["BENCHMARK_API_KEY"],
+                                                              "X-AI-Client-ID": "switcher-controller"})
+                    with urllib.request.urlopen(request, timeout=15):
+                        pass
+                else:
+                    manager = {"language": MODEL_MANAGER, "media": MEDIA_MANAGER, "civitai": CIVITAI}.get(source)
+                    if not manager:
+                        raise ValueError("Unknown job source")
+                    manager.cancel_install(ident)
+            except (ValueError, urllib.error.HTTPError) as exc:
+                self.send_error(409, str(exc))
+                return
+            except (OSError, urllib.error.URLError) as exc:
+                self.send_error(502, "Cancellation request failed: " + str(exc)[:140])
+                return
+            self.send_response(303)
+            self.send_header("Location", "/profiles" if self.headers.get("Referer", "").endswith("/profiles") else "/")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
             return
         if self.path.startswith("/models/civitai/"):
             role = fields.get("role", [""])[0]

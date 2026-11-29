@@ -34,7 +34,7 @@ class MultimodalTests(unittest.TestCase):
         self.assertIn('aria-controls="profile-panel-general"', rendered)
         self.assertIn('aria-controls="profile-panel-audio"', rendered)
         self.assertIn('<section class="profile-panel" id="profile-panel-general" role="tabpanel" aria-labelledby="profile-tab-general">', rendered)
-        self.assertIn('/assets/operation_poll.js?v=profiles-3', rendered)
+        self.assertIn('/assets/operation_poll.js?v=queue-1', rendered)
         self.assertIn('<section class="card"><h2>Recent task jobs</h2>', rendered)
         tables = re.findall(r'<table class="profile-model-table">(.*?)</table>', rendered, re.S)
         self.assertEqual(len(tables), len(rows))

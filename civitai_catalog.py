@@ -19,6 +19,10 @@ INPAINT_NAME = re.compile(r"in[\s_-]?paint", re.I)
 USER_AGENT = "ai-model-switcher/1"
 
 
+class DownloadCancelled(Exception):
+    pass
+
+
 def now():
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
@@ -102,7 +106,14 @@ class CivitaiCatalog:
             db.execute("""CREATE TABLE IF NOT EXISTS civitai_jobs
                 (id TEXT PRIMARY KEY, candidate_id TEXT, role TEXT, status TEXT, stage TEXT,
                  started_at TEXT, ended_at TEXT, error TEXT)""")
-            db.execute("UPDATE civitai_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running')", (now(),))
+            cancelled_on_restart = [row[0] for row in db.execute(
+                "SELECT id FROM civitai_jobs WHERE status='cancel_requested'")]
+            db.execute("UPDATE civitai_jobs SET status='cancelled',stage='cancelled during restart',ended_at=? "
+                       "WHERE status='cancel_requested'", (now(),))
+            db.execute("UPDATE civitai_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running','cancel_requested','finalizing')", (now(),))
+        for ident in cancelled_on_restart:
+            for stage in self.model_dir.rglob("*." + ident + ".part"):
+                stage.unlink(missing_ok=True)
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=20)
@@ -166,6 +177,33 @@ class CivitaiCatalog:
         with self.connect() as db:
             return [dict(row) for row in db.execute("SELECT * FROM civitai_jobs ORDER BY rowid DESC LIMIT 20")]
 
+    def cancel_install(self, job_id):
+        with self.lock:
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT status FROM civitai_jobs WHERE id=?", (job_id,)).fetchone()
+                if not row or row["status"] not in ("queued", "running", "cancel_requested"):
+                    raise ValueError("Download is finished or cannot be cancelled during finalization")
+                pending = next((entry for entry in self.pending if entry[0] == job_id), None)
+                if pending:
+                    self.pending.remove(pending)
+                status = "cancelled" if pending else "cancel_requested"
+                db.execute("UPDATE civitai_jobs SET status=?,stage=?,ended_at=? WHERE id=?",
+                           (status, "cancelled before starting" if pending else "cancellation requested",
+                            now() if pending else None, job_id))
+        return status
+
+    def _check_download(self, job_id, final=False):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status FROM civitai_jobs WHERE id=?", (job_id,)).fetchone()
+            if not row or row["status"] in ("cancel_requested", "cancelled"):
+                raise DownloadCancelled()
+            if final:
+                if row["status"] != "running":
+                    raise DownloadCancelled()
+                db.execute("UPDATE civitai_jobs SET status='finalizing',stage='publishing verified model' WHERE id=?", (job_id,))
+
     def candidate(self, ident):
         with self.connect() as db:
             rows = db.execute("SELECT items_json FROM civitai_searches ORDER BY rowid DESC LIMIT 20").fetchall()
@@ -208,8 +246,12 @@ class CivitaiCatalog:
     def _install(self, job_id, item):
         stage = None
         try:
-            self._job(job_id, status="running", stage="rechecking Civitai version")
+            with self.connect() as db:
+                started = db.execute("UPDATE civitai_jobs SET status='running',stage='rechecking Civitai version' WHERE id=? AND status='queued'", (job_id,)).rowcount
+            if not started:
+                raise DownloadCancelled()
             version = self._request("https://civitai.com/api/v1/model-versions/" + str(item["version_id"]))
+            self._check_download(job_id)
             match = next((row for row in version.get("files", []) if row.get("id") == item["file_id"]), None)
             if not match or (match.get("hashes") or {}).get("SHA256", "").lower() != item["sha256"] or match.get("name") != item["file"]:
                 raise ValueError("Civitai file changed; search again")
@@ -229,19 +271,24 @@ class CivitaiCatalog:
             digest = hashlib.sha256()
             with opener.open(urllib.request.Request(item["download_url"], headers=headers), timeout=90) as response, stage.open("wb") as output:
                 while chunk := response.read(4 * 2**20):
+                    self._check_download(job_id)
                     output.write(chunk)
                     digest.update(chunk)
+            self._check_download(job_id)
             self._job(job_id, stage="verifying SHA256")
             if digest.hexdigest() != item["sha256"]:
                 raise ValueError("Downloaded SHA256 does not match Civitai metadata")
             if abs(stage.stat().st_size - item["size_kb"] * 1024) > max(1024 * 1024, item["size_kb"] * 1024 * 0.01):
                 raise ValueError("Downloaded file size does not match Civitai metadata")
+            self._check_download(job_id, final=True)
             os.replace(stage, destination)
             with self.connect() as db:
                 db.execute("INSERT INTO civitai_models VALUES(?,?,?,?,?,?,?,?,?,?)",
                            (item["id"], item["role"], item["name"], item["source_url"], item["destination"],
                             item["sha256"], item["size_kb"], now(), item["base_model"], int(item["profile_ready"])))
             self._job(job_id, status="completed", stage="installed in ComfyUI", ended_at=now())
+        except DownloadCancelled:
+            self._job(job_id, status="cancelled", stage="cancelled; partial download removed", ended_at=now())
         except Exception as exc:
             self._job(job_id, status="failed", stage="failed", error=f"{type(exc).__name__}: {str(exc)[:250]}", ended_at=now())
         finally:
