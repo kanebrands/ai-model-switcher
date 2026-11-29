@@ -269,11 +269,18 @@ class CivitaiCatalog:
             self._job(job_id, stage="downloading " + item["file"])
             opener = urllib.request.build_opener(NoCredentialRedirect())
             digest = hashlib.sha256()
+            received = 0
+            last_progress = -5
             with opener.open(urllib.request.Request(item["download_url"], headers=headers), timeout=90) as response, stage.open("wb") as output:
                 while chunk := response.read(4 * 2**20):
                     self._check_download(job_id)
                     output.write(chunk)
                     digest.update(chunk)
+                    received += len(chunk)
+                    progress = min(99, int(received * 100 / (item["size_kb"] * 1024)))
+                    if progress >= last_progress + 5:
+                        self._job(job_id, stage=f"downloading {progress}%: " + item["file"])
+                        last_progress = progress
             self._check_download(job_id)
             self._job(job_id, stage="verifying SHA256")
             if digest.hexdigest() != item["sha256"]:

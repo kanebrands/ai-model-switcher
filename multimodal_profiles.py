@@ -180,7 +180,11 @@ def live_queue_card(items, csrf, error=None):
                       '<button type="submit">Cancel</button></form>'
                       if item['status'] in ('queued', 'running') else 'Cancellation requested'
                       if item['status'] == 'cancel_requested' else 'Finishing') + '</td></tr>' for item in items)
-    return ('<section class="card live-queue" data-live-queue data-csrf="' + esc(csrf) + '">'
+    return ('<style>.live-queue .table-wrap{overflow-x:auto}.live-queue table{min-width:46rem}'
+            '.live-queue td:nth-child(3),.live-queue td:nth-child(5){overflow-wrap:anywhere}'
+            '.live-queue td:last-child{white-space:nowrap}.live-queue td form{margin:0}'
+            '.live-queue td button{min-height:2.1rem;padding:.3rem .65rem}</style>'
+            '<section class="card live-queue" data-live-queue data-csrf="' + esc(csrf) + '">'
             '<h2>Running and queued jobs</h2><p>Task jobs and model downloads appear here while active. '
             'Cancel removes queued work immediately; running work stops at its next safe point and partial downloads are removed. '
             'A finalizing installation has already published its verified files and cannot be cancelled.</p>'
