@@ -26,4 +26,5 @@ ai_media/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+floorplan/
 .DS_Store
