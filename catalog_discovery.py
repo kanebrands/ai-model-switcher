@@ -11,12 +11,16 @@ import urllib.request
 import uuid
 from model_artifacts import artifact_sets, SAFE_PATH
 from hybrid_memory import memory_plan
+from engine_runtime import strata_family, strata_image
 
 
 AUTHORS = ("bartowski", "unsloth", "mradermacher")
 USER_AGENT = {"User-Agent": "local-ai-model-switcher/2"}
 MAX_RESULTS = 10
-SEARCH_RESULTS = 40
+SEARCH_RESULTS = 200
+STRATA_REPO_LIMIT = 120
+STRATA_SEARCH_TERMS = ("Qwen3.6-35B-A3B", "Qwen3.8-Flash-Next", "Inkling-2-Mini")
+SEARCH_ENGINES = ("any", "llama_cpp", "strata", "vllm")
 REPO_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}"
 MIN_ENGINE_BUILD = {"inkling-2-mini": 12600}
 
@@ -94,7 +98,11 @@ class CatalogDiscovery:
             db.execute("UPDATE catalog_refreshes SET status='interrupted', ended_at=? WHERE status='running'", (utc_now(),))
             db.execute("""CREATE TABLE IF NOT EXISTS model_searches (
                 id TEXT PRIMARY KEY, started_at TEXT NOT NULL, ended_at TEXT,
-                query TEXT NOT NULL, status TEXT NOT NULL, error TEXT, items_json TEXT)""")
+                query TEXT NOT NULL, status TEXT NOT NULL, error TEXT, items_json TEXT,
+                engine TEXT NOT NULL DEFAULT 'any')""")
+            search_columns = {row[1] for row in db.execute("PRAGMA table_info(model_searches)")}
+            if "engine" not in search_columns:
+                db.execute("ALTER TABLE model_searches ADD COLUMN engine TEXT NOT NULL DEFAULT 'any'")
             db.execute("UPDATE model_searches SET status='interrupted', ended_at=? WHERE status='running'", (utc_now(),))
 
     def connect(self):
@@ -124,7 +132,7 @@ class CatalogDiscovery:
         with self.connect() as db:
             row = db.execute("SELECT * FROM model_searches ORDER BY started_at DESC, rowid DESC LIMIT 1").fetchone()
         if not row:
-            return {"status": "not searched", "items": [], "query": "", "error": None}
+            return {"status": "not searched", "items": [], "query": "", "engine": "any", "error": None}
         result = dict(row)
         result["items"] = json.loads(result.pop("items_json") or "[]")
         installed = {(item["repo"], item["sha256"]) for item in self.model_manager.installed()}
@@ -135,25 +143,52 @@ class CatalogDiscovery:
                                         self.model_manager.hybrid_enabled()))
         return result
 
-    def start_search(self, query):
-        query = normalize_search(query)
+    def start_search(self, query, engine="any"):
+        if engine not in SEARCH_ENGINES:
+            raise ValueError("Choose a supported engine filter")
+        query = normalize_search(query) if query.strip() else ""
+        if not query and engine != "strata":
+            raise ValueError("Enter a model or repository, or choose Strata to browse compatible families")
         with self.lock:
             if self.busy:
                 raise RuntimeError("Another Hugging Face search is running")
             run_id = str(uuid.uuid4())
             with self.connect() as db:
-                db.execute("INSERT INTO model_searches(id,started_at,query,status) VALUES(?,?,?,?)",
-                           (run_id, utc_now(), query, "running"))
+                db.execute("INSERT INTO model_searches(id,started_at,query,status,engine) VALUES(?,?,?,?,?)",
+                           (run_id, utc_now(), query, "running", engine))
             self.busy = True
-        threading.Thread(target=self._search, args=(run_id, query), daemon=True).start()
+        threading.Thread(target=self._search, args=(run_id, query, engine), daemon=True).start()
         return run_id
 
-    def _search(self, run_id, query):
+    def _search(self, run_id, query, engine="any"):
         try:
             hardware = self.model_manager.hardware()
             hybrid_enabled = self.model_manager.hybrid_enabled()
-            if re.fullmatch(REPO_PATTERN, query):
+            if engine == "strata":
+                strata_image(hardware)  # No Strata container is available for some GPUs and CPU-only hosts.
+            if query and re.fullmatch(REPO_PATTERN, query):
                 repos = [{"id": query}]
+            elif engine == "strata":
+                repos = []
+                seen = set()
+                terms = query.lower().split()
+                for family in STRATA_SEARCH_TERMS:
+                    url = "https://huggingface.co/api/models?" + urllib.parse.urlencode(
+                        {"search": family, "sort": "downloads", "direction": "-1", "limit": 100})
+                    summaries = fetch_json(url)
+                    if not isinstance(summaries, list):
+                        raise ValueError("Hugging Face search returned an unexpected response")
+                    for summary in summaries:
+                        repo = summary.get("id", "")
+                        if (not isinstance(repo, str) or repo in seen or "gguf" not in repo.lower() or
+                                not all(term in repo.lower() for term in terms)):
+                            continue
+                        seen.add(repo)
+                        repos.append(summary)
+                        if len(repos) >= STRATA_REPO_LIMIT:
+                            break
+                    if len(repos) >= STRATA_REPO_LIMIT:
+                        break
             else:
                 url = "https://huggingface.co/api/models?" + urllib.parse.urlencode(
                     {"search": query, "sort": "downloads", "direction": "-1", "limit": 40})
@@ -187,17 +222,22 @@ class CatalogDiscovery:
                          **memory_plan(hardware, entry["size"], entry["format"], hybrid_enabled),
                          "disk_fits": entry["size"] * 1.2 <= hardware.get("disk_free_gib", 0) * 2**30,
                          }
-                        for entry in artifacts]
-            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-                batches = list(pool.map(inspect, repos[:20]))
+                        for entry in artifacts
+                        if ((engine == "any") or
+                            (engine == "llama_cpp" and entry["format"].startswith("gguf")) or
+                            (engine == "vllm" and entry["format"] == "safetensors") or
+                            (engine == "strata" and entry["format"] == "gguf" and
+                             strata_family(repo, entry["file"], entry["format"]))) ]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                batches = list(pool.map(inspect, repos[:STRATA_REPO_LIMIT if engine == "strata" else 20]))
             items = [item for batch in batches for item in batch]
             # Exact repository searches show all verified variants; broad searches
             # keep a couple of small variants per repository for useful diversity.
-            if not re.fullmatch(REPO_PATTERN, query):
+            if not query or not re.fullmatch(REPO_PATTERN, query):
                 counts = {}
                 limited = []
                 for item in items:
-                    if counts.get(item["repo"], 0) >= 2:
+                    if counts.get(item["repo"], 0) >= (3 if engine == "strata" else 2):
                         continue
                     counts[item["repo"]] = counts.get(item["repo"], 0) + 1
                     limited.append(item)

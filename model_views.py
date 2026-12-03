@@ -138,14 +138,18 @@ def rename_form(item, csrf, installed, active_models=()):
 
 
 def specific_search_section(search, installed, jobs, csrf, engine=None, hardware=None, hybrid_enabled=True,
-                            active_models=(), engine_images=()):
-    search = search or {"status": "not searched", "items": [], "query": "", "error": None}
+                            active_models=(), engine_images=(), search_page=1):
+    search = search or {"status": "not searched", "items": [], "query": "", "engine": "any", "error": None}
     installing = {job["candidate_id"]: job["status"] for job in jobs if job["status"] in ("queued", "running")}
     installed_files = {(item["repo"], item["sha256"]) for item in installed}
     installed_ids = {item["candidate_id"] for item in installed}
     engine_build = (engine or {}).get("local_build") or 0
+    page_size = 25
+    total = len(search["items"])
+    pages = max(1, (total + page_size - 1) // page_size)
+    search_page = max(1, min(search_page, pages))
     rows = []
-    for item in search["items"]:
+    for item in search["items"][(search_page - 1) * page_size:search_page * page_size]:
         installed_here = item["id"] in installed_ids or (item["repo"], item["sha256"]) in installed_files
         needs_engine = (item.get("runtime") == "gpu" and item.get("format", "gguf").startswith("gguf") and
                         item.get("min_engine_build", 0) > engine_build)
@@ -178,7 +182,17 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
     if search.get("error"):
         status += ': ' + esc(search["error"])
     if search["status"] == "completed" and not rows:
-        status += ' — no complete GGUF or supported Safetensors file sets found. Gated repositories are not supported.'
+        status += ' — no supported model files found for this engine and search. Gated repositories are not supported.'
+    if search["status"] == "completed" and total:
+        status += f' · {total} verified variant(s); page {search_page} of {pages}'
+    pager = ('<nav aria-label="Search result pages">' + ''.join(
+        f'<a href="/models?tab=language&amp;search_page={page}"'
+        f'{" aria-current=page" if page == search_page else ""}>{page}</a>'
+        for page in range(1, pages + 1)) + '</nav>') if pages > 1 else ''
+    search_engine = search.get("engine") or "any"
+    engine_options = ''.join(f'<option value="{value}"{" selected" if search_engine == value else ""}>{label}</option>'
+                             for value, label in (("any", "Any engine"), ("llama_cpp", "llama.cpp"),
+                                                  ("strata", "Strata"), ("vllm", "vLLM")))
     installed_rows = []
     for item in installed:
         assistance = "Enabled" if item.get("hybrid_enabled", 1) else "Disabled"
@@ -203,9 +217,12 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
                               f'<td><div class="model-actions">{activate_form(item, csrf, hardware)}'
                               f'{apply_form}{rename_form(item, csrf, installed, active_models)}'
                               f'{uninstall_form(item, csrf, active_models)}</div></td></tr>')
-    return (f'<section class="card" id="specific-search"><h2>Search a specific Hugging Face model</h2>'
-            '<p>Search by model name, exact owner/repository ID, or a Hugging Face repository URL. '
-            'Searches any publisher and lists complete GGUF shard sets, single-file GGUF, and Safetensors repositories with standard tokenizer and configuration files. '
+    return (f'<section class="card" id="specific-search"><h2>Search Hugging Face models by name or engine</h2>'
+            '<p>Search by model name, publisher, exact owner/repository ID, or a Hugging Face repository URL. '
+            'Choose Strata and leave the text box blank to browse its recognized model families; enter Qwen or unsloth to refine that list. '
+            'The engine filter shows candidates the switcher can stage on detected hardware, not a successful engine load test. '
+            'Broad Strata searches inspect up to 120 popular GGUF repositories and show up to 200 verified variants; use a name or publisher to find others. '
+            'Without an engine filter, search lists complete GGUF shard sets, single-file GGUF, and Safetensors repositories with standard tokenizer and configuration files. '
             'A model is downloaded only after you choose Install. The memory estimate reserves space for serving and the host; '
             'you can explicitly try a model that exceeds this estimate. Disk capacity and SHA256 verification still apply. '
             'NVIDIA uses CUDA, AMD and Intel use Vulkan for GGUF where render devices are available, and CPU inference remains available. '
@@ -214,12 +231,13 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
             'it cannot make an unsupported engine or missing files work. Gated models and projector files are excluded. '
             'Safetensors model code is not executed with trust_remote_code.</p>'
             f'<form method="post" action="/models/search"><input type="hidden" name="token" value="{esc(csrf)}">'
-            f'<label for="specific-model">Model or repository</label> <input id="specific-model" type="text" name="query" '
-            f'maxlength="200" required value="{esc(search.get("query") or "")}" placeholder="owner/model-GGUF or model name"> '
+            f'<label for="specific-model">Model or publisher</label> <input id="specific-model" type="text" name="query" '
+            f'maxlength="200" value="{esc(search.get("query") or "")}" placeholder="Qwen, unsloth, or owner/model-GGUF"> '
+            f'<label for="search-engine">Compatible engine</label> <select id="search-engine" name="engine">{engine_options}</select> '
             '<button type="submit">Search Hugging Face</button></form>'
             f'<p role="status">Search: {status}</p>'
             '<div class="scroll"><table><thead><tr><th>Repository</th><th>Variant</th><th>Size</th><th>Runtime</th><th>Fit/status</th><th>Action</th></tr></thead>'
-            f'<tbody>{"".join(rows) if rows else "<tr><td colspan=6>No search results yet.</td></tr>"}</tbody></table></div>'
+            f'<tbody>{"".join(rows) if rows else "<tr><td colspan=6>No search results yet.</td></tr>"}</tbody></table></div>{pager}'
             '<h3>Installed Hugging Face models</h3><p class="note">Use Apply saved preference to update an installed model. '
             'A running model is restarted and checked; failure restores its previous container. '
             'A stopped model is staged with the new setting and checked when activated. '
@@ -234,7 +252,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
           media_suggestions=(), media_jobs=(), comfy_url="", discovery=None, engine=None, search=None,
           hybrid_enabled=True, active_models=(), message="", media_query="", civitai=None,
           civitai_installed=(), civitai_jobs=(), civitai_token_set=False, media_search=None,
-          audio_search=None, audio_jobs=(), media_owned=(), strata=None, engine_images=()):
+          audio_search=None, audio_jobs=(), media_owned=(), strata=None, engine_images=(), search_page=1):
     selected_on = " selected" if prefer_ablit else ""
     selected_off = "" if prefer_ablit else " selected"
     hardware_line = (f'<h2>Detected hardware</h2><p>GPU: <strong>{esc(hardware["gpu"] or "unavailable")}</strong> · '
@@ -249,7 +267,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                      f'<form method="post" action="/models/hardware/rescan"><input type="hidden" name="token" value="{esc(csrf)}">'
                      '<button type="submit">Rescan hardware and suggestions</button></form>')
     search_section = specific_search_section(search, installed, jobs, csrf, engine, hardware, hybrid_enabled,
-                                             active_models, engine_images)
+                                             active_models, engine_images, search_page)
     hybrid_box = (f'<section class="card" id="hybrid-memory"><h2>GPU + system RAM</h2>'
                   f'<p>New model installs: <strong>{"Enabled" if hybrid_enabled else "Disabled"}</strong> (default: enabled).</p>'
                   '<p>When a model exceeds GPU memory, llama.cpp can keep some GGUF layers in system RAM. '

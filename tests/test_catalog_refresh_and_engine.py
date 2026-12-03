@@ -1,7 +1,9 @@
+import json
 import os
 import tempfile
 import unittest
 from unittest.mock import patch
+import urllib.parse
 
 from catalog_discovery import CatalogDiscovery, candidate_id, normalize_search, selected_gguf, verified_ggufs
 from engine_updates import EngineUpdates
@@ -72,6 +74,65 @@ class CatalogRefreshTests(unittest.TestCase):
         self.assertIn('name="override_fit" value="1" required', page)
         self.assertIn("Memory estimate exceeded", page)
         self.assertIn("other/large-GGUF", page)
+
+    def test_engine_filter_search_input_and_strata_refinement(self):
+        hardware = {"gpu": "NVIDIA RTX 3090", "gpu_provider": "nvidia", "driver_version": "580.1",
+                    "vram_mib": 24576, "ram_gib": 128, "disk_free_gib": 100}
+        repos = ["unsloth/Qwen3.6-35B-A3B-GGUF", "bartowski/Qwen3.6-35B-A3B-GGUF",
+                 "ggml-org/Inkling-2-Mini-GGUF", "other/Unrelated-GGUF"]
+        sha = "a" * 40
+        digest = "b" * 64
+
+        def fake_fetch(url):
+            if "api/models?" in url:
+                family = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["search"][0]
+                return [{"id": repo} for repo in repos if family.lower() in repo.lower()]
+            repo = url.split("/api/models/", 1)[1].split("/revision/", 1)[0]
+            return {"sha": sha, "pipeline_tag": "text-generation", "siblings": [
+                {"rfilename": "model-Q4_K_M.gguf", "size": 4_000_000_000,
+                 "lfs": {"sha256": digest}}]}
+
+        with patch.object(self.manager, "hardware", return_value=hardware), \
+             patch("catalog_discovery.fetch_json", side_effect=fake_fetch):
+            for run_id, query in (("broad", ""), ("publisher", "unsloth"), ("family", "Qwen")):
+                with self.discovery.connect() as db:
+                    db.execute("INSERT INTO model_searches(id,started_at,query,status,engine) VALUES(?,?,?,?,?)",
+                               (run_id, "2026-11-27T00:00:00+00:00", query, "running", "strata"))
+                self.discovery._search(run_id, query, "strata")
+                with self.discovery.connect() as db:
+                    row = db.execute("SELECT status,items_json FROM model_searches WHERE id=?", (run_id,)).fetchone()
+                self.assertEqual(row["status"], "completed")
+                found = [item["repo"] for item in json.loads(row["items_json"])]
+                if run_id == "broad":
+                    self.assertEqual(found, repos[:2])
+                elif run_id == "publisher":
+                    self.assertEqual(found, [repos[0]])
+                else:
+                    self.assertEqual(found, repos[:2])
+
+        with patch("catalog_discovery.threading.Thread") as worker:
+            run_id = self.discovery.start_search("", "strata")
+            worker.assert_called_once()
+            self.assertEqual(self.discovery.latest_search()["engine"], "strata")
+        with self.assertRaises(ValueError):
+            self.discovery.start_search("", "any")
+        with self.assertRaises(ValueError):
+            self.discovery.start_search("Qwen", "bad-engine")
+
+    def test_search_result_pages_and_engine_selector(self):
+        hardware = {"gpu": "NVIDIA RTX 3090", "gpu_provider": "nvidia", "driver_version": "580.1",
+                    "vram_mib": 24576, "ram_gib": 128, "disk_free_gib": 100}
+        items = [{"id": f"discovered-{n:016d}", "repo": f"owner/Qwen-{n}-GGUF",
+                  "file": "model-Q4_K_M.gguf", "files": ["model-Q4_K_M.gguf"],
+                  "sha256": "b" * 64, "size": 4_000_000_000, "size_gb": 4,
+                  "format": "gguf", "runtime": "gpu", "fits": True} for n in range(30)]
+        page = index(hardware, [], [], [], "test", search={"status": "completed", "query": "Qwen",
+                       "engine": "strata", "items": items, "error": None}, search_page=2)
+        self.assertIn('<option value="strata" selected>Strata</option>', page)
+        self.assertIn('search_page=1', page)
+        self.assertIn('page 2 of 2', page)
+        self.assertIn('owner/Qwen-29-GGUF', page)
+        self.assertNotIn('owner/Qwen-0-GGUF', page)
 
     def test_keyword_search_reaches_non_curated_publisher_and_blocks_low_disk(self):
         repo = "independent/Example-GGUF"

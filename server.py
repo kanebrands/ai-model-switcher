@@ -1239,6 +1239,7 @@ class Handler(BaseHTTPRequestHandler):
             query = urllib.parse.parse_qs(path.query)
             prefer_ablit = query.get("ablit", ["1"])[0] != "0"
             try:
+                search_page = max(1, min(20, int(query.get("search_page", ["1"])[0])))
                 hardware = MODEL_MANAGER.hardware()
                 if hardware.get("vram_mib"):
                     DISCOVERY.maybe_refresh(hardware)
@@ -1274,7 +1275,8 @@ class Handler(BaseHTTPRequestHandler):
                                                   media_search={role: MEDIA_MANAGER.latest_search(role) for role in ("image", "inpainting", "video")},
                                                   media_owned=MEDIA_MANAGER.owned(),
                                                   audio_search=AUDIO_SEARCH, audio_jobs=audio_install_jobs(),
-                                                  strata=STRATA_UPDATES.status(), engine_images=engine_images))
+                                                  strata=STRATA_UPDATES.status(), engine_images=engine_images,
+                                                  search_page=search_page))
             except Exception as exc:
                 self.send_error(503, f"Recommendations unavailable: {type(exc).__name__}")
             return
@@ -2071,10 +2073,11 @@ class Handler(BaseHTTPRequestHandler):
                 if self.path == "/models/refresh":
                     DISCOVERY.start_refresh(fields.get("search", [""])[0])
                 elif self.path == "/models/search":
-                    values = fields.get("query", [])
-                    if len(values) != 1:
-                        raise ValueError("Enter one model name or Hugging Face repository")
-                    DISCOVERY.start_search(values[0])
+                    values = fields.get("query", [""])
+                    engines = fields.get("engine", ["any"])
+                    if len(values) != 1 or len(engines) != 1:
+                        raise ValueError("Choose one search term and one engine")
+                    DISCOVERY.start_search(values[0], engines[0])
                 elif self.path == "/models/hardware/rescan":
                     hardware = MODEL_MANAGER.hardware(force=True)
                     SHARING.settings(hardware, active_server_slots())
@@ -2110,7 +2113,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(409, str(exc))
                 return
             self.send_response(303)
-            self.send_header("Location", "/models")
+            self.send_header("Location", "/models?tab=language" if self.path == "/models/search" else "/models")
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()

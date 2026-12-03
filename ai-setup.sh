@@ -2194,6 +2194,7 @@ class Handler(BaseHTTPRequestHandler):
             query = urllib.parse.parse_qs(path.query)
             prefer_ablit = query.get("ablit", ["1"])[0] != "0"
             try:
+                search_page = max(1, min(20, int(query.get("search_page", ["1"])[0])))
                 hardware = MODEL_MANAGER.hardware()
                 if hardware.get("vram_mib"):
                     DISCOVERY.maybe_refresh(hardware)
@@ -2229,7 +2230,8 @@ class Handler(BaseHTTPRequestHandler):
                                                   media_search={role: MEDIA_MANAGER.latest_search(role) for role in ("image", "inpainting", "video")},
                                                   media_owned=MEDIA_MANAGER.owned(),
                                                   audio_search=AUDIO_SEARCH, audio_jobs=audio_install_jobs(),
-                                                  strata=STRATA_UPDATES.status(), engine_images=engine_images))
+                                                  strata=STRATA_UPDATES.status(), engine_images=engine_images,
+                                                  search_page=search_page))
             except Exception as exc:
                 self.send_error(503, f"Recommendations unavailable: {type(exc).__name__}")
             return
@@ -3026,10 +3028,11 @@ class Handler(BaseHTTPRequestHandler):
                 if self.path == "/models/refresh":
                     DISCOVERY.start_refresh(fields.get("search", [""])[0])
                 elif self.path == "/models/search":
-                    values = fields.get("query", [])
-                    if len(values) != 1:
-                        raise ValueError("Enter one model name or Hugging Face repository")
-                    DISCOVERY.start_search(values[0])
+                    values = fields.get("query", [""])
+                    engines = fields.get("engine", ["any"])
+                    if len(values) != 1 or len(engines) != 1:
+                        raise ValueError("Choose one search term and one engine")
+                    DISCOVERY.start_search(values[0], engines[0])
                 elif self.path == "/models/hardware/rescan":
                     hardware = MODEL_MANAGER.hardware(force=True)
                     SHARING.settings(hardware, active_server_slots())
@@ -3065,7 +3068,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(409, str(exc))
                 return
             self.send_response(303)
-            self.send_header("Location", "/models")
+            self.send_header("Location", "/models?tab=language" if self.path == "/models/search" else "/models")
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -6042,14 +6045,18 @@ def rename_form(item, csrf, installed, active_models=()):
 
 
 def specific_search_section(search, installed, jobs, csrf, engine=None, hardware=None, hybrid_enabled=True,
-                            active_models=(), engine_images=()):
-    search = search or {"status": "not searched", "items": [], "query": "", "error": None}
+                            active_models=(), engine_images=(), search_page=1):
+    search = search or {"status": "not searched", "items": [], "query": "", "engine": "any", "error": None}
     installing = {job["candidate_id"]: job["status"] for job in jobs if job["status"] in ("queued", "running")}
     installed_files = {(item["repo"], item["sha256"]) for item in installed}
     installed_ids = {item["candidate_id"] for item in installed}
     engine_build = (engine or {}).get("local_build") or 0
+    page_size = 25
+    total = len(search["items"])
+    pages = max(1, (total + page_size - 1) // page_size)
+    search_page = max(1, min(search_page, pages))
     rows = []
-    for item in search["items"]:
+    for item in search["items"][(search_page - 1) * page_size:search_page * page_size]:
         installed_here = item["id"] in installed_ids or (item["repo"], item["sha256"]) in installed_files
         needs_engine = (item.get("runtime") == "gpu" and item.get("format", "gguf").startswith("gguf") and
                         item.get("min_engine_build", 0) > engine_build)
@@ -6082,7 +6089,17 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
     if search.get("error"):
         status += ': ' + esc(search["error"])
     if search["status"] == "completed" and not rows:
-        status += ' — no complete GGUF or supported Safetensors file sets found. Gated repositories are not supported.'
+        status += ' — no supported model files found for this engine and search. Gated repositories are not supported.'
+    if search["status"] == "completed" and total:
+        status += f' · {total} verified variant(s); page {search_page} of {pages}'
+    pager = ('<nav aria-label="Search result pages">' + ''.join(
+        f'<a href="/models?tab=language&amp;search_page={page}"'
+        f'{" aria-current=page" if page == search_page else ""}>{page}</a>'
+        for page in range(1, pages + 1)) + '</nav>') if pages > 1 else ''
+    search_engine = search.get("engine") or "any"
+    engine_options = ''.join(f'<option value="{value}"{" selected" if search_engine == value else ""}>{label}</option>'
+                             for value, label in (("any", "Any engine"), ("llama_cpp", "llama.cpp"),
+                                                  ("strata", "Strata"), ("vllm", "vLLM")))
     installed_rows = []
     for item in installed:
         assistance = "Enabled" if item.get("hybrid_enabled", 1) else "Disabled"
@@ -6107,9 +6124,12 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
                               f'<td><div class="model-actions">{activate_form(item, csrf, hardware)}'
                               f'{apply_form}{rename_form(item, csrf, installed, active_models)}'
                               f'{uninstall_form(item, csrf, active_models)}</div></td></tr>')
-    return (f'<section class="card" id="specific-search"><h2>Search a specific Hugging Face model</h2>'
-            '<p>Search by model name, exact owner/repository ID, or a Hugging Face repository URL. '
-            'Searches any publisher and lists complete GGUF shard sets, single-file GGUF, and Safetensors repositories with standard tokenizer and configuration files. '
+    return (f'<section class="card" id="specific-search"><h2>Search Hugging Face models by name or engine</h2>'
+            '<p>Search by model name, publisher, exact owner/repository ID, or a Hugging Face repository URL. '
+            'Choose Strata and leave the text box blank to browse its recognized model families; enter Qwen or unsloth to refine that list. '
+            'The engine filter shows candidates the switcher can stage on detected hardware, not a successful engine load test. '
+            'Broad Strata searches inspect up to 120 popular GGUF repositories and show up to 200 verified variants; use a name or publisher to find others. '
+            'Without an engine filter, search lists complete GGUF shard sets, single-file GGUF, and Safetensors repositories with standard tokenizer and configuration files. '
             'A model is downloaded only after you choose Install. The memory estimate reserves space for serving and the host; '
             'you can explicitly try a model that exceeds this estimate. Disk capacity and SHA256 verification still apply. '
             'NVIDIA uses CUDA, AMD and Intel use Vulkan for GGUF where render devices are available, and CPU inference remains available. '
@@ -6118,12 +6138,13 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
             'it cannot make an unsupported engine or missing files work. Gated models and projector files are excluded. '
             'Safetensors model code is not executed with trust_remote_code.</p>'
             f'<form method="post" action="/models/search"><input type="hidden" name="token" value="{esc(csrf)}">'
-            f'<label for="specific-model">Model or repository</label> <input id="specific-model" type="text" name="query" '
-            f'maxlength="200" required value="{esc(search.get("query") or "")}" placeholder="owner/model-GGUF or model name"> '
+            f'<label for="specific-model">Model or publisher</label> <input id="specific-model" type="text" name="query" '
+            f'maxlength="200" value="{esc(search.get("query") or "")}" placeholder="Qwen, unsloth, or owner/model-GGUF"> '
+            f'<label for="search-engine">Compatible engine</label> <select id="search-engine" name="engine">{engine_options}</select> '
             '<button type="submit">Search Hugging Face</button></form>'
             f'<p role="status">Search: {status}</p>'
             '<div class="scroll"><table><thead><tr><th>Repository</th><th>Variant</th><th>Size</th><th>Runtime</th><th>Fit/status</th><th>Action</th></tr></thead>'
-            f'<tbody>{"".join(rows) if rows else "<tr><td colspan=6>No search results yet.</td></tr>"}</tbody></table></div>'
+            f'<tbody>{"".join(rows) if rows else "<tr><td colspan=6>No search results yet.</td></tr>"}</tbody></table></div>{pager}'
             '<h3>Installed Hugging Face models</h3><p class="note">Use Apply saved preference to update an installed model. '
             'A running model is restarted and checked; failure restores its previous container. '
             'A stopped model is staged with the new setting and checked when activated. '
@@ -6138,7 +6159,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
           media_suggestions=(), media_jobs=(), comfy_url="", discovery=None, engine=None, search=None,
           hybrid_enabled=True, active_models=(), message="", media_query="", civitai=None,
           civitai_installed=(), civitai_jobs=(), civitai_token_set=False, media_search=None,
-          audio_search=None, audio_jobs=(), media_owned=(), strata=None, engine_images=()):
+          audio_search=None, audio_jobs=(), media_owned=(), strata=None, engine_images=(), search_page=1):
     selected_on = " selected" if prefer_ablit else ""
     selected_off = "" if prefer_ablit else " selected"
     hardware_line = (f'<h2>Detected hardware</h2><p>GPU: <strong>{esc(hardware["gpu"] or "unavailable")}</strong> · '
@@ -6153,7 +6174,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                      f'<form method="post" action="/models/hardware/rescan"><input type="hidden" name="token" value="{esc(csrf)}">'
                      '<button type="submit">Rescan hardware and suggestions</button></form>')
     search_section = specific_search_section(search, installed, jobs, csrf, engine, hardware, hybrid_enabled,
-                                             active_models, engine_images)
+                                             active_models, engine_images, search_page)
     hybrid_box = (f'<section class="card" id="hybrid-memory"><h2>GPU + system RAM</h2>'
                   f'<p>New model installs: <strong>{"Enabled" if hybrid_enabled else "Disabled"}</strong> (default: enabled).</p>'
                   '<p>When a model exceeds GPU memory, llama.cpp can keep some GGUF layers in system RAM. '
@@ -6547,12 +6568,16 @@ import urllib.request
 import uuid
 from model_artifacts import artifact_sets, SAFE_PATH
 from hybrid_memory import memory_plan
+from engine_runtime import strata_family, strata_image
 
 
 AUTHORS = ("bartowski", "unsloth", "mradermacher")
 USER_AGENT = {"User-Agent": "local-ai-model-switcher/2"}
 MAX_RESULTS = 10
-SEARCH_RESULTS = 40
+SEARCH_RESULTS = 200
+STRATA_REPO_LIMIT = 120
+STRATA_SEARCH_TERMS = ("Qwen3.6-35B-A3B", "Qwen3.8-Flash-Next", "Inkling-2-Mini")
+SEARCH_ENGINES = ("any", "llama_cpp", "strata", "vllm")
 REPO_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}"
 MIN_ENGINE_BUILD = {"inkling-2-mini": 12600}
 
@@ -6630,7 +6655,11 @@ class CatalogDiscovery:
             db.execute("UPDATE catalog_refreshes SET status='interrupted', ended_at=? WHERE status='running'", (utc_now(),))
             db.execute("""CREATE TABLE IF NOT EXISTS model_searches (
                 id TEXT PRIMARY KEY, started_at TEXT NOT NULL, ended_at TEXT,
-                query TEXT NOT NULL, status TEXT NOT NULL, error TEXT, items_json TEXT)""")
+                query TEXT NOT NULL, status TEXT NOT NULL, error TEXT, items_json TEXT,
+                engine TEXT NOT NULL DEFAULT 'any')""")
+            search_columns = {row[1] for row in db.execute("PRAGMA table_info(model_searches)")}
+            if "engine" not in search_columns:
+                db.execute("ALTER TABLE model_searches ADD COLUMN engine TEXT NOT NULL DEFAULT 'any'")
             db.execute("UPDATE model_searches SET status='interrupted', ended_at=? WHERE status='running'", (utc_now(),))
 
     def connect(self):
@@ -6660,7 +6689,7 @@ class CatalogDiscovery:
         with self.connect() as db:
             row = db.execute("SELECT * FROM model_searches ORDER BY started_at DESC, rowid DESC LIMIT 1").fetchone()
         if not row:
-            return {"status": "not searched", "items": [], "query": "", "error": None}
+            return {"status": "not searched", "items": [], "query": "", "engine": "any", "error": None}
         result = dict(row)
         result["items"] = json.loads(result.pop("items_json") or "[]")
         installed = {(item["repo"], item["sha256"]) for item in self.model_manager.installed()}
@@ -6671,25 +6700,52 @@ class CatalogDiscovery:
                                         self.model_manager.hybrid_enabled()))
         return result
 
-    def start_search(self, query):
-        query = normalize_search(query)
+    def start_search(self, query, engine="any"):
+        if engine not in SEARCH_ENGINES:
+            raise ValueError("Choose a supported engine filter")
+        query = normalize_search(query) if query.strip() else ""
+        if not query and engine != "strata":
+            raise ValueError("Enter a model or repository, or choose Strata to browse compatible families")
         with self.lock:
             if self.busy:
                 raise RuntimeError("Another Hugging Face search is running")
             run_id = str(uuid.uuid4())
             with self.connect() as db:
-                db.execute("INSERT INTO model_searches(id,started_at,query,status) VALUES(?,?,?,?)",
-                           (run_id, utc_now(), query, "running"))
+                db.execute("INSERT INTO model_searches(id,started_at,query,status,engine) VALUES(?,?,?,?,?)",
+                           (run_id, utc_now(), query, "running", engine))
             self.busy = True
-        threading.Thread(target=self._search, args=(run_id, query), daemon=True).start()
+        threading.Thread(target=self._search, args=(run_id, query, engine), daemon=True).start()
         return run_id
 
-    def _search(self, run_id, query):
+    def _search(self, run_id, query, engine="any"):
         try:
             hardware = self.model_manager.hardware()
             hybrid_enabled = self.model_manager.hybrid_enabled()
-            if re.fullmatch(REPO_PATTERN, query):
+            if engine == "strata":
+                strata_image(hardware)  # No Strata container is available for some GPUs and CPU-only hosts.
+            if query and re.fullmatch(REPO_PATTERN, query):
                 repos = [{"id": query}]
+            elif engine == "strata":
+                repos = []
+                seen = set()
+                terms = query.lower().split()
+                for family in STRATA_SEARCH_TERMS:
+                    url = "https://huggingface.co/api/models?" + urllib.parse.urlencode(
+                        {"search": family, "sort": "downloads", "direction": "-1", "limit": 100})
+                    summaries = fetch_json(url)
+                    if not isinstance(summaries, list):
+                        raise ValueError("Hugging Face search returned an unexpected response")
+                    for summary in summaries:
+                        repo = summary.get("id", "")
+                        if (not isinstance(repo, str) or repo in seen or "gguf" not in repo.lower() or
+                                not all(term in repo.lower() for term in terms)):
+                            continue
+                        seen.add(repo)
+                        repos.append(summary)
+                        if len(repos) >= STRATA_REPO_LIMIT:
+                            break
+                    if len(repos) >= STRATA_REPO_LIMIT:
+                        break
             else:
                 url = "https://huggingface.co/api/models?" + urllib.parse.urlencode(
                     {"search": query, "sort": "downloads", "direction": "-1", "limit": 40})
@@ -6723,17 +6779,22 @@ class CatalogDiscovery:
                          **memory_plan(hardware, entry["size"], entry["format"], hybrid_enabled),
                          "disk_fits": entry["size"] * 1.2 <= hardware.get("disk_free_gib", 0) * 2**30,
                          }
-                        for entry in artifacts]
-            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-                batches = list(pool.map(inspect, repos[:20]))
+                        for entry in artifacts
+                        if ((engine == "any") or
+                            (engine == "llama_cpp" and entry["format"].startswith("gguf")) or
+                            (engine == "vllm" and entry["format"] == "safetensors") or
+                            (engine == "strata" and entry["format"] == "gguf" and
+                             strata_family(repo, entry["file"], entry["format"]))) ]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                batches = list(pool.map(inspect, repos[:STRATA_REPO_LIMIT if engine == "strata" else 20]))
             items = [item for batch in batches for item in batch]
             # Exact repository searches show all verified variants; broad searches
             # keep a couple of small variants per repository for useful diversity.
-            if not re.fullmatch(REPO_PATTERN, query):
+            if not query or not re.fullmatch(REPO_PATTERN, query):
                 counts = {}
                 limited = []
                 for item in items:
-                    if counts.get(item["repo"], 0) >= 2:
+                    if counts.get(item["repo"], 0) >= (3 if engine == "strata" else 2):
                         continue
                     counts[item["repo"]] = counts.get(item["repo"], 0) + 1
                     limited.append(item)
