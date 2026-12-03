@@ -1,5 +1,33 @@
 /* Poll the active engine without reloading model controls. */
 (() => {
+  const model = document.querySelector('[data-model-selector]');
+  const engine = document.querySelector('[data-engine-selector]');
+  const engineNote = document.querySelector('[data-engine-note]');
+  if (model && engine && engineNote) {
+    const labels = {llama_cpp: 'llama.cpp', strata: 'Strata', vllm: 'vLLM'};
+    function updateEngineChoices() {
+      const selected = model.selectedOptions[0];
+      if (!selected) return;
+      const names = (selected.dataset.engines || '').split(',').filter(Boolean);
+      const current = selected.dataset.currentEngine;
+      engine.replaceChildren(...names.map(name => {
+        const option = document.createElement('option');
+        option.value = name;
+        option.textContent = labels[name] || name;
+        option.selected = name === current;
+        return option;
+      }));
+      engine.disabled = names.length < 2;
+      const link = engineNote.querySelector('a');
+      engineNote.textContent = selected.dataset.engineNote || '';
+      if (link) {
+        engineNote.append(' ');
+        engineNote.append(link);
+      }
+    }
+    model.addEventListener('change', updateEngineChoices);
+    updateEngineChoices();
+  }
   const panel = document.querySelector('[data-engine-metrics]');
   if (!panel) return;
   const status = panel.querySelector('[data-engine-status]');

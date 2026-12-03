@@ -53,20 +53,26 @@ def installed_model_identity(item):
             f'{hugging_face_source(item.get("repo"))}')
 
 
+def selectable_engines(item, hardware=None):
+    """Engines actually selectable for this installed model and host."""
+    if item.get("format", "gguf") != "gguf":
+        return ("vllm",)
+    choices = ["llama_cpp"]
+    if strata_family(item.get("repo", ""), item.get("filename", ""), "gguf"):
+        try:
+            strata_image(hardware or {})
+        except ValueError:
+            pass
+        else:
+            choices.append("strata")
+    return tuple(choices)
+
+
 def activate_form(item, csrf, hardware=None):
     mode = "hf-" + item["candidate_id"]
     engine = item.get("engine") or ("vllm" if item.get("format") == "safetensors" else "llama_cpp")
-    choices = ""
-    if item.get("format", "gguf") == "gguf":
-        choices = f'<option value="llama_cpp"{" selected" if engine == "llama_cpp" else ""}>llama.cpp</option>'
-        supported = bool(strata_family(item.get("repo", ""), item.get("filename", ""), "gguf"))
-        if supported:
-            try:
-                strata_image(hardware or {})
-            except ValueError:
-                supported = False
-        if supported:
-            choices += f'<option value="strata"{" selected" if engine == "strata" else ""}>Strata</option>'
+    choices = "".join(f'<option value="{name}"{" selected" if engine == name else ""}>{"llama.cpp" if name == "llama_cpp" else "Strata"}</option>'
+                      for name in selectable_engines(item, hardware) if name != "vllm")
     selector = (f'<label>Engine <select name="engine">{choices}</select></label>' if choices else
                 f'<span class="note">Engine: {esc(engine)}</span>')
     return (f'<form class="model-primary-action" method="post" action="/switch">'
@@ -246,12 +252,14 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
     if engine.get("update_available") and not engine.get("busy"):
         engine_action = (f'<form method="post" action="/models/engine/update"><input type="hidden" name="token" value="{esc(csrf)}">'
                          '<button type="submit">Download and apply llama.cpp update</button></form>')
-    engine_box = (f'<h2>Model engine updates</h2><p>llama.cpp CUDA 13: <strong>{esc(engine_status)}</strong> · '
+    engine_box = (f'<h2>llama.cpp engine updates</h2><p>CUDA 13 image: <strong>{esc(engine_status)}</strong> · '
                   f'Installed build: {esc(engine.get("local_build"))} · Last checked UTC: {esc(engine.get("checked_at"))}</p>'
                   '<p class="note">The check runs automatically when this page opens and every six hours thereafter. Applying an update pulls the current image, '
                   'recreates the built-in llama.cpp containers, and may briefly interrupt the active model. '
                   'The previous image is restored if the active model does not become ready. '
                   'Models installed from discoveries use the updated engine when next activated after switching away. '
+                  'This check is for llama.cpp CUDA 13 regardless of which engine is active. '
+                  'Strata uses a pinned image version from the installed switcher release; this button does not update it. '
                   'vLLM and ComfyUI have separate engines and are not changed by this button.</p>'
                   f'<form method="post" action="/models/engine/check"><input type="hidden" name="token" value="{esc(csrf)}">'
                   '<button type="submit">Check engine updates now</button></form>' + engine_action

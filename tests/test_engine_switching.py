@@ -10,7 +10,7 @@ from engine_runtime import parse_prometheus, strata_family, strata_image
 with patch.dict(os.environ, {"BENCHMARK_API_KEY": "legacy-test-key"}):
     from fairness_gateway import list_model_alias, resolve_model_alias
 from model_catalog import ModelManager
-from model_views import activate_form
+from model_views import activate_form, selectable_engines
 
 
 class EngineSwitchingTests(unittest.TestCase):
@@ -24,9 +24,13 @@ class EngineSwitchingTests(unittest.TestCase):
         self.assertIn("cuda13", strata_image(hardware))
         item = {"candidate_id": "example", "alias": "local-example", "format": "gguf", "engine": "llama_cpp",
                 "repo": "owner/Huihui-Qwen3.6-35B-A3B-GGUF", "filename": "model.Q3_K.gguf"}
+        self.assertEqual(selectable_engines(item, hardware), ("llama_cpp", "strata"))
         self.assertIn('value="strata"', activate_form(item, "token", hardware))
         item["repo"] = "owner/Unknown-GGUF"
+        self.assertEqual(selectable_engines(item, hardware), ("llama_cpp",))
         self.assertNotIn('value="strata"', activate_form(item, "token", hardware))
+        item["format"] = "safetensors"
+        self.assertEqual(selectable_engines(item, hardware), ("vllm",))
 
     def test_strata_container_uses_existing_model_read_only_and_private_data(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {

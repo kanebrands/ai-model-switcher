@@ -1686,9 +1686,11 @@ class Handler(BaseHTTPRequestHandler):
         badge_label = {"ready": "Ready to use", "loading": "Loading model", "failed": "Model failed",
                        "idle": "No active workload", "unavailable": "Status unavailable"}.get(snapshot["state"], "Status unavailable")
         try:
-            fingerprint = MODEL_MANAGER.hardware().get("fingerprint")
+            hardware_info = MODEL_MANAGER.hardware()
+            fingerprint = hardware_info.get("fingerprint")
             contexts = CONTEXT_TUNER.contexts(fingerprint)
         except (RuntimeError, ValueError, KeyError):
+            hardware_info = {}
             contexts = {}
         def context_text(which):
             item = contexts.get(which) or {}
@@ -1730,10 +1732,37 @@ class Handler(BaseHTTPRequestHandler):
         else:
             profile_banner = ('<div class="profile-summary"><strong>No task profile loaded</strong>'
                               '<span><a href="/profiles">Choose a profile</a> to assign models for text, image, video, and audio tasks.</span></div>')
+        selected_mode = snapshot.get("mode") if snapshot.get("mode") in model_labels else next(iter(model_labels), None)
+        managed_by_mode = {"hf-" + item["candidate_id"]: item for item in managed}
+        engine_labels = {"llama_cpp": "llama.cpp", "strata": "Strata", "vllm": "vLLM"}
+        def engine_choice(which):
+            item = managed_by_mode.get(which)
+            if item:
+                choices = model_views.selectable_engines(item, hardware_info)
+                current = item.get("engine") or choices[0]
+                if len(choices) > 1:
+                    note = "Choose the engine for this installed GGUF. Switching restarts its container and checks readiness; failure restores the previous engine."
+                elif item.get("format") != "gguf":
+                    note = "This Safetensors model runs with vLLM."
+                else:
+                    note = "Strata is unavailable for this model or detected hardware. Find models lists compatible GGUF choices."
+                return choices, current, note
+            current = active_engine(which) or "vllm"
+            note = ("This installer model uses its existing engine. To choose Strata, install a compatible single-file GGUF on Find models."
+                    if current == "llama_cpp" else "This installer model runs with vLLM; its engine cannot be changed here.")
+            return (current,), current, note
         model_options = "".join(
-            f'<option value="{h(which)}" {"selected" if contexts.get(which, {}).get("running") else ""}>'
+            f'<option value="{h(which)}" data-engines="{h(",".join(engine_choice(which)[0]))}" '
+            f'data-current-engine="{h(engine_choice(which)[1])}" data-engine-note="{h(engine_choice(which)[2])}"'
+            f'{" selected" if which == selected_mode else ""}>'
             f'{h(label)} · {h(context_text(which))}</option>'
             for which, label in model_labels.items())
+        selected_choices, selected_engine, selected_note = engine_choice(selected_mode) if selected_mode else (("llama_cpp",), "llama_cpp", "No language model is installed.")
+        engine_options = "".join(f'<option value="{h(name)}"{" selected" if name == selected_engine else ""}>'
+                                 f'{h(engine_labels[name])}</option>' for name in selected_choices)
+        running_engine = active_engine(snapshot.get("mode"))
+        running_engine_note = (f'<p class="active-detail">Running engine: <strong>{h(engine_labels.get(running_engine, running_engine))}</strong></p>'
+                               if running_engine else '')
         context_rows = "".join(
             f'<tr><td>{h(label)}</td><td>{h(context_text(which))}</td></tr>'
             for which, label in model_labels.items())
@@ -1836,19 +1865,19 @@ class Handler(BaseHTTPRequestHandler):
         home_style += ".engine-metrics{margin-top:1.5rem;padding:1.2rem 0;border-top:1px solid #365056}.engine-metrics h2{margin:.2rem 0}.engine-metric-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));gap:.65rem}.engine-metric{background:#122126;border:1px solid #344b50;border-radius:.55rem;padding:.7rem}.engine-metric span{display:block;color:#b5c8c7;font-size:.78rem}.engine-metric strong{font-size:1.15rem}"
         home_style += ".active-caption{font-size:.83rem;font-weight:750;color:#d4e3db}.active-badge:not(.is-ready){background:#443926;border-color:#987445;color:#ffe1ad}.active-badge:not(.is-ready):before{background:#f0b967;box-shadow:0 0 0 3px #f0b96726}.active-badge.is-failed{background:#492a2a;border-color:#a85b55;color:#ffcbc5}.active-badge.is-failed:before{background:#f28b83}.active-detail{margin:.45rem 0;color:#d5e0db}.api-connection{display:flex;gap:.75rem 1.2rem;flex-wrap:wrap;align-items:end;margin-top:.7rem}.api-connection label{display:grid;gap:.2rem;color:#cad9d5;font-size:.82rem}.api-connection input{width:min(100%,22rem);font-family:ui-monospace,SFMono-Regular,monospace;font-size:.88rem}.api-connection .api-base{width:min(100%,28rem)}.api-note{font-size:.84rem;color:#c4d5d0;margin:.45rem 0 0}"
         home_style += ".api-connection{display:grid;grid-template-columns:minmax(0,12rem) minmax(0,1fr);gap:1rem;align-items:start}.api-connection label{min-width:0;margin:0}.api-connection input[type=text]{width:100%;max-width:none}.api-port{display:block;color:#e8ba78;font-size:.78rem;font-weight:700}@media(max-width:680px){.api-connection{grid-template-columns:1fr}}"
-        home_style += ".profile-summary{display:grid;gap:.2rem;margin:.8rem 0;padding:.7rem .9rem;border:1px solid #466066;border-radius:.6rem;background:#102024c9;color:#dce9e4}.profile-summary span{font-size:.88rem;overflow-wrap:anywhere}.profile-summary small{color:#b6c9c3;font-size:.78rem}"
+        home_style += ".profile-summary{display:grid;gap:.2rem;margin:.8rem 0;padding:.7rem .9rem;border:1px solid #466066;border-radius:.6rem;background:#102024c9;color:#dce9e4}.profile-summary span{font-size:.88rem;overflow-wrap:anywhere}.profile-summary small{color:#b6c9c3;font-size:.78rem}.engine-picker-row{display:flex;align-items:end;gap:.75rem;flex-wrap:wrap}.engine-picker-row label{min-width:12rem;flex:1 1 12rem;margin:0}.engine-picker-row button{flex:0 0 auto}.engine-picker-note{display:block;margin:.25rem 0 .75rem;color:#b6c9c3;font-size:.86rem}"
         page = f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AI Model Switcher</title><style>{benchmark_views.STYLE}{home_style}{sharing_views.USAGE_STYLE}</style>
 <main><nav aria-label="Main navigation"><a href="/">AI Model Switcher</a><a href="/models">Find models</a><a href="/benchmarks">Benchmarks</a><a href="/profiles">Task profiles</a><a href="/image-edit">Image editor</a><a href="/sharing">Client sharing</a><a href="/harnesses">Coding harnesses</a></nav>
-<header class="hero"><div class="hero-copy"><div class="eyebrow">Local AI / Control desk</div><h1>AI Model Switcher</h1><p>Manage local workloads and model context from one place.</p><div class="active-line"><span class="active-caption">Active workload</span><span class="active-badge {'is-ready' if snapshot['state'] == 'ready' else 'is-failed' if snapshot['state'] == 'failed' else ''}" data-workload-badge>{h(badge_label)}</span><strong data-workload-label>{h(mode)}</strong></div><p class="active-detail" role="status" data-workload-detail>{h(snapshot['detail'])}</p>{profile_banner}<div class="api-connection"><label>Stable API model ID<input type="text" readonly value="local-llm-api" data-copy-field aria-label="Copyable stable API model ID"></label><label>OpenAI API base URL<input type="text" class="api-base" readonly value="{h(PUBLIC_API_URL)}" data-copy-field aria-label="Copyable OpenAI API base URL">{api_port_note}</label></div><p class="api-note">Use <code>local-llm-api</code> as the model in your harness to reach the currently loaded language model. Wait for “Ready to use” before sending requests.</p></div></header>
+<header class="hero"><div class="hero-copy"><div class="eyebrow">Local AI / Control desk</div><h1>AI Model Switcher</h1><p>Manage local workloads and model context from one place.</p><div class="active-line"><span class="active-caption">Active workload</span><span class="active-badge {'is-ready' if snapshot['state'] == 'ready' else 'is-failed' if snapshot['state'] == 'failed' else ''}" data-workload-badge>{h(badge_label)}</span><strong data-workload-label>{h(mode)}</strong></div><p class="active-detail" role="status" data-workload-detail>{h(snapshot['detail'])}</p>{running_engine_note}{profile_banner}<div class="api-connection"><label>Stable API model ID<input type="text" readonly value="local-llm-api" data-copy-field aria-label="Copyable stable API model ID"></label><label>OpenAI API base URL<input type="text" class="api-base" readonly value="{h(PUBLIC_API_URL)}" data-copy-field aria-label="Copyable OpenAI API base URL">{api_port_note}</label></div><p class="api-note">Use <code>local-llm-api</code> as the model in your harness to reach the currently loaded language model. Wait for “Ready to use” before sending requests.</p></div></header>
 <script src="/assets/operation_poll.js?v=queue-2" defer></script>
-<script src="/assets/engine_metrics.js?v=1" defer></script>
+<script src="/assets/engine_metrics.js?v=2" defer></script>
 {'<p class="message" role="status" data-operation-monitor="/operations/status?scope=home">Checking operation status…</p>' if context_status['busy'] or webui_status['checking'] or webui_status['busy'] else ''}
 {webui_card}
 {webui_result}
 {f'<p class="message" role="status">{h(message)}</p>' if message else ''}
 <h2>Choose a workload</h2><div class="home-grid"><section class="card"><h3>Language model</h3>
-<form method="post" action="/switch"><input type="hidden" name="token" value="{h(CSRF)}"><label for="model">LLM model and saved context</label><br><select id="model" name="mode">{model_options}</select><button type="submit">Use selected model</button></form>
+<form method="post" action="/switch"><input type="hidden" name="token" value="{h(CSRF)}"><label for="model">LLM model and saved context</label><br><select id="model" name="mode" data-model-selector>{model_options}</select><div class="engine-picker-row"><label for="engine-choice">Inference engine<select id="engine-choice" name="engine" data-engine-selector{"" if len(selected_choices) > 1 else " disabled"}>{engine_options}</select></label><button type="submit">Use selected model</button></div><small class="engine-picker-note" data-engine-note>{h(selected_note)} <a href="/models?tab=language">Find models</a></small></form>
 <details><summary>Context for every model before loading</summary><table><tr><th>Model</th><th>Context</th></tr>{context_rows}</table></details>
 {'' if not available_builtin('media') else '<div class="home-actions"><span class="note">Image and video workflow</span>'}
 {'' if not available_builtin('media') else f'''<form method="post" action="/switch"><input type="hidden" name="token" value="{h(CSRF)}"><button name="mode" value="media">Use ComfyUI</button></form></div>'''}
@@ -5639,6 +5668,34 @@ ENGINE_RUNTIME
 cat > "$INSTALL_DIR/gpu_control/engine_metrics.js" <<'ENGINE_METRICS_JS'
 /* Poll the active engine without reloading model controls. */
 (() => {
+  const model = document.querySelector('[data-model-selector]');
+  const engine = document.querySelector('[data-engine-selector]');
+  const engineNote = document.querySelector('[data-engine-note]');
+  if (model && engine && engineNote) {
+    const labels = {llama_cpp: 'llama.cpp', strata: 'Strata', vllm: 'vLLM'};
+    function updateEngineChoices() {
+      const selected = model.selectedOptions[0];
+      if (!selected) return;
+      const names = (selected.dataset.engines || '').split(',').filter(Boolean);
+      const current = selected.dataset.currentEngine;
+      engine.replaceChildren(...names.map(name => {
+        const option = document.createElement('option');
+        option.value = name;
+        option.textContent = labels[name] || name;
+        option.selected = name === current;
+        return option;
+      }));
+      engine.disabled = names.length < 2;
+      const link = engineNote.querySelector('a');
+      engineNote.textContent = selected.dataset.engineNote || '';
+      if (link) {
+        engineNote.append(' ');
+        engineNote.append(link);
+      }
+    }
+    model.addEventListener('change', updateEngineChoices);
+    updateEngineChoices();
+  }
   const panel = document.querySelector('[data-engine-metrics]');
   if (!panel) return;
   const status = panel.querySelector('[data-engine-status]');
@@ -5842,20 +5899,26 @@ def installed_model_identity(item):
             f'{hugging_face_source(item.get("repo"))}')
 
 
+def selectable_engines(item, hardware=None):
+    """Engines actually selectable for this installed model and host."""
+    if item.get("format", "gguf") != "gguf":
+        return ("vllm",)
+    choices = ["llama_cpp"]
+    if strata_family(item.get("repo", ""), item.get("filename", ""), "gguf"):
+        try:
+            strata_image(hardware or {})
+        except ValueError:
+            pass
+        else:
+            choices.append("strata")
+    return tuple(choices)
+
+
 def activate_form(item, csrf, hardware=None):
     mode = "hf-" + item["candidate_id"]
     engine = item.get("engine") or ("vllm" if item.get("format") == "safetensors" else "llama_cpp")
-    choices = ""
-    if item.get("format", "gguf") == "gguf":
-        choices = f'<option value="llama_cpp"{" selected" if engine == "llama_cpp" else ""}>llama.cpp</option>'
-        supported = bool(strata_family(item.get("repo", ""), item.get("filename", ""), "gguf"))
-        if supported:
-            try:
-                strata_image(hardware or {})
-            except ValueError:
-                supported = False
-        if supported:
-            choices += f'<option value="strata"{" selected" if engine == "strata" else ""}>Strata</option>'
+    choices = "".join(f'<option value="{name}"{" selected" if engine == name else ""}>{"llama.cpp" if name == "llama_cpp" else "Strata"}</option>'
+                      for name in selectable_engines(item, hardware) if name != "vllm")
     selector = (f'<label>Engine <select name="engine">{choices}</select></label>' if choices else
                 f'<span class="note">Engine: {esc(engine)}</span>')
     return (f'<form class="model-primary-action" method="post" action="/switch">'
@@ -6035,12 +6098,14 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
     if engine.get("update_available") and not engine.get("busy"):
         engine_action = (f'<form method="post" action="/models/engine/update"><input type="hidden" name="token" value="{esc(csrf)}">'
                          '<button type="submit">Download and apply llama.cpp update</button></form>')
-    engine_box = (f'<h2>Model engine updates</h2><p>llama.cpp CUDA 13: <strong>{esc(engine_status)}</strong> · '
+    engine_box = (f'<h2>llama.cpp engine updates</h2><p>CUDA 13 image: <strong>{esc(engine_status)}</strong> · '
                   f'Installed build: {esc(engine.get("local_build"))} · Last checked UTC: {esc(engine.get("checked_at"))}</p>'
                   '<p class="note">The check runs automatically when this page opens and every six hours thereafter. Applying an update pulls the current image, '
                   'recreates the built-in llama.cpp containers, and may briefly interrupt the active model. '
                   'The previous image is restored if the active model does not become ready. '
                   'Models installed from discoveries use the updated engine when next activated after switching away. '
+                  'This check is for llama.cpp CUDA 13 regardless of which engine is active. '
+                  'Strata uses a pinned image version from the installed switcher release; this button does not update it. '
                   'vLLM and ComfyUI have separate engines and are not changed by this button.</p>'
                   f'<form method="post" action="/models/engine/check"><input type="hidden" name="token" value="{esc(csrf)}">'
                   '<button type="submit">Check engine updates now</button></form>' + engine_action
