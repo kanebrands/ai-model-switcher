@@ -83,10 +83,13 @@ def installed_model_identity(item, hardware=None, engine_images=()):
 
 def selectable_engines(item, hardware=None):
     """Engines actually selectable for this installed model and host."""
-    if item.get("format", "gguf") != "gguf":
+    model_format = item.get("format", "gguf")
+    if model_format == "safetensors":
         return ("vllm",)
+    if not model_format.startswith("gguf"):
+        return ()
     choices = ["llama_cpp"]
-    if strata_family(item.get("repo", ""), item.get("filename", ""), "gguf"):
+    if model_format == "gguf" and strata_family(item.get("repo", ""), item.get("filename", ""), "gguf"):
         try:
             strata_image(hardware or {})
         except ValueError:
@@ -252,7 +255,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
           media_suggestions=(), media_jobs=(), comfy_url="", discovery=None, engine=None, search=None,
           hybrid_enabled=True, active_models=(), message="", media_query="", civitai=None,
           civitai_installed=(), civitai_jobs=(), civitai_token_set=False, media_search=None,
-          audio_search=None, audio_jobs=(), media_owned=(), strata=None, engine_images=(), search_page=1):
+          audio_search=None, audio_jobs=(), media_owned=(), strata=None, vllm=None, engine_images=(), search_page=1):
     selected_on = " selected" if prefer_ablit else ""
     selected_off = "" if prefer_ablit else " selected"
     hardware_line = (f'<h2>Detected hardware</h2><p>GPU: <strong>{esc(hardware["gpu"] or "unavailable")}</strong> · '
@@ -334,6 +337,29 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                    '<button type="submit">Check Strata updates</button></form>' + strata_action +
                    (f'<p>Latest Strata update: <strong>{esc(strata_job.get("status"))}</strong> · '
                     f'{esc(strata_job.get("stage"))} · {esc(strata_job.get("error"))}</p>' if strata_job else '') + '</div>')
+    vllm = vllm or {"checking": False, "busy": False, "update_available": None,
+                    "error": None, "job": None, "variant": None}
+    vllm_status = ("Checking Docker Hub…" if vllm.get("checking") else
+                   "Update available" if vllm.get("update_available") else
+                   "Current" if vllm.get("update_available") is False else "Not checked")
+    if vllm.get("error"):
+        vllm_status = "Update check unavailable: " + str(vllm["error"])
+    vllm_job = vllm.get("job") or {}
+    vllm_action = (f'<form method="post" action="/models/vllm/update"><input type="hidden" name="token" value="{esc(csrf)}">'
+                   '<button type="submit">Download and apply vLLM update</button></form>'
+                   if vllm.get("update_available") and not vllm.get("busy") and not vllm.get("checking") else '')
+    engine_box += (f'<div class="strata-updates"><h3>vLLM updates</h3><p><strong>{esc(vllm_status)}</strong> · '
+                   f'Image: {esc(vllm.get("image"))} · Platform: {esc(vllm.get("variant"))} · '
+                   f'Last checked UTC: {esc(vllm.get("checked_at"))}</p>'
+                   '<p class="note">Checks the official Docker Hub image for the detected NVIDIA CUDA or CPU platform. '
+                   'Applying an update can briefly interrupt an active installer vLLM model; readiness is checked and the previous image is restored if it fails. '
+                   'Switcher-installed Safetensors models use the updated image when next activated. '
+                   'An active switcher-installed model continues on its current image until you switch away and back. '
+                   'This does not update llama.cpp, Strata, or ComfyUI.</p>'
+                   f'<form method="post" action="/models/vllm/check"><input type="hidden" name="token" value="{esc(csrf)}">'
+                   '<button type="submit">Check vLLM updates</button></form>' + vllm_action +
+                   (f'<p>Latest vLLM update: <strong>{esc(vllm_job.get("status"))}</strong> · '
+                    f'{esc(vllm_job.get("stage"))} · {esc(vllm_job.get("error"))}</p>' if vllm_job else '') + '</div>')
     rows = []
     installing = {job["candidate_id"]: job["status"] for job in jobs if job["status"] in ("queued", "running")}
     for number, item in enumerate(suggestions, 1):

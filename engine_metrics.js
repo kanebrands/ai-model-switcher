@@ -2,37 +2,31 @@
 (() => {
   const model = document.querySelector('[data-model-selector]');
   const engine = document.querySelector('[data-engine-selector]');
-  const engineNote = document.querySelector('[data-engine-note]');
-  if (model && engine && engineNote) {
-    const labels = {llama_cpp: 'llama.cpp', strata: 'Strata', vllm: 'vLLM'};
-    function updateEngineChoices() {
-      const selected = model.selectedOptions[0];
-      if (!selected) return;
-      const names = (selected.dataset.engines || '').split(',').filter(Boolean);
-      const current = selected.dataset.currentEngine;
-      engine.replaceChildren(...names.map(name => {
-        const option = document.createElement('option');
-        option.value = name;
-        option.textContent = labels[name] || name;
-        option.selected = name === current;
-        return option;
-      }));
-      engine.disabled = names.length < 2;
-      const link = engineNote.querySelector('a');
-      engineNote.textContent = selected.dataset.engineNote || '';
-      if (link) {
-        engineNote.append(' ');
-        engineNote.append(link);
+  if (model && engine) {
+    function filterModels() {
+      const selected = model.value;
+      let first = null;
+      let previousVisible = false;
+      for (const option of model.options) {
+        const compatible = (option.dataset.engines || '').split(',').includes(engine.value);
+        option.hidden = !compatible;
+        option.disabled = !compatible;
+        if (compatible && first === null) first = option.value;
+        if (compatible && option.value === selected) previousVisible = true;
       }
+      if (!previousVisible && first !== null) model.value = first;
+      model.disabled = first === null;
+      const button = model.form.querySelector('button[type="submit"]');
+      if (button) button.disabled = first === null;
     }
-    model.addEventListener('change', updateEngineChoices);
-    updateEngineChoices();
+    engine.addEventListener('change', filterModels);
+    filterModels();
   }
   const panel = document.querySelector('[data-engine-metrics]');
   if (!panel) return;
   const status = panel.querySelector('[data-engine-status]');
   const values = panel.querySelector('[data-engine-values]');
-  const initial = panel.querySelector('h2').textContent.startsWith('Strata') ? 'strata' : 'llama_cpp';
+  const initial = panel.dataset.engine;
   const percent = new Set(['strata:last_hit_rate', 'strata:gpu_util', 'vllm:kv_cache_usage_perc']);
   async function poll() {
     if (!document.hidden) {

@@ -100,6 +100,7 @@ for target, marker, file in (
     ("gpu_control/model_views.py", "MODEL_VIEWS", "model_views.py"),
     ("gpu_control/catalog_discovery.py", "CATALOG_DISCOVERY", "catalog_discovery.py"),
     ("gpu_control/engine_updates.py", "ENGINE_UPDATES", "engine_updates.py"),
+    ("gpu_control/vllm_updates.py", "VLLM_UPDATES", "vllm_updates.py"),
     ("gpu_control/webui_updates.py", "WEBUI_UPDATES", "webui_updates.py"),
     ("gpu_control/sharing.py", "SHARING_POLICY", "sharing.py"),
     ("gpu_control/sharing_views.py", "SHARING_VIEWS", "sharing_views.py"),
@@ -123,6 +124,7 @@ for target, marker, file in (
 ):
     modules += f"\ncat > \"$INSTALL_DIR/{target}\" <<'{marker}'\n{(root / file).read_text().rstrip()}\n{marker}\n"
 modules += f"\ncat > \"$INSTALL_DIR/gpu_control/update-engine.sh\" <<'ENGINE_UPDATE_SCRIPT'\n{(root / 'update-engine.sh').read_text().rstrip()}\nENGINE_UPDATE_SCRIPT\n"
+modules += f"\ncat > \"$INSTALL_DIR/gpu_control/update-vllm.sh\" <<'VLLM_UPDATE_SCRIPT'\n{(root / 'update-vllm.sh').read_text().rstrip()}\nVLLM_UPDATE_SCRIPT\n"
 modules += f"\ncat > \"$INSTALL_DIR/gpu_control/update-webui.sh\" <<'WEBUI_UPDATE_SCRIPT'\n{(root / 'update-webui.sh').read_text().rstrip()}\nWEBUI_UPDATE_SCRIPT\n"
 modules += f"\ncat > \"$INSTALL_DIR/gpu_control/tune-parallel.sh\" <<'PARALLEL_TUNE_SCRIPT'\n{(root / 'tune-parallel.sh').read_text().rstrip()}\nPARALLEL_TUNE_SCRIPT\n"
 modules += f"\ncat > \"$INSTALL_DIR/gpu_control/tune-context.sh\" <<'CONTEXT_TUNE_SCRIPT'\n{(root / 'tune-context.sh').read_text().rstrip()}\nCONTEXT_TUNE_SCRIPT\n"

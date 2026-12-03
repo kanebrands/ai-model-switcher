@@ -32,6 +32,8 @@ class EngineSwitchingTests(unittest.TestCase):
         self.assertNotIn('value="strata"', activate_form(item, "token", hardware))
         item["format"] = "safetensors"
         self.assertEqual(selectable_engines(item, hardware), ("vllm",))
+        item["format"] = "gguf-sharded"
+        self.assertEqual(selectable_engines(item, hardware), ("llama_cpp",))
 
     def test_strata_container_uses_existing_model_read_only_and_private_data(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {

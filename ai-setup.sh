@@ -686,6 +686,7 @@ services:
       - ./gpu_control/catalog_discovery.py:/app/catalog_discovery.py:ro
       - /sys:/host_sys:ro
       - ./gpu_control/engine_updates.py:/app/engine_updates.py:ro
+      - ./gpu_control/vllm_updates.py:/app/vllm_updates.py:ro
       - ./gpu_control/webui_updates.py:/app/webui_updates.py:ro
       - ./gpu_control/context_tuning.py:/app/context_tuning.py:ro
       - ./gpu_control/media_catalog.py:/app/media_catalog.py:ro
@@ -985,6 +986,7 @@ from media_catalog import MediaManager, MEDIA_BY_ID
 from catalog_discovery import CatalogDiscovery
 from civitai_catalog import CivitaiCatalog
 from engine_updates import EngineUpdates, StrataUpdates
+from vllm_updates import VllmUpdates
 from context_tuning import ContextTuner, context_presets
 from webui_updates import WebUIUpdates
 from sharing import SharingManager, FIELDS
@@ -1307,7 +1309,7 @@ def switch(target, internal=False, engine=None):
         raise ValueError("This workload was not selected at installation")
     if not SELECTED_MODES and workload_state(workloads[target]) == "not created":
         raise ValueError("This workload is not installed")
-    if ENGINE_UPDATES.busy or STRATA_UPDATES.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or MODEL_MANAGER.busy:
+    if ENGINE_UPDATES.busy or STRATA_UPDATES.busy or VLLM_UPDATES.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or MODEL_MANAGER.busy:
         raise RuntimeError("Wait for the model operation or context change to finish before switching models")
     with LOCK:
         if MEDIA_LEASE and not internal:
@@ -1316,21 +1318,19 @@ def switch(target, internal=False, engine=None):
         start_name = workloads[target]
         change = None
         backup = None
-        change_requested = engine is not None and target.startswith("hf-")
-        if engine is not None and not target.startswith("hf-"):
-            raise ValueError("Engine selection is available for installed GGUF models")
-        if change_requested:
+        change_requested = False
+        if engine is not None and target.startswith("hf-"):
             row = next((item for item in MODEL_MANAGER.installed() if item["candidate_id"] == target[3:]), None)
-            if not row or row["format"] != "gguf" or engine not in ("llama_cpp", "strata"):
-                raise ValueError("Choose an installed GGUF model and a supported engine")
+            if not row or engine not in model_views.selectable_engines(row, MODEL_MANAGER.hardware()):
+                raise ValueError("The selected model does not support that engine on this host")
+            change_requested = row["engine"] != engine
             if row["engine"] != engine:
-                from engine_runtime import strata_family
-                if engine == "strata" and not strata_family(row["repo"], row["filename"], row["format"]):
-                    raise ValueError("Strata does not list this model family as supported")
                 image = (MODEL_MANAGER.selected_strata_image(MODEL_MANAGER.hardware()) if engine == "strata" else
                          MODEL_MANAGER.runtime_image(row["format"], row["runtime"]))
                 MODEL_MANAGER._ensure_image(image)
-        change_needed = bool(change_requested and row["engine"] != engine)
+        elif engine is not None and engine != active_engine(target):
+            raise ValueError("The selected installer model does not support that engine")
+        change_needed = change_requested
         if change_needed:
             with MODEL_MANAGER.lock:
                 if MODEL_MANAGER.busy:
@@ -1400,6 +1400,7 @@ CIVITAI = CivitaiCatalog(BENCHMARKS.path, os.environ["MEDIA_MODEL_DIR"], "/app/d
 DISCOVERY = CatalogDiscovery(BENCHMARKS.path, MODEL_MANAGER)
 ENGINE_UPDATES = EngineUpdates(BENCHMARKS.path, os.environ["BENCHMARK_API_KEY"])
 STRATA_UPDATES = StrataUpdates(BENCHMARKS.path, MODEL_MANAGER)
+VLLM_UPDATES = VllmUpdates(BENCHMARKS.path, MODEL_MANAGER)
 CONTEXT_TUNER = ContextTuner(BENCHMARKS.path, MODEL_MANAGER, os.environ["BENCHMARK_API_KEY"])
 WEBUI_UPDATES = WebUIUpdates(BENCHMARKS.path)
 SHARING = SharingManager(BENCHMARKS.path)
@@ -1419,6 +1420,8 @@ def active_engine(mode=None):
     if mode.startswith("hf-"):
         row = next((item for item in MODEL_MANAGER.installed() if item["candidate_id"] == mode[3:]), None)
         return row.get("engine") if row else None
+    if mode in ("llm", "qwen4b", "vision"):
+        return "vllm"
     return "llama_cpp" if mode in ("cpu-tiny", "cpu-4b", "huihui", "flint-iq4", "flint-q3",
                                     "deepseek", "qwen38", "gemma4") else None
 
@@ -1426,10 +1429,11 @@ def active_engine(mode=None):
 def engine_metrics_snapshot():
     mode = active_mode()
     engine = active_engine(mode)
-    if engine not in ("strata", "llama_cpp"):
-        return {"engine": None, "metrics": {}, "status": "No active Strata or llama.cpp engine"}
+    if engine not in ("strata", "llama_cpp", "vllm"):
+        return {"engine": None, "metrics": {}, "status": "No active language engine"}
     name = MODELS[mode][1]
-    request = urllib.request.Request("http://" + name + ":8080/metrics",
+    port = "8000" if engine == "vllm" else "8080"
+    request = urllib.request.Request("http://" + name + ":" + port + "/metrics",
                                      headers={"Authorization": "Bearer " + MODEL_MANAGER.api_key,
                                               "Accept": "text/plain"})
     try:
@@ -1740,27 +1744,20 @@ class Handler(BaseHTTPRequestHandler):
             item = managed_by_mode.get(which)
             if item:
                 choices = model_views.selectable_engines(item, hardware_info)
-                current = item.get("engine") or choices[0]
-                if len(choices) > 1:
-                    note = "Choose the engine for this installed GGUF. Switching restarts its container and checks readiness; failure restores the previous engine."
-                elif item.get("format") != "gguf":
-                    note = "This Safetensors model runs with vLLM."
-                else:
-                    note = "Strata is unavailable for this model or detected hardware. Find models lists compatible GGUF choices."
-                return choices, current, note
-            current = active_engine(which) or "vllm"
-            note = ("This installer model uses its existing engine. To choose Strata, install a compatible single-file GGUF on Find models."
-                    if current == "llama_cpp" else "This installer model runs with vLLM; its engine cannot be changed here.")
-            return (current,), current, note
+                return choices, item.get("engine") or choices[0]
+            current = active_engine(which)
+            return (current,), current
+        available_engines = tuple(name for name in ("llama_cpp", "strata", "vllm")
+                                  if any(name in engine_choice(which)[0] for which in model_labels))
+        selected_engine = engine_choice(selected_mode)[1] if selected_mode else (available_engines[0] if available_engines else "")
         model_options = "".join(
             f'<option value="{h(which)}" data-engines="{h(",".join(engine_choice(which)[0]))}" '
-            f'data-current-engine="{h(engine_choice(which)[1])}" data-engine-note="{h(engine_choice(which)[2])}"'
+            f'{" hidden disabled" if selected_engine not in engine_choice(which)[0] else ""}'
             f'{" selected" if which == selected_mode else ""}>'
             f'{h(label)} · {h(context_text(which))}</option>'
             for which, label in model_labels.items())
-        selected_choices, selected_engine, selected_note = engine_choice(selected_mode) if selected_mode else (("llama_cpp",), "llama_cpp", "No language model is installed.")
         engine_options = "".join(f'<option value="{h(name)}"{" selected" if name == selected_engine else ""}>'
-                                 f'{h(engine_labels[name])}</option>' for name in selected_choices)
+                                 f'{h(engine_labels[name])}</option>' for name in available_engines)
         running_engine = active_engine(snapshot.get("mode"))
         running_engine_note = (f'<p class="active-detail">Running engine: <strong>{h(engine_labels.get(running_engine, running_engine))}</strong></p>'
                                if running_engine else '')
@@ -1769,7 +1766,7 @@ class Handler(BaseHTTPRequestHandler):
             for which, label in model_labels.items())
         context_status = CONTEXT_TUNER.status()
         context_active = None
-        if not (CONTEXT_TUNER.busy or ENGINE_UPDATES.busy or PARALLEL_TUNER.busy):
+        if not (CONTEXT_TUNER.busy or ENGINE_UPDATES.busy or VLLM_UPDATES.busy or PARALLEL_TUNER.busy):
             try:
                 context_active = CONTEXT_TUNER.active(active_mode())
             except (RuntimeError, ValueError, KeyError):
@@ -1851,9 +1848,9 @@ class Handler(BaseHTTPRequestHandler):
             all_usage_panel = sharing_views.usage_panel(all_usage, "all API keys", embedded=True, action="/")
         gpu_present = any(available_builtin(item) for item in ('llm','qwen4b','huihui','flint-iq4','flint-q3','deepseek','qwen38','gemma4','vision','media'))
         engine_name = active_engine()
-        engine_panel = (f'<div class="engine-metrics" data-engine-metrics><h2>{"Strata" if engine_name == "strata" else "llama.cpp"} engine metrics</h2>'
+        engine_panel = (f'<div class="engine-metrics" data-engine-metrics data-engine="{h(engine_name)}"><h2>{h({"strata": "Strata", "llama_cpp": "llama.cpp", "vllm": "vLLM"}.get(engine_name))} engine metrics</h2>'
                         '<p class="note" data-engine-status>Reading engine metrics…</p><div class="engine-metric-grid" data-engine-values></div></div>'
-                        if engine_name in ("strata", "llama_cpp") else '')
+                        if engine_name in ("strata", "llama_cpp", "vllm") else '')
         gpu_card = ('<section class="card">' +
                     ('<h2>Live GPU status</h2><p class="gpu-note">GPU use and VRAM use over recent samples. Temperature and power are current readings. This panel refreshes every five seconds without reloading the switcher controls.</p><iframe class="gpu-frame" src="/gpu/graph" title="Live GPU utilization and memory graph" loading="lazy"></iframe>' if gpu_present else '<h2>API usage</h2>')
                     + engine_panel + all_usage_panel + '</section>')
@@ -1866,19 +1863,19 @@ class Handler(BaseHTTPRequestHandler):
         home_style += ".engine-metrics{margin-top:1.5rem;padding:1.2rem 0;border-top:1px solid #365056}.engine-metrics h2{margin:.2rem 0}.engine-metric-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));gap:.65rem}.engine-metric{background:#122126;border:1px solid #344b50;border-radius:.55rem;padding:.7rem}.engine-metric span{display:block;color:#b5c8c7;font-size:.78rem}.engine-metric strong{font-size:1.15rem}"
         home_style += ".active-caption{font-size:.83rem;font-weight:750;color:#d4e3db}.active-badge:not(.is-ready){background:#443926;border-color:#987445;color:#ffe1ad}.active-badge:not(.is-ready):before{background:#f0b967;box-shadow:0 0 0 3px #f0b96726}.active-badge.is-failed{background:#492a2a;border-color:#a85b55;color:#ffcbc5}.active-badge.is-failed:before{background:#f28b83}.active-detail{margin:.45rem 0;color:#d5e0db}.api-connection{display:flex;gap:.75rem 1.2rem;flex-wrap:wrap;align-items:end;margin-top:.7rem}.api-connection label{display:grid;gap:.2rem;color:#cad9d5;font-size:.82rem}.api-connection input{width:min(100%,22rem);font-family:ui-monospace,SFMono-Regular,monospace;font-size:.88rem}.api-connection .api-base{width:min(100%,28rem)}.api-note{font-size:.84rem;color:#c4d5d0;margin:.45rem 0 0}"
         home_style += ".api-connection{display:grid;grid-template-columns:minmax(0,12rem) minmax(0,1fr);gap:1rem;align-items:start}.api-connection label{min-width:0;margin:0}.api-connection input[type=text]{width:100%;max-width:none}.api-port{display:block;color:#e8ba78;font-size:.78rem;font-weight:700}@media(max-width:680px){.api-connection{grid-template-columns:1fr}}"
-        home_style += ".profile-summary{display:grid;gap:.2rem;margin:.8rem 0;padding:.7rem .9rem;border:1px solid #466066;border-radius:.6rem;background:#102024c9;color:#dce9e4}.profile-summary span{font-size:.88rem;overflow-wrap:anywhere}.profile-summary small{color:#b6c9c3;font-size:.78rem}.engine-picker-row{display:flex;align-items:end;gap:.75rem;flex-wrap:wrap}.engine-picker-row label{min-width:12rem;flex:1 1 12rem;margin:0}.engine-picker-row button{flex:0 0 auto}.engine-picker-note{display:block;margin:.25rem 0 .75rem;color:#b6c9c3;font-size:.86rem}"
+        home_style += ".profile-summary{display:grid;gap:.2rem;margin:.8rem 0;padding:.7rem .9rem;border:1px solid #466066;border-radius:.6rem;background:#102024c9;color:#dce9e4}.profile-summary span{font-size:.88rem;overflow-wrap:anywhere}.profile-summary small{color:#b6c9c3;font-size:.78rem}.engine-picker-row{display:grid;grid-template-columns:minmax(0,1fr);gap:.8rem}.engine-picker-row label{display:grid;gap:.3rem;margin:0}.engine-picker-row select{width:100%}.engine-picker-row button{justify-self:start}.engine-picker-note{display:block;margin:.25rem 0 .75rem;color:#b6c9c3;font-size:.86rem}"
         page = f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AI Model Switcher</title><style>{benchmark_views.STYLE}{home_style}{sharing_views.USAGE_STYLE}</style>
 <main><nav aria-label="Main navigation"><a href="/">AI Model Switcher</a><a href="/models">Find models</a><a href="/benchmarks">Benchmarks</a><a href="/profiles">Task profiles</a><a href="/image-edit">Image editor</a><a href="/sharing">Client sharing</a><a href="/harnesses">Coding harnesses</a></nav>
 <header class="hero"><div class="hero-copy"><div class="eyebrow">Local AI / Control desk</div><h1>AI Model Switcher</h1><p>Manage local workloads and model context from one place.</p><div class="active-line"><span class="active-caption">Active workload</span><span class="active-badge {'is-ready' if snapshot['state'] == 'ready' else 'is-failed' if snapshot['state'] == 'failed' else ''}" data-workload-badge>{h(badge_label)}</span><strong data-workload-label>{h(mode)}</strong></div><p class="active-detail" role="status" data-workload-detail>{h(snapshot['detail'])}</p>{running_engine_note}{profile_banner}<div class="api-connection"><label>Stable API model ID<input type="text" readonly value="local-llm-api" data-copy-field aria-label="Copyable stable API model ID"></label><label>OpenAI API base URL<input type="text" class="api-base" readonly value="{h(PUBLIC_API_URL)}" data-copy-field aria-label="Copyable OpenAI API base URL">{api_port_note}</label></div><p class="api-note">Use <code>local-llm-api</code> as the model in your harness to reach the currently loaded language model. Wait for “Ready to use” before sending requests.</p></div></header>
 <script src="/assets/operation_poll.js?v=queue-2" defer></script>
-<script src="/assets/engine_metrics.js?v=2" defer></script>
+<script src="/assets/engine_metrics.js?v=3" defer></script>
 {'<p class="message" role="status" data-operation-monitor="/operations/status?scope=home">Checking operation status…</p>' if context_status['busy'] or webui_status['checking'] or webui_status['busy'] else ''}
 {webui_card}
 {webui_result}
 {f'<p class="message" role="status">{h(message)}</p>' if message else ''}
 <h2>Choose a workload</h2><div class="home-grid"><section class="card"><h3>Language model</h3>
-<form method="post" action="/switch"><input type="hidden" name="token" value="{h(CSRF)}"><label for="model">LLM model and saved context</label><br><select id="model" name="mode" data-model-selector>{model_options}</select><div class="engine-picker-row"><label for="engine-choice">Inference engine<select id="engine-choice" name="engine" data-engine-selector{"" if len(selected_choices) > 1 else " disabled"}>{engine_options}</select></label><button type="submit">Use selected model</button></div><small class="engine-picker-note" data-engine-note>{h(selected_note)} <a href="/models?tab=language">Find models</a></small></form>
+<form method="post" action="/switch"><input type="hidden" name="token" value="{h(CSRF)}"><div class="engine-picker-row"><label for="engine-choice">Inference engine<select id="engine-choice" name="engine" data-engine-selector>{engine_options}</select></label><label for="model">LLM model and saved context<select id="model" name="mode" data-model-selector>{model_options}</select></label><button type="submit"{" disabled" if not model_options else ""}>Use selected model and engine</button></div><small class="engine-picker-note">Only models compatible with the selected engine are listed. <a href="/models?tab=language">Find models</a></small></form>
 <details><summary>Context for every model before loading</summary><table><tr><th>Model</th><th>Context</th></tr>{context_rows}</table></details>
 {'' if not available_builtin('media') else '<div class="home-actions"><span class="note">Image and video workflow</span>'}
 {'' if not available_builtin('media') else f'''<form method="post" action="/switch"><input type="hidden" name="token" value="{h(CSRF)}"><button name="mode" value="media">Use ComfyUI</button></form></div>'''}
@@ -2080,13 +2077,15 @@ class Handler(BaseHTTPRequestHandler):
                     search = DISCOVERY.latest_search()
                     engine = ENGINE_UPDATES.status()
                     strata = STRATA_UPDATES.status()
+                    vllm = VLLM_UPDATES.status()
                     job_names = {item["candidate_id"]: model_display_name(item) for item in MODEL_MANAGER.installed()}
                     job_names.update({item["id"]: item.get("name") or model_display_name(item)
                                       for item in catalog["items"] + search["items"]})
                     job_names.update({item["id"]: item["name"] for item in BY_ID.values()})
                     active = (any(job["status"] in ("queued", "running") for job in jobs + media) or
                               catalog["status"] == "running" or search["status"] == "running" or
-                              engine["checking"] or engine["busy"] or strata["checking"] or strata["busy"])
+                              engine["checking"] or engine["busy"] or strata["checking"] or strata["busy"] or
+                              vllm["checking"] or vllm["busy"])
                     lines = [f'Text {job_names.get(job["candidate_id"], "Hugging Face model")}: {job["status"]} · {job["stage"]}'
                              for job in jobs if job["status"] in ("queued", "running")][:5]
                     lines += [f'Media {job["candidate_id"]}: {job["status"]} · {job["stage"]}'
@@ -2099,6 +2098,8 @@ class Handler(BaseHTTPRequestHandler):
                         lines.append("Engine check or update running")
                     if strata["checking"] or strata["busy"]:
                         lines.append("Strata check or update running")
+                    if vllm["checking"] or vllm["busy"]:
+                        lines.append("vLLM check or update running")
                     if not lines:
                         latest = jobs[0] if jobs else media[0] if media else None
                         lines = [f'{job_names.get(latest["candidate_id"], latest["candidate_id"])}: {latest["status"]} · {latest["stage"]}' if latest else "Operation finished"]
@@ -2200,6 +2201,7 @@ class Handler(BaseHTTPRequestHandler):
                     DISCOVERY.maybe_refresh(hardware)
                     ENGINE_UPDATES.check_async()
                 STRATA_UPDATES.check_async()
+                VLLM_UPDATES.check_async()
                 try:
                     images = docker("GET", "/images/json")
                     engine_images = {ref for image in images for ref in
@@ -2230,7 +2232,7 @@ class Handler(BaseHTTPRequestHandler):
                                                   media_search={role: MEDIA_MANAGER.latest_search(role) for role in ("image", "inpainting", "video")},
                                                   media_owned=MEDIA_MANAGER.owned(),
                                                   audio_search=AUDIO_SEARCH, audio_jobs=audio_install_jobs(),
-                                                  strata=STRATA_UPDATES.status(), engine_images=engine_images,
+                                                  strata=STRATA_UPDATES.status(), vllm=VLLM_UPDATES.status(), engine_images=engine_images,
                                                   search_page=search_page))
             except Exception as exc:
                 self.send_error(503, f"Recommendations unavailable: {type(exc).__name__}")
@@ -2625,7 +2627,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in ("/switch", "/benchmark", "/context/tune", "/benchmarks/delete", "/profiles/apply", "/profiles/cancel", "/models/install", "/models/uninstall", "/models/rename",
                              "/models/media/install", "/models/media/search", "/models/media/uninstall", "/models/audio/search", "/models/audio/install", "/models/audio/uninstall", "/models/refresh", "/models/search", "/models/hardware/rescan", "/models/discovered/install", "/models/hybrid", "/models/hybrid/apply",
                              "/models/civitai/search", "/models/civitai/install", "/models/civitai/token", "/models/civitai/uninstall",
-                             "/models/engine/check", "/models/engine/update", "/models/strata/check", "/models/strata/update", "/webui/update", "/webui/update/dismiss",
+                             "/models/engine/check", "/models/engine/update", "/models/strata/check", "/models/strata/update",
+                             "/models/vllm/check", "/models/vllm/update", "/webui/update", "/webui/update/dismiss",
                              "/sharing/save", "/sharing/reset", "/sharing/client", "/sharing/revoke",
                              "/sharing/parallel"):
             self.send_error(404)
@@ -2832,7 +2835,7 @@ class Handler(BaseHTTPRequestHandler):
                     (multimodal_profiles.load(PROFILE_PATH) or {}).get("orchestration_enabled")):
                     raise RuntimeError("Disable orchestration in the active profile before removing the CPU planner")
                 if any((BENCHMARKS.busy, MEDIA_MANAGER.busy, CONTEXT_TUNER.busy,
-                        ENGINE_UPDATES.busy, PARALLEL_TUNER.busy)):
+                        ENGINE_UPDATES.busy, VLLM_UPDATES.busy, PARALLEL_TUNER.busy)):
                     raise RuntimeError("Finish the active benchmark, download, or tuning operation first")
                 with LOCK:
                     MODEL_MANAGER.uninstall(candidate[0], confirmation[0])
@@ -2856,7 +2859,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 if any((BENCHMARKS.busy, MEDIA_MANAGER.busy, CONTEXT_TUNER.busy,
-                        ENGINE_UPDATES.busy, PARALLEL_TUNER.busy)):
+                        ENGINE_UPDATES.busy, VLLM_UPDATES.busy, PARALLEL_TUNER.busy)):
                     raise RuntimeError("Finish the active benchmark, download, or tuning operation first")
                 with LOCK:
                     MODEL_MANAGER.rename_alias(candidate[0], alias[0])
@@ -2885,7 +2888,7 @@ class Handler(BaseHTTPRequestHandler):
                     if (len(modes) != 1 or len(wanted) != 1 or not wanted[0].isdecimal() or
                             modes[0] != active_mode()):
                         raise ValueError("Select the active model and a whole-number slot count")
-                    if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or ENGINE_UPDATES.busy:
+                    if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or ENGINE_UPDATES.busy or VLLM_UPDATES.busy:
                         raise RuntimeError("Finish the active benchmark, download, context test or engine update first")
                     PARALLEL_TUNER.start(modes[0], int(wanted[0]))
                     status_message = "slot_test_started"
@@ -2968,7 +2971,7 @@ class Handler(BaseHTTPRequestHandler):
                 if active_mode() != mode_values[0]:
                     raise ValueError("Tune only the currently active model")
                 if (BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or
-                        ENGINE_UPDATES.busy or PARALLEL_TUNER.busy):
+                        ENGINE_UPDATES.busy or VLLM_UPDATES.busy or PARALLEL_TUNER.busy):
                     raise RuntimeError("Finish the active benchmark, download or engine update first")
                 CONTEXT_TUNER.start(mode_values[0], int(token_values[0]))
             except ValueError as exc:
@@ -3008,7 +3011,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(400, "Select one installed model and a valid memory override")
                 return
             try:
-                if BENCHMARKS.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or ENGINE_UPDATES.busy:
+                if BENCHMARKS.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or ENGINE_UPDATES.busy or VLLM_UPDATES.busy:
                     raise RuntimeError("Finish the current benchmark or engine change first")
                 MODEL_MANAGER.start_reconfigure_hybrid(candidates[0], allow_unfit=override == ["1"])
             except ValueError as exc:
@@ -3023,7 +3026,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return
-        if self.path in ("/models/refresh", "/models/search", "/models/hardware/rescan", "/models/engine/check", "/models/engine/update", "/models/strata/check", "/models/strata/update", "/models/discovered/install"):
+        if self.path in ("/models/refresh", "/models/search", "/models/hardware/rescan", "/models/engine/check", "/models/engine/update", "/models/strata/check", "/models/strata/update", "/models/vllm/check", "/models/vllm/update", "/models/discovered/install"):
             try:
                 if self.path == "/models/refresh":
                     DISCOVERY.start_refresh(fields.get("search", [""])[0])
@@ -3040,15 +3043,21 @@ class Handler(BaseHTTPRequestHandler):
                 elif self.path == "/models/engine/check":
                     ENGINE_UPDATES.check_async(force=True)
                 elif self.path == "/models/engine/update":
-                    if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or STRATA_UPDATES.busy:
+                    if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or STRATA_UPDATES.busy or VLLM_UPDATES.busy:
                         raise RuntimeError("Finish the active benchmark, download or context test first")
                     ENGINE_UPDATES.start_update()
                 elif self.path == "/models/strata/check":
                     STRATA_UPDATES.check_async(force=True)
                 elif self.path == "/models/strata/update":
-                    if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or ENGINE_UPDATES.busy:
+                    if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or ENGINE_UPDATES.busy or VLLM_UPDATES.busy:
                         raise RuntimeError("Finish the active benchmark, download or context test first")
                     STRATA_UPDATES.start_update()
+                elif self.path == "/models/vllm/check":
+                    VLLM_UPDATES.check_async(force=True)
+                elif self.path == "/models/vllm/update":
+                    if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or ENGINE_UPDATES.busy or STRATA_UPDATES.busy:
+                        raise RuntimeError("Finish the active benchmark, download or context test first")
+                    VLLM_UPDATES.start_update()
                 else:
                     selected = fields.get("candidate", [])
                     if len(selected) != 1:
@@ -3252,7 +3261,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(403, "This workload was not selected at installation")
             return
         if self.path == "/benchmark":
-            if CONTEXT_TUNER.busy or ENGINE_UPDATES.busy or PARALLEL_TUNER.busy:
+            if CONTEXT_TUNER.busy or ENGINE_UPDATES.busy or VLLM_UPDATES.busy or PARALLEL_TUNER.busy:
                 self.send_error(409, "Finish the context test or engine update before benchmarking")
                 return
             run_id = BENCHMARKS.start(mode)
@@ -3270,8 +3279,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             choice = fields.get("engine", [])
-            if choice and (len(choice) != 1 or choice[0] not in ("llama_cpp", "strata")):
-                raise ValueError("Choose llama.cpp or Strata")
+            if choice and (len(choice) != 1 or choice[0] not in ("llama_cpp", "strata", "vllm")):
+                raise ValueError("Choose llama.cpp, Strata, or vLLM")
             switch(mode, engine=choice[0] if choice else None)
             self._page(f"Start requested for {mode}. Refresh status before opening the service.")
         except Exception as exc:
@@ -5731,37 +5740,31 @@ cat > "$INSTALL_DIR/gpu_control/engine_metrics.js" <<'ENGINE_METRICS_JS'
 (() => {
   const model = document.querySelector('[data-model-selector]');
   const engine = document.querySelector('[data-engine-selector]');
-  const engineNote = document.querySelector('[data-engine-note]');
-  if (model && engine && engineNote) {
-    const labels = {llama_cpp: 'llama.cpp', strata: 'Strata', vllm: 'vLLM'};
-    function updateEngineChoices() {
-      const selected = model.selectedOptions[0];
-      if (!selected) return;
-      const names = (selected.dataset.engines || '').split(',').filter(Boolean);
-      const current = selected.dataset.currentEngine;
-      engine.replaceChildren(...names.map(name => {
-        const option = document.createElement('option');
-        option.value = name;
-        option.textContent = labels[name] || name;
-        option.selected = name === current;
-        return option;
-      }));
-      engine.disabled = names.length < 2;
-      const link = engineNote.querySelector('a');
-      engineNote.textContent = selected.dataset.engineNote || '';
-      if (link) {
-        engineNote.append(' ');
-        engineNote.append(link);
+  if (model && engine) {
+    function filterModels() {
+      const selected = model.value;
+      let first = null;
+      let previousVisible = false;
+      for (const option of model.options) {
+        const compatible = (option.dataset.engines || '').split(',').includes(engine.value);
+        option.hidden = !compatible;
+        option.disabled = !compatible;
+        if (compatible && first === null) first = option.value;
+        if (compatible && option.value === selected) previousVisible = true;
       }
+      if (!previousVisible && first !== null) model.value = first;
+      model.disabled = first === null;
+      const button = model.form.querySelector('button[type="submit"]');
+      if (button) button.disabled = first === null;
     }
-    model.addEventListener('change', updateEngineChoices);
-    updateEngineChoices();
+    engine.addEventListener('change', filterModels);
+    filterModels();
   }
   const panel = document.querySelector('[data-engine-metrics]');
   if (!panel) return;
   const status = panel.querySelector('[data-engine-status]');
   const values = panel.querySelector('[data-engine-values]');
-  const initial = panel.querySelector('h2').textContent.startsWith('Strata') ? 'strata' : 'llama_cpp';
+  const initial = panel.dataset.engine;
   const percent = new Set(['strata:last_hit_rate', 'strata:gpu_util', 'vllm:kv_cache_usage_perc']);
   async function poll() {
     if (!document.hidden) {
@@ -5990,10 +5993,13 @@ def installed_model_identity(item, hardware=None, engine_images=()):
 
 def selectable_engines(item, hardware=None):
     """Engines actually selectable for this installed model and host."""
-    if item.get("format", "gguf") != "gguf":
+    model_format = item.get("format", "gguf")
+    if model_format == "safetensors":
         return ("vllm",)
+    if not model_format.startswith("gguf"):
+        return ()
     choices = ["llama_cpp"]
-    if strata_family(item.get("repo", ""), item.get("filename", ""), "gguf"):
+    if model_format == "gguf" and strata_family(item.get("repo", ""), item.get("filename", ""), "gguf"):
         try:
             strata_image(hardware or {})
         except ValueError:
@@ -6159,7 +6165,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
           media_suggestions=(), media_jobs=(), comfy_url="", discovery=None, engine=None, search=None,
           hybrid_enabled=True, active_models=(), message="", media_query="", civitai=None,
           civitai_installed=(), civitai_jobs=(), civitai_token_set=False, media_search=None,
-          audio_search=None, audio_jobs=(), media_owned=(), strata=None, engine_images=(), search_page=1):
+          audio_search=None, audio_jobs=(), media_owned=(), strata=None, vllm=None, engine_images=(), search_page=1):
     selected_on = " selected" if prefer_ablit else ""
     selected_off = "" if prefer_ablit else " selected"
     hardware_line = (f'<h2>Detected hardware</h2><p>GPU: <strong>{esc(hardware["gpu"] or "unavailable")}</strong> · '
@@ -6241,6 +6247,29 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                    '<button type="submit">Check Strata updates</button></form>' + strata_action +
                    (f'<p>Latest Strata update: <strong>{esc(strata_job.get("status"))}</strong> · '
                     f'{esc(strata_job.get("stage"))} · {esc(strata_job.get("error"))}</p>' if strata_job else '') + '</div>')
+    vllm = vllm or {"checking": False, "busy": False, "update_available": None,
+                    "error": None, "job": None, "variant": None}
+    vllm_status = ("Checking Docker Hub…" if vllm.get("checking") else
+                   "Update available" if vllm.get("update_available") else
+                   "Current" if vllm.get("update_available") is False else "Not checked")
+    if vllm.get("error"):
+        vllm_status = "Update check unavailable: " + str(vllm["error"])
+    vllm_job = vllm.get("job") or {}
+    vllm_action = (f'<form method="post" action="/models/vllm/update"><input type="hidden" name="token" value="{esc(csrf)}">'
+                   '<button type="submit">Download and apply vLLM update</button></form>'
+                   if vllm.get("update_available") and not vllm.get("busy") and not vllm.get("checking") else '')
+    engine_box += (f'<div class="strata-updates"><h3>vLLM updates</h3><p><strong>{esc(vllm_status)}</strong> · '
+                   f'Image: {esc(vllm.get("image"))} · Platform: {esc(vllm.get("variant"))} · '
+                   f'Last checked UTC: {esc(vllm.get("checked_at"))}</p>'
+                   '<p class="note">Checks the official Docker Hub image for the detected NVIDIA CUDA or CPU platform. '
+                   'Applying an update can briefly interrupt an active installer vLLM model; readiness is checked and the previous image is restored if it fails. '
+                   'Switcher-installed Safetensors models use the updated image when next activated. '
+                   'An active switcher-installed model continues on its current image until you switch away and back. '
+                   'This does not update llama.cpp, Strata, or ComfyUI.</p>'
+                   f'<form method="post" action="/models/vllm/check"><input type="hidden" name="token" value="{esc(csrf)}">'
+                   '<button type="submit">Check vLLM updates</button></form>' + vllm_action +
+                   (f'<p>Latest vLLM update: <strong>{esc(vllm_job.get("status"))}</strong> · '
+                    f'{esc(vllm_job.get("stage"))} · {esc(vllm_job.get("error"))}</p>' if vllm_job else '') + '</div>')
     rows = []
     installing = {job["candidate_id"]: job["status"] for job in jobs if job["status"] in ("queued", "running")}
     for number, item in enumerate(suggestions, 1):
@@ -7404,6 +7433,260 @@ class StrataUpdates:
                 self.check["checked_at"] = None
             self.check_async(force=True)
 ENGINE_UPDATES
+
+cat > "$INSTALL_DIR/gpu_control/vllm_updates.py" <<'VLLM_UPDATES'
+"""Explicit Docker Hub update flow for the vLLM image used on this host."""
+import datetime as dt
+import json
+import os
+import platform
+import re
+import socket
+import sqlite3
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
+
+from benchmarks import MODELS, docker_api, docker_stream_text
+
+
+CHECK_INTERVAL = dt.timedelta(hours=6)
+HELPER_IMAGE = "docker:cli"
+GPU_IMAGE = "vllm/vllm-openai:latest"
+GPU_COMPOSE_IMAGE = "vllm/vllm-openai:v0.32.0-ubuntu2404"
+CPU_REPO = "vllm/vllm-openai-cpu"
+BUILTIN_MODES = ("llm", "qwen4b", "vision")
+
+
+def utc_now():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def image_for(hardware):
+    if hardware.get("gpu_provider") == "nvidia" and hardware.get("vram_mib"):
+        return "cuda", GPU_IMAGE
+    architecture = "arm64" if platform.machine() in ("aarch64", "arm64") else "x86_64"
+    return "cpu-" + architecture, CPU_REPO + ":latest-" + architecture
+
+
+def docker_hub_digest(image):
+    repo, tag = image.rsplit(":", 1)
+    token_url = "https://auth.docker.io/token?" + urllib.parse.urlencode(
+        {"service": "registry.docker.io", "scope": "repository:" + repo + ":pull"})
+    with urllib.request.urlopen(token_url, timeout=20) as response:
+        token = json.load(response)["token"]
+    request = urllib.request.Request("https://registry-1.docker.io/v2/" + repo + "/manifests/" + tag,
+        method="HEAD", headers={"Authorization": "Bearer " + token,
+                                "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json",
+                                "User-Agent": "local-ai-model-switcher/2"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        digest = response.headers.get("Docker-Content-Digest")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest or ""):
+        raise ValueError("Docker Hub did not provide a vLLM image digest")
+    return digest
+
+
+class VllmUpdates:
+    def __init__(self, db_path, manager):
+        self.db_path = db_path
+        self.manager = manager
+        self.lock = threading.Lock()
+        self.checking = False
+        self.busy = False
+        self.check = {"checked_at": None, "update_available": None, "local_id": None,
+                      "upstream_id": None, "variant": None, "image": None, "error": None}
+        with self.connect() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS vllm_update_jobs (
+                id TEXT PRIMARY KEY, started_at TEXT NOT NULL, ended_at TEXT,
+                status TEXT NOT NULL, stage TEXT NOT NULL, variant TEXT,
+                old_image TEXT, new_image TEXT, error TEXT)""")
+            db.execute("UPDATE vllm_update_jobs SET status='interrupted', ended_at=?, "
+                       "stage='controller restarted' WHERE status='running'", (utc_now(),))
+
+    def connect(self):
+        db = sqlite3.connect(self.db_path, timeout=20)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def _job(self, job_id, **values):
+        with self.connect() as db:
+            db.execute("UPDATE vllm_update_jobs SET " + ", ".join(key + "=?" for key in values) + " WHERE id=?",
+                       (*values.values(), job_id))
+
+    def status(self):
+        with self.lock:
+            result = {**self.check, "checking": self.checking, "busy": self.busy}
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM vllm_update_jobs ORDER BY started_at DESC LIMIT 1").fetchone()
+        result["job"] = dict(row) if row else None
+        return result
+
+    @staticmethod
+    def local_image_id(image):
+        try:
+            return docker_api("GET", "/images/" + urllib.parse.quote(image, safe="") + "/json")["Id"]
+        except RuntimeError as exc:
+            if "Docker API 404" in str(exc):
+                return None
+            raise
+
+    @staticmethod
+    def local_digest(image):
+        try:
+            details = docker_api("GET", "/images/" + urllib.parse.quote(image, safe="") + "/json")
+        except RuntimeError as exc:
+            if "Docker API 404" in str(exc):
+                return None
+            raise
+        prefix = image.rsplit(":", 1)[0] + "@"
+        return next((digest[len(prefix):] for digest in details.get("RepoDigests", [])
+                     if digest.startswith(prefix) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest[len(prefix):])), None)
+
+    def check_async(self, force=False):
+        with self.lock:
+            if self.checking or self.busy:
+                return False
+            checked = self.check.get("checked_at")
+            if not force and checked:
+                try:
+                    if dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(checked) < CHECK_INTERVAL:
+                        return False
+                except ValueError:
+                    pass
+            self.checking = True
+        threading.Thread(target=self._check, daemon=True).start()
+        return True
+
+    def _check(self):
+        try:
+            variant, image = image_for(self.manager.hardware())
+            local_id = (self.local_image_id(GPU_COMPOSE_IMAGE) or self.local_image_id(image)
+                        if variant == "cuda" else self.local_image_id(image))
+            local_digest = (self.local_digest(GPU_COMPOSE_IMAGE) or self.local_digest(image)
+                            if variant == "cuda" else self.local_digest(image))
+            upstream = docker_hub_digest(image)
+            result = {"checked_at": utc_now(), "update_available": local_digest != upstream,
+                      "local_id": local_id, "upstream_id": upstream, "variant": variant,
+                      "image": image, "error": None}
+        except Exception as exc:
+            result = {"checked_at": utc_now(), "update_available": None, "local_id": None,
+                      "upstream_id": None, "variant": None, "image": None,
+                      "error": f"{type(exc).__name__}: {str(exc)[:180]}"}
+        with self.lock:
+            self.check = result
+            self.checking = False
+
+    def _stack_dir(self):
+        own = docker_api("GET", "/containers/" + socket.gethostname() + "/json")
+        mount = next((item for item in own["Mounts"] if item.get("Destination") == "/app/server.py"), None)
+        if not mount or not mount["Source"].endswith("/gpu_control/server.py"):
+            raise RuntimeError("Could not identify the installed Compose directory")
+        return os.path.dirname(os.path.dirname(mount["Source"]))
+
+    def _helper(self, action, variant, old, job_id):
+        name = "local-ai-vllm-update-" + job_id[:12]
+        container = None
+        try:
+            container = docker_api("POST", "/containers/create?name=" + name, {
+                "Image": HELPER_IMAGE, "Cmd": ["sh", "/stack/gpu_control/update-vllm.sh", action, variant],
+                "Env": ["OLD_IMAGE_ID=" + (old or "none")],
+                "HostConfig": {"Binds": ["/var/run/docker.sock:/var/run/docker.sock",
+                                         self._stack_dir() + ":/stack:ro"],
+                               "NetworkMode": "bridge", "Memory": 768 * 2**20}})["Id"]
+            docker_api("POST", "/containers/" + container + "/start")
+            for attempt in range(900):
+                state = docker_api("GET", "/containers/" + container + "/json")["State"]
+                if not state.get("Running"):
+                    raw = docker_api("GET", "/containers/" + container + "/logs?stdout=1&stderr=1&tail=20")
+                    if state.get("ExitCode") != 0:
+                        raise RuntimeError("vLLM update helper failed: " + docker_stream_text(raw)[-500:])
+                    return
+                if attempt % 6 == 0:
+                    self._job(job_id, stage="pulling vLLM image and recreating installed services")
+                time.sleep(2)
+            raise TimeoutError("vLLM update exceeded 30 minutes")
+        finally:
+            if container:
+                try:
+                    docker_api("DELETE", "/containers/" + container + "?force=1")
+                except RuntimeError:
+                    pass
+
+    @staticmethod
+    def _active_builtin():
+        for mode in BUILTIN_MODES:
+            try:
+                state = docker_api("GET", "/containers/" + MODELS[mode][1] + "/json")["State"]
+                if state.get("Running"):
+                    return mode
+            except RuntimeError:
+                continue
+        return None
+
+    def _wait_ready(self, mode):
+        if not mode:
+            return True
+        expected = MODELS[mode][0]
+        for _ in range(120):
+            try:
+                request = urllib.request.Request("http://nginx:8080/v1/models",
+                    headers={"Authorization": "Bearer " + self.manager.api_key})
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    payload = json.load(response)
+                if expected in [item.get("id") for item in payload.get("data", [])]:
+                    return True
+            except (OSError, ValueError, KeyError):
+                pass
+            time.sleep(3)
+        return False
+
+    def start_update(self):
+        with self.lock:
+            if self.busy or self.checking:
+                raise RuntimeError("vLLM check or update already running")
+            if not self.check.get("update_available"):
+                raise ValueError("No vLLM update is currently detected; check again first")
+            variant, image = image_for(self.manager.hardware())
+            if (variant, image) != (self.check["variant"], self.check["image"]):
+                raise ValueError("Detected vLLM platform changed; check again")
+            old = (self.local_image_id(GPU_COMPOSE_IMAGE) or self.local_image_id(image)
+                   if variant == "cuda" else self.local_image_id(image))
+            if old != self.check["local_id"]:
+                raise ValueError("Local vLLM image changed; check again")
+            job_id = str(uuid.uuid4())
+            with self.connect() as db:
+                db.execute("INSERT INTO vllm_update_jobs(id,started_at,status,stage,variant,old_image) "
+                           "VALUES(?,?,?,?,?,?)", (job_id, utc_now(), "running", "queued", variant, old))
+            self.busy = True
+        threading.Thread(target=self._update, args=(job_id, variant, image, old), daemon=True).start()
+        return job_id
+
+    def _update(self, job_id, variant, image, old):
+        active = self._active_builtin() if variant == "cuda" else None
+        try:
+            self._job(job_id, stage="downloading vLLM image")
+            self._helper("apply", variant, old, job_id)
+            new = self.local_image_id(image)
+            self._job(job_id, new_image=new, stage="checking active model")
+            if not new:
+                raise RuntimeError("Updated vLLM image is unavailable")
+            if not self._wait_ready(active):
+                self._job(job_id, stage="active model failed; restoring previous vLLM image")
+                self._helper("rollback", variant, old, job_id)
+                raise RuntimeError("Updated vLLM did not make the active model ready; previous image restored")
+            self._job(job_id, status="completed", ended_at=utc_now(),
+                      stage="vLLM updated; switcher-installed models use it when next activated")
+        except Exception as exc:
+            self._job(job_id, status="failed", stage="failed", ended_at=utc_now(),
+                      error=f"{type(exc).__name__}: {str(exc)[:500]}")
+        finally:
+            with self.lock:
+                self.busy = False
+                self.check["checked_at"] = None
+            self.check_async(force=True)
+VLLM_UPDATES
 
 cat > "$INSTALL_DIR/gpu_control/webui_updates.py" <<'WEBUI_UPDATES'
 """Detect and apply Open WebUI image updates without changing model workloads."""
@@ -12531,6 +12814,95 @@ fi
 trap - EXIT
 echo 'Compose services updated; checking model readiness'
 ENGINE_UPDATE_SCRIPT
+
+cat > "$INSTALL_DIR/gpu_control/update-vllm.sh" <<'VLLM_UPDATE_SCRIPT'
+#!/bin/sh
+# Run only in the fixed-action Docker CLI helper created by gpu-control.
+set -eu
+cd /stack
+action=${1:-}
+variant=${2:-}
+case "$variant" in
+  cuda)
+    source='vllm/vllm-openai:latest'
+    compose_image='vllm/vllm-openai:v0.32.0-ubuntu2404'
+    ;;
+  cpu-x86_64|cpu-arm64)
+    source="vllm/vllm-openai-cpu:latest-${variant#cpu-}"
+    compose_image=''
+    ;;
+  *) echo 'Unsupported vLLM platform' >&2; exit 2 ;;
+esac
+old=${OLD_IMAGE_ID:-none}
+if [ "$old" != none ]; then
+  printf '%s\n' "$old" | grep -Eq '^sha256:[a-f0-9]{64}$' || { echo 'Invalid rollback image ID' >&2; exit 2; }
+fi
+
+compose() {
+  docker compose --env-file .env --profile coder --profile qwen4b --profile vision "$@"
+}
+
+services=''
+active=''
+if [ "$variant" = cuda ]; then
+  existing=$(compose ps --all --services)
+  running=$(compose ps --status running --services)
+  for service in llm qwen4b vision; do
+    if printf '%s\n' "$existing" | grep -qx "$service"; then
+      services="$services $service"
+      if printf '%s\n' "$running" | grep -qx "$service"; then
+        active=$service
+      fi
+    fi
+  done
+fi
+
+restore() {
+  if [ "$old" = none ]; then
+    echo 'No previous vLLM image was installed' >&2
+    return 1
+  fi
+  echo 'Restoring previous vLLM image'
+  docker tag "$old" "$source"
+  if [ -n "$compose_image" ]; then docker tag "$old" "$compose_image"; fi
+  failed=0
+  for service in $services; do
+    if [ "$service" != "$active" ]; then
+      compose up --no-start --no-deps --force-recreate --pull never "$service" || failed=1
+    fi
+  done
+  if [ -n "$active" ]; then
+    compose up -d --no-deps --force-recreate --pull never "$active" || failed=1
+  fi
+  return "$failed"
+}
+
+if [ "$action" = rollback ]; then
+  restore
+  exit 0
+fi
+[ "$action" = apply ] || { echo 'Invalid update action' >&2; exit 2; }
+if [ "$old" = none ] && [ -n "$active" ]; then
+  echo 'Cannot update an active vLLM service without a rollback image' >&2
+  exit 2
+fi
+if [ "$old" != none ]; then trap 'restore' EXIT; fi
+echo "Pulling current $source"
+docker pull "$source"
+if [ -n "$compose_image" ]; then docker tag "$source" "$compose_image"; fi
+for service in $services; do
+  if [ "$service" != "$active" ]; then
+    echo "Recreating stopped vLLM service $service"
+    compose up --no-start --no-deps --force-recreate --pull never "$service"
+  fi
+done
+if [ -n "$active" ]; then
+  echo "Recreating active vLLM service $active"
+  compose up -d --no-deps --force-recreate --pull never "$active"
+fi
+trap - EXIT
+echo 'vLLM image applied; controller will check model readiness'
+VLLM_UPDATE_SCRIPT
 
 cat > "$INSTALL_DIR/gpu_control/update-webui.sh" <<'WEBUI_UPDATE_SCRIPT'
 #!/bin/sh
