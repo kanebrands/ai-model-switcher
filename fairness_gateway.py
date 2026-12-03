@@ -38,7 +38,7 @@ def is_media_route(path, method):
             method == "DELETE" and route.startswith("/v1/jobs/"))
 
 
-def resolve_model_alias(raw, content_type, model_id):
+def resolve_model_alias(raw, content_type, model_id, public_id=None):
     """Replace the stable client-facing ID only when a JSON request uses it."""
     if not raw or "application/json" not in content_type.lower():
         return raw
@@ -46,7 +46,8 @@ def resolve_model_alias(raw, content_type, model_id):
         payload = json.loads(raw)
     except (ValueError, UnicodeDecodeError):
         return raw
-    if not isinstance(payload, dict) or payload.get("model") != STABLE_MODEL_ID:
+    if not isinstance(payload, dict) or payload.get("model") != STABLE_MODEL_ID and \
+            (not public_id or payload.get("model") != public_id):
         return raw
     if not model_id:
         raise RuntimeError("No active model ID")
@@ -54,7 +55,7 @@ def resolve_model_alias(raw, content_type, model_id):
     return json.dumps(payload, separators=(",", ":")).encode()
 
 
-def list_model_alias(raw, model_id):
+def list_model_alias(raw, model_id, public_id=None):
     """Advertise the stable ID beside the actual ID when that model is loaded."""
     try:
         payload = json.loads(raw)
@@ -63,17 +64,22 @@ def list_model_alias(raw, model_id):
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
         return raw
     actual = next((item for item in payload["data"] if isinstance(item, dict) and item.get("id") == model_id), None)
-    if not actual or any(isinstance(item, dict) and item.get("id") == STABLE_MODEL_ID for item in payload["data"]):
+    if not actual:
         return raw
-    alias = {**actual, "id": STABLE_MODEL_ID}
-    if isinstance(alias.get("aliases"), list):
-        alias["aliases"] = [STABLE_MODEL_ID]
-    payload["data"].append(alias)
+    for advertised in (public_id, STABLE_MODEL_ID):
+        if not advertised or any(isinstance(item, dict) and item.get("id") == advertised for item in payload["data"]):
+            continue
+        alias = {**actual, "id": advertised}
+        if isinstance(alias.get("aliases"), list):
+            alias["aliases"] = [advertised]
+        payload["data"].append(alias)
     if isinstance(payload.get("models"), list):
         source = next((item for item in payload["models"] if isinstance(item, dict) and
                        (item.get("name") == model_id or item.get("model") == model_id)), None)
         if source:
-            payload["models"].append({**source, "name": STABLE_MODEL_ID, "model": STABLE_MODEL_ID})
+            for advertised in (public_id, STABLE_MODEL_ID):
+                if advertised and not any(isinstance(item, dict) and item.get("name") == advertised for item in payload["models"]):
+                    payload["models"].append({**source, "name": advertised, "model": advertised})
     return json.dumps(payload, separators=(",", ":")).encode()
 
 
@@ -417,6 +423,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     self.reply(400, str(exc))
                     response_status = 400
                     return
+            public_id = None
             if media:
                 target = "multimodal:8003"
                 model_id = None
@@ -432,10 +439,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 with urllib.request.urlopen(request, timeout=10) as routing:
                     target = routing.headers.get("X-LLM-Backend", "")
                     model_id = routing.headers.get("X-LLM-Model", "")
+                    public_id = routing.headers.get("X-LLM-Public-Model", model_id)
             if not media and not BACKEND.fullmatch(target):
                 raise RuntimeError("No active model backend")
             if self.command == "POST" and not media:
-                raw = resolve_model_alias(raw, self.headers.get("Content-Type", ""), model_id)
+                raw = resolve_model_alias(raw, self.headers.get("Content-Type", ""), model_id, public_id)
             host, port = target.rsplit(":", 1)
             upstream = http.client.HTTPConnection(host, int(port), timeout=600)
             headers = {key: value for key, value in self.headers.items()
@@ -455,7 +463,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             collector = UsageCollector(response.getheader("Content-Type")) if admitted else None
             model_list = (self.command == "GET" and path.split("?", 1)[0] == "/v1/models" and
                           response.status == 200 and response.getheader("Content-Encoding", "identity") == "identity")
-            response_body = list_model_alias(response.read(), model_id) if model_list else None
+            response_body = list_model_alias(response.read(), model_id, public_id) if model_list else None
             self.send_response(response.status)
             for key, value in response.getheaders():
                 if key.lower() not in HOP_HEADERS and (response_body is None or key.lower() != "content-length"):

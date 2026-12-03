@@ -242,7 +242,16 @@ def hardware_snapshot(container):
     for flag in safe_flags:
         if flag in args and args.index(flag) + 1 < len(args):
             config[flag] = args[args.index(flag) + 1]
+    environment = dict(item.split("=", 1) for item in inspect.get("Config", {}).get("Env", []) if "=" in item)
+    engine = inspect.get("Config", {}).get("Labels", {}).get("local-ai.engine")
+    if not engine:
+        image = inspect.get("Config", {}).get("Image", "").lower()
+        engine = "strata" if "strata" in image else "llama_cpp" if "llama.cpp" in image else \
+                 "vllm" if "vllm" in image else "comfyui" if "comfyui" in image else "unknown"
+    if engine == "strata":
+        config.update({key: environment[key] for key in ("CONTEXT", "PARALLEL", "FAMILY", "MODEL_PATH") if key in environment})
     return {
+        "engine": engine,
         "host_os": info.get("OperatingSystem"), "kernel": info.get("KernelVersion"),
         "architecture": info.get("Architecture"), "cpu_model": cpu,
         "cpu_threads": info.get("NCPU"), "ram_gib": round(info.get("MemTotal", 0) / 2**30, 1),
@@ -251,6 +260,19 @@ def hardware_snapshot(container):
         "container_image_id": inspect.get("Image"), "serving_config": config,
         "suite_version": SUITE_VERSION,
     }
+
+
+def run_engine(run):
+    """Keep historical runs identifiable even before engine was recorded."""
+    try:
+        system = json.loads(run.get("system_json") or "{}")
+    except (TypeError, ValueError):
+        return "unknown"
+    if system.get("engine") in ("strata", "llama_cpp", "vllm", "comfyui"):
+        return system["engine"]
+    image = str(system.get("container_image") or "").lower()
+    return "strata" if "strata" in image else "llama_cpp" if "llama.cpp" in image else \
+           "vllm" if "vllm" in image else "comfyui" if "comfyui" in image else "unknown"
 
 
 class BenchmarkManager:
@@ -283,9 +305,10 @@ class BenchmarkManager:
         with self.connect() as db:
             return [dict(row) for row in db.execute("SELECT * FROM runs ORDER BY started_at DESC")]
 
-    def model_runs(self, model_id):
+    def model_runs(self, model_id, engine=None):
         with self.connect() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM runs WHERE model_id=? ORDER BY started_at DESC", (model_id,))]
+            rows = [dict(row) for row in db.execute("SELECT * FROM runs WHERE model_id=? ORDER BY started_at DESC", (model_id,))]
+        return [row for row in rows if run_engine(row) == engine] if engine else rows
 
     def get_run(self, run_id):
         with self.connect() as db:
@@ -297,13 +320,15 @@ class BenchmarkManager:
             result = db.execute("DELETE FROM runs WHERE id=? AND status NOT IN ('queued','running')", (run_id,))
             return result.rowcount
 
-    def delete_model(self, model_id):
+    def delete_model(self, model_id, engine=None):
         with self.connect() as db:
-            active = db.execute("SELECT 1 FROM runs WHERE model_id=? AND status IN ('queued','running') LIMIT 1", (model_id,)).fetchone()
-            if active:
+            rows = [dict(row) for row in db.execute("SELECT * FROM runs WHERE model_id=?", (model_id,))]
+            selected = [row for row in rows if run_engine(row) == engine] if engine else rows
+            if any(row["status"] in ("queued", "running") for row in selected):
                 return None
-            result = db.execute("DELETE FROM runs WHERE model_id=?", (model_id,))
-            return result.rowcount
+            for row in selected:
+                db.execute("DELETE FROM runs WHERE id=?", (row["id"],))
+            return len(selected)
 
     def delete_before(self, cutoff):
         with self.connect() as db:

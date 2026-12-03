@@ -6,6 +6,7 @@ from urllib.parse import quote
 from benchmark_views import shell
 from hybrid_memory import memory_plan
 from model_catalog import BY_ID, model_display_name, preferred_alias
+from engine_runtime import strata_family, strata_image
 
 MODEL_TABS = ("system", "language", "image", "inpainting", "video", "transcription", "speech")
 MODEL_TAB_LABELS = ("System", "Language", "Image", "Inpainting", "Video", "Transcription", "Speech")
@@ -50,6 +51,28 @@ def installed_model_identity(item):
             f'<small class="note model-meta">API ID: {esc(item["alias"])}</small>'
             f'<small class="note model-meta">Repository: {esc(item["repo"])}</small>'
             f'{hugging_face_source(item.get("repo"))}')
+
+
+def activate_form(item, csrf, hardware=None):
+    mode = "hf-" + item["candidate_id"]
+    engine = item.get("engine") or ("vllm" if item.get("format") == "safetensors" else "llama_cpp")
+    choices = ""
+    if item.get("format", "gguf") == "gguf":
+        choices = f'<option value="llama_cpp"{" selected" if engine == "llama_cpp" else ""}>llama.cpp</option>'
+        supported = bool(strata_family(item.get("repo", ""), item.get("filename", ""), "gguf"))
+        if supported:
+            try:
+                strata_image(hardware or {})
+            except ValueError:
+                supported = False
+        if supported:
+            choices += f'<option value="strata"{" selected" if engine == "strata" else ""}>Strata</option>'
+    selector = (f'<label>Engine <select name="engine">{choices}</select></label>' if choices else
+                f'<span class="note">Engine: {esc(engine)}</span>')
+    return (f'<form class="model-primary-action" method="post" action="/switch">'
+            f'<input type="hidden" name="token" value="{esc(csrf)}">'
+            f'<input type="hidden" name="mode" value="{esc(mode)}">'
+            f'{selector}<button type="submit">Activate</button></form>')
 
 
 def uninstall_form(item, csrf, active_models=()):
@@ -143,9 +166,7 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
         installed_rows.append(f'<tr><td>{installed_model_identity(item)}</td>'
                               f'<td>{esc(item.get("format", "gguf").upper())} / {esc(item.get("runtime", "gpu").upper())}</td>'
                               f'<td>{esc(assistance)}</td>'
-                              f'<td><div class="model-actions"><form class="model-primary-action" method="post" action="/switch">'
-                              f'<input type="hidden" name="token" value="{esc(csrf)}">'
-                              f'<button name="mode" value="hf-{esc(item["candidate_id"])}">Activate</button></form>'
+                              f'<td><div class="model-actions">{activate_form(item, csrf, hardware)}'
                               f'{apply_form}{rename_form(item, csrf, installed, active_models)}'
                               f'{uninstall_form(item, csrf, active_models)}</div></td></tr>')
     return (f'<section class="card" id="specific-search"><h2>Search a specific Hugging Face model</h2>'
@@ -257,8 +278,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
     installed_rows = []
     for item in installed:
         mode = "hf-" + item["candidate_id"]
-        form = (f'<form method="post" action="/switch"><input type="hidden" name="token" value="{esc(csrf)}">'
-                f'<button name="mode" value="{esc(mode)}" type="submit">Activate</button></form>')
+        form = activate_form(item, csrf, hardware)
         configured_context = f'{item.get("context_tokens") or 32768:,} tokens'
         installed_rows.append(f'<tr><td>{installed_model_identity(item)}</td>'
                               f'<td>{esc(configured_context)}</td><td>{esc(item["installed_at"])}</td>'

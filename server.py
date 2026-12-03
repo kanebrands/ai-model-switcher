@@ -25,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from benchmarks import BenchmarkManager, MODELS
 import benchmark_views
 from model_catalog import BY_ID, ModelManager, model_display_name
+from engine_runtime import parse_prometheus, strata_image
 from media_catalog import MediaManager, MEDIA_BY_ID
 from catalog_discovery import CatalogDiscovery
 from civitai_catalog import CivitaiCatalog
@@ -274,6 +275,7 @@ CSRF = os.environ["CONTROL_CSRF_TOKEN"]
 SELECTED_MODES = {value for value in os.environ.get("AI_SELECTED_MODELS", "").split(",") if value}
 LOCK = threading.RLock()
 LAST_SWITCH_MODE = None
+ENGINE_SWITCHING = False
 MEDIA_LEASE_PATH = Path("/app/data/multimodal/gpu_lease.json")
 try:
     MEDIA_LEASE = json.loads(MEDIA_LEASE_PATH.read_text())
@@ -341,8 +343,8 @@ def workload_state(name):
     return status
 
 
-def switch(target, internal=False):
-    global LAST_SWITCH_MODE
+def switch(target, internal=False, engine=None):
+    global LAST_SWITCH_MODE, ENGINE_SWITCHING
     workloads = {mode: container for mode, (_, container) in MODELS.items()}
     if target not in workloads:
         raise ValueError("Unknown mode")
@@ -355,29 +357,85 @@ def switch(target, internal=False):
     with LOCK:
         if MEDIA_LEASE and not internal:
             raise RuntimeError("An image job is using the GPU; wait for it to finish")
-        LAST_SWITCH_MODE = target
+        old_mode = LAST_SWITCH_MODE
         start_name = workloads[target]
-        backup = MODEL_MANAGER.ensure_current_engine(target)
+        change = None
+        backup = None
+        change_requested = engine is not None and target.startswith("hf-")
+        if engine is not None and not target.startswith("hf-"):
+            raise ValueError("Engine selection is available for installed GGUF models")
+        if change_requested:
+            row = next((item for item in MODEL_MANAGER.installed() if item["candidate_id"] == target[3:]), None)
+            if not row or row["format"] != "gguf" or engine not in ("llama_cpp", "strata"):
+                raise ValueError("Choose an installed GGUF model and a supported engine")
+            if row["engine"] != engine:
+                from engine_runtime import strata_family
+                if engine == "strata" and not strata_family(row["repo"], row["filename"], row["format"]):
+                    raise ValueError("Strata does not list this model family as supported")
+                image = (strata_image(MODEL_MANAGER.hardware()) if engine == "strata" else
+                         MODEL_MANAGER.runtime_image(row["format"], row["runtime"]))
+                MODEL_MANAGER._ensure_image(image)
+        change_needed = bool(change_requested and row["engine"] != engine)
+        if change_needed:
+            with MODEL_MANAGER.lock:
+                if MODEL_MANAGER.busy:
+                    raise RuntimeError("A model operation is already running")
+                MODEL_MANAGER.busy = True
+            ENGINE_SWITCHING = True
+        elif not change_requested:
+            backup = MODEL_MANAGER.ensure_current_engine(target)
         previous = []
         try:
             previous = [name for name in workloads.values() if name != start_name and running(name)]
             for name in previous:
                 docker("POST", f"/containers/{name}/stop?t=30")
+            if change_needed:
+                if running(start_name):
+                    docker("POST", f"/containers/{start_name}/stop?t=120")
+                    previous.append(start_name)
+                change = MODEL_MANAGER.prepare_engine_change(target, engine)
             if not running(start_name):
                 docker("POST", f"/containers/{start_name}/start")
+            if change:
+                for _ in range(180):
+                    state = workload_state(start_name)
+                    if state.startswith(("exited", "dead")):
+                        raise RuntimeError("Selected engine exited while loading the model")
+                    try:
+                        request = urllib.request.Request("http://" + start_name + ":8080/v1/models",
+                                                         headers={"Authorization": "Bearer " + MODEL_MANAGER.api_key})
+                        with urllib.request.urlopen(request, timeout=4) as response:
+                            data = json.load(response)
+                        if any(isinstance(item, dict) and item.get("id") for item in data.get("data", [])):
+                            break
+                    except (OSError, ValueError, KeyError):
+                        pass
+                    time.sleep(2)
+                else:
+                    raise RuntimeError("Selected engine did not become ready within six minutes")
             MODEL_MANAGER.finish_engine_recreation(target, backup, True)
+            MODEL_MANAGER.finish_engine_change(change, True)
+            LAST_SWITCH_MODE = target
             try:
                 SHARING.settings(MODEL_MANAGER.hardware(), active_server_slots())
             except Exception:
                 pass
         except Exception:
-            MODEL_MANAGER.finish_engine_recreation(target, backup, False)
+            if change:
+                MODEL_MANAGER.finish_engine_change(change, False)
+            else:
+                MODEL_MANAGER.finish_engine_recreation(target, backup, False)
             for name in previous:
                 try:
                     docker("POST", f"/containers/{name}/start")
                 except Exception:
                     pass
+            LAST_SWITCH_MODE = old_mode
             raise
+        finally:
+            if change_needed:
+                ENGINE_SWITCHING = False
+                MODEL_MANAGER._finish_operation()
 
 
 BENCHMARKS = BenchmarkManager(switch)
@@ -396,6 +454,38 @@ PARALLEL_TUNER = ParallelTuner(BENCHMARKS.path, MODEL_MANAGER, os.environ["BENCH
 def active_mode():
     active = [mode for mode, (_, container) in MODELS.items() if running(container)]
     return active[0] if len(active) == 1 else None
+
+
+def active_engine(mode=None):
+    mode = mode or active_mode()
+    if not mode or mode == "media":
+        return None
+    if mode.startswith("hf-"):
+        row = next((item for item in MODEL_MANAGER.installed() if item["candidate_id"] == mode[3:]), None)
+        return row.get("engine") if row else None
+    return "llama_cpp" if mode in ("cpu-tiny", "cpu-4b", "huihui", "flint-iq4", "flint-q3",
+                                    "deepseek", "qwen38", "gemma4") else None
+
+
+def engine_metrics_snapshot():
+    mode = active_mode()
+    engine = active_engine(mode)
+    if engine not in ("strata", "llama_cpp"):
+        return {"engine": None, "metrics": {}, "status": "No active Strata or llama.cpp engine"}
+    name = MODELS[mode][1]
+    request = urllib.request.Request("http://" + name + ":8080/metrics",
+                                     headers={"Authorization": "Bearer " + MODEL_MANAGER.api_key,
+                                              "Accept": "text/plain"})
+    try:
+        with urllib.request.urlopen(request, timeout=4) as response:
+            raw = response.read(256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            raise ValueError("Metrics response exceeded the size limit")
+        metrics = parse_prometheus(raw.decode("utf-8", "replace"), engine)
+        return {"engine": engine, "metrics": metrics,
+                "status": "Live engine readings" if metrics else "This engine has not reported metrics yet"}
+    except (OSError, ValueError) as exc:
+        return {"engine": engine, "metrics": {}, "status": "Engine metrics unavailable: " + type(exc).__name__}
 
 
 def planner_available():
@@ -516,7 +606,11 @@ def active_server_slots():
     if not mode or mode == "media":
         return 1
     try:
-        command = docker("GET", "/containers/" + MODELS[mode][1] + "/json")["Config"]["Cmd"]
+        config = docker("GET", "/containers/" + MODELS[mode][1] + "/json")["Config"]
+        if config.get("Labels", {}).get("local-ai.engine") == "strata":
+            env = dict(item.split("=", 1) for item in config.get("Env", []) if "=" in item)
+            return max(1, int(env["PARALLEL"]))
+        command = config["Cmd"]
         for flag in ("--parallel", "--max-num-seqs"):
             if flag in command:
                 return max(1, int(command[command.index(flag) + 1]))
@@ -718,7 +812,8 @@ class Handler(BaseHTTPRequestHandler):
                             '<button type="submit">Test and save context</button></form>' if choices else
                             '<p>No different supported context preset is available for this model.</p>')
         else:
-            context_form = '<p>Start one model to tune its context.</p>'
+            context_form = ('<p>Strata uses the saved context shown above. Context retuning for Strata is not yet available here.</p>'
+                            if active_engine() == "strata" else '<p>Start one model to tune its context.</p>')
         if context_status["busy"]:
             context_form = '<p>Context test running. Progress updates above without reloading this page.</p>'
         states = (("cpu-tiny", "Qwen3 0.6B CPU", cpu_tiny_state),
@@ -770,15 +865,20 @@ class Handler(BaseHTTPRequestHandler):
         else:
             all_usage_panel = sharing_views.usage_panel(all_usage, "all API keys", embedded=True, action="/")
         gpu_present = any(available_builtin(item) for item in ('llm','qwen4b','huihui','flint-iq4','flint-q3','deepseek','qwen38','gemma4','vision','media'))
+        engine_name = active_engine()
+        engine_panel = (f'<div class="engine-metrics" data-engine-metrics><h2>{"Strata" if engine_name == "strata" else "llama.cpp"} engine metrics</h2>'
+                        '<p class="note" data-engine-status>Reading engine metrics…</p><div class="engine-metric-grid" data-engine-values></div></div>'
+                        if engine_name in ("strata", "llama_cpp") else '')
         gpu_card = ('<section class="card">' +
                     ('<h2>Live GPU status</h2><p class="gpu-note">GPU use and VRAM use over recent samples. Temperature and power are current readings. This panel refreshes every five seconds without reloading the switcher controls.</p><iframe class="gpu-frame" src="/gpu/graph" title="Live GPU utilization and memory graph" loading="lazy"></iframe>' if gpu_present else '<h2>API usage</h2>')
-                    + all_usage_panel + '</section>')
+                    + engine_panel + all_usage_panel + '</section>')
         queue_items, queue_error = active_queue()
         queue_card = multimodal_profiles.live_queue_card(queue_items, CSRF, queue_error)
         home_style = """.home-grid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(19rem,1fr);gap:1rem;align-items:start}.home-grid .card{margin:0}.home-grid select{width:100%;margin:.45rem 0}.home-grid button{margin:.55rem .5rem .2rem 0}.home-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.3rem 1rem}.home-actions form{margin:0}.active-line{display:flex;align-items:center;gap:.8rem;flex-wrap:wrap}.active-badge{display:inline-flex;align-items:center;gap:.5rem;background:#1b3a34;border:1px solid #437864;color:#c8efd9;border-radius:99px;padding:.28rem .75rem;font-size:.82rem;font-weight:800}.active-badge:before{content:"";height:.48rem;width:.48rem;border-radius:50%;background:#82d6a2;box-shadow:0 0 0 3px #82d6a226}.services{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.6rem}.service{display:flex;flex-direction:column;gap:.3rem;background:#122126;border:1px solid #30464b;border-radius:.55rem;padding:.75rem}.service span{font-size:.8rem;color:#b5c8c7}.service strong{font-size:.82rem;overflow-wrap:anywhere}.service .ready{color:#a8e0bc}.service .idle{color:#ced8d3}details{margin:1rem 0}summary{cursor:pointer;color:#f3bf80;font-weight:700}details table{font-size:.88rem}.home-footer{display:flex;gap:.6rem;flex-wrap:wrap;margin:1.5rem 0}.home-footer a{padding:.65rem .9rem;border:1px solid #49605e;border-radius:.6rem;text-decoration:none;background:#17282b}.home-footer a:hover{background:#24393a}.message{padding:.75rem 1rem;border-left:3px solid #e9b977;background:#24302d;border-radius:.3rem}@media(max-width:900px){.home-grid{grid-template-columns:1fr}.services{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:480px){.services{grid-template-columns:1fr 1fr}.home-actions button{width:100%}}"""
         home_style += ".update-card{display:grid;grid-template-columns:1fr auto;gap:1rem;align-items:center;border-color:#8a6843;background:linear-gradient(110deg,#27332d,#1a292c)}.update-card h2{margin:.35rem 0}.update-card p{max-width:65rem}.update-card form{margin:0}@media(max-width:740px){.update-card{grid-template-columns:1fr}}"
         home_style += ".message-banner{display:flex;align-items:center;justify-content:space-between;gap:1rem}.message-banner p,.message-banner form{margin:0}.message-banner button{min-height:2.2rem;padding:.3rem .7rem;background:transparent;border-color:#c5a976;color:#f8d9a5;white-space:nowrap}.message-banner button:hover{background:#3a4437}@media(max-width:740px){.message-banner{align-items:flex-start;flex-direction:column}}"
         home_style += ".gpu-frame{width:100%;height:345px;border:0;background:#17262a}.gpu-note{font-size:.9rem;color:#b6c6c4}.all-key-usage{margin-top:1.5rem;padding-top:1.2rem;border-top:1px solid #365056}@media(max-width:740px){.gpu-frame{height:440px}}"
+        home_style += ".engine-metrics{margin-top:1.5rem;padding:1.2rem 0;border-top:1px solid #365056}.engine-metrics h2{margin:.2rem 0}.engine-metric-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));gap:.65rem}.engine-metric{background:#122126;border:1px solid #344b50;border-radius:.55rem;padding:.7rem}.engine-metric span{display:block;color:#b5c8c7;font-size:.78rem}.engine-metric strong{font-size:1.15rem}"
         home_style += ".active-caption{font-size:.83rem;font-weight:750;color:#d4e3db}.active-badge:not(.is-ready){background:#443926;border-color:#987445;color:#ffe1ad}.active-badge:not(.is-ready):before{background:#f0b967;box-shadow:0 0 0 3px #f0b96726}.active-badge.is-failed{background:#492a2a;border-color:#a85b55;color:#ffcbc5}.active-badge.is-failed:before{background:#f28b83}.active-detail{margin:.45rem 0;color:#d5e0db}.api-connection{display:flex;gap:.75rem 1.2rem;flex-wrap:wrap;align-items:end;margin-top:.7rem}.api-connection label{display:grid;gap:.2rem;color:#cad9d5;font-size:.82rem}.api-connection input{width:min(100%,22rem);font-family:ui-monospace,SFMono-Regular,monospace;font-size:.88rem}.api-connection .api-base{width:min(100%,28rem)}.api-note{font-size:.84rem;color:#c4d5d0;margin:.45rem 0 0}"
         home_style += ".api-connection{display:grid;grid-template-columns:minmax(0,12rem) minmax(0,1fr);gap:1rem;align-items:start}.api-connection label{min-width:0;margin:0}.api-connection input[type=text]{width:100%;max-width:none}.api-port{display:block;color:#e8ba78;font-size:.78rem;font-weight:700}@media(max-width:680px){.api-connection{grid-template-columns:1fr}}"
         home_style += ".profile-summary{display:grid;gap:.2rem;margin:.8rem 0;padding:.7rem .9rem;border:1px solid #466066;border-radius:.6rem;background:#102024c9;color:#dce9e4}.profile-summary span{font-size:.88rem;overflow-wrap:anywhere}.profile-summary small{color:#b6c9c3;font-size:.78rem}"
@@ -787,6 +887,7 @@ class Handler(BaseHTTPRequestHandler):
 <main><nav aria-label="Main navigation"><a href="/">AI Model Switcher</a><a href="/models">Find models</a><a href="/benchmarks">Benchmarks</a><a href="/profiles">Task profiles</a><a href="/image-edit">Image editor</a><a href="/sharing">Client sharing</a><a href="/harnesses">Coding harnesses</a></nav>
 <header class="hero"><div class="hero-copy"><div class="eyebrow">Local AI / Control desk</div><h1>AI Model Switcher</h1><p>Manage local workloads and model context from one place.</p><div class="active-line"><span class="active-caption">Active workload</span><span class="active-badge {'is-ready' if snapshot['state'] == 'ready' else 'is-failed' if snapshot['state'] == 'failed' else ''}" data-workload-badge>{h(badge_label)}</span><strong data-workload-label>{h(mode)}</strong></div><p class="active-detail" role="status" data-workload-detail>{h(snapshot['detail'])}</p>{profile_banner}<div class="api-connection"><label>Stable API model ID<input type="text" readonly value="local-llm-api" data-copy-field aria-label="Copyable stable API model ID"></label><label>OpenAI API base URL<input type="text" class="api-base" readonly value="{h(PUBLIC_API_URL)}" data-copy-field aria-label="Copyable OpenAI API base URL">{api_port_note}</label></div><p class="api-note">Use <code>local-llm-api</code> as the model in your harness to reach the currently loaded language model. Wait for “Ready to use” before sending requests.</p></div></header>
 <script src="/assets/operation_poll.js?v=queue-2" defer></script>
+<script src="/assets/engine_metrics.js?v=1" defer></script>
 {'<p class="message" role="status" data-operation-monitor="/operations/status?scope=home">Checking operation status…</p>' if context_status['busy'] or webui_status['checking'] or webui_status['busy'] else ''}
 {webui_card}
 {webui_result}
@@ -815,6 +916,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path)
+        if path.path == "/engine/metrics":
+            data = json.dumps(engine_metrics_snapshot()).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path.path == "/assets/engine_metrics.js":
+            try:
+                data = Path("/app/engine_metrics.js").read_bytes()
+            except OSError:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path.path == "/profiles/queue":
             items, error = active_queue()
             data = json.dumps({"jobs": items, "error": error}).encode()
@@ -1121,10 +1245,14 @@ class Handler(BaseHTTPRequestHandler):
         if path.path == "/benchmarks/model":
             query = urllib.parse.parse_qs(path.query)
             model_id = query.get("model_id", [])
+            selected_engine = query.get("engine", [])
             if len(model_id) != 1 or not 1 <= len(model_id[0]) <= 256:
                 self.send_error(400, "Invalid model")
                 return
-            runs = BENCHMARKS.model_runs(model_id[0])
+            if selected_engine and (len(selected_engine) != 1 or selected_engine[0] not in ("llama_cpp", "strata", "vllm", "comfyui", "unknown")):
+                self.send_error(400, "Invalid engine")
+                return
+            runs = BENCHMARKS.model_runs(model_id[0], selected_engine[0] if selected_engine else None)
             if not runs:
                 self.send_error(404)
                 return
@@ -1193,6 +1321,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/route":
             try:
+                if ENGINE_SWITCHING:
+                    self.send_error(503, "Model engine is changing")
+                    return
                 mode = active_mode()
                 if not mode or mode == "media":
                     self.send_error(503, "No active language model")
@@ -1208,12 +1339,20 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     backend = backends[mode]
                 model_id = MODELS[mode][0]
+                public_id = model_id
+                if active_engine(mode) == "strata":
+                    request = urllib.request.Request("http://" + backend + "/v1/models",
+                        headers={"Authorization": "Bearer " + MODEL_MANAGER.api_key})
+                    with urllib.request.urlopen(request, timeout=4) as response:
+                        model_id = next(row["id"] for row in json.load(response).get("data", [])
+                                        if isinstance(row, dict) and row.get("id"))
             except Exception:
                 self.send_error(503, "Docker status unavailable")
                 return
             self.send_response(200)
             self.send_header("X-LLM-Backend", backend)
             self.send_header("X-LLM-Model", model_id)
+            self.send_header("X-LLM-Public-Model", public_id)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -1938,7 +2077,11 @@ class Handler(BaseHTTPRequestHandler):
                 elif model_id:
                     if len(model_id) != 1 or not 1 <= len(model_id[0]) <= 256:
                         raise ValueError("Invalid model")
-                    deleted = BENCHMARKS.delete_model(model_id[0])
+                    selected_engine = fields.get("engine", [])
+                    if selected_engine and (len(selected_engine) != 1 or selected_engine[0] not in
+                                            ("llama_cpp", "strata", "vllm", "comfyui", "unknown")):
+                        raise ValueError("Invalid engine")
+                    deleted = BENCHMARKS.delete_model(model_id[0], selected_engine[0] if selected_engine else None)
                 else:
                     date = dt.date.fromisoformat(before[0])
                     if date.isoformat() != before[0]:
@@ -2116,7 +2259,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(409, "Benchmark in progress")
             return
         try:
-            switch(mode)
+            choice = fields.get("engine", [])
+            if choice and (len(choice) != 1 or choice[0] not in ("llama_cpp", "strata")):
+                raise ValueError("Choose llama.cpp or Strata")
+            switch(mode, engine=choice[0] if choice else None)
             self._page(f"Start requested for {mode}. Refresh status before opening the service.")
         except Exception as exc:
             self._page(f"Switch failed: {exc}", 500)

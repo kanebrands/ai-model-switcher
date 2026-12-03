@@ -93,6 +93,8 @@ for target, marker, file in (
     ("gpu_control/operation_poll.js", "OPERATION_POLL", "operation_poll.js"),
     ("gpu_control/harness_views.py", "HARNESS_VIEWS", "harness_views.py"),
     ("gpu_control/model_catalog.py", "MODEL_CATALOG", "model_catalog.py"),
+    ("gpu_control/engine_runtime.py", "ENGINE_RUNTIME", "engine_runtime.py"),
+    ("gpu_control/engine_metrics.js", "ENGINE_METRICS_JS", "engine_metrics.js"),
     ("gpu_control/hybrid_memory.py", "HYBRID_MEMORY", "hybrid_memory.py"),
     ("gpu_control/model_artifacts.py", "MODEL_ARTIFACTS", "model_artifacts.py"),
     ("gpu_control/model_views.py", "MODEL_VIEWS", "model_views.py"),
@@ -193,5 +195,7 @@ source = replace_block(source, "ai-control.sh", "CONTROL", (root / "ai-control.s
 
 source = source.replace("printf 'Model name: local-coder\\n'", "printf 'Host RAM visible to Ubuntu: %s GiB\\n' \"$HOST_RAM_GIB\"\nprintf 'Benchmarks: http://%s:%s/benchmarks\\n' \"$READY_BIND_IP\" \"$READY_CONTROL_PORT\"\nprintf 'Initial model: %s (%s)\\n' \"$READY_SERVICE\" \"$READY_ALIAS\"", 1)
 
+source = source.replace("gpu_control/model_catalog.py gpu_control/model_artifacts.py",
+                        "gpu_control/model_catalog.py gpu_control/engine_runtime.py gpu_control/engine_metrics.js gpu_control/model_artifacts.py", 1)
 path.write_text(source)
 print(f"Updated {path} ({len(source.splitlines())} lines)")

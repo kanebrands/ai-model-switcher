@@ -63,7 +63,7 @@ fi
 if [[ -d "$INSTALL_DIR/gpu_control/assets" && ! -w "$INSTALL_DIR/gpu_control/assets" ]]; then
   sudo chown "$(id -u):$(id -g)" "$INSTALL_DIR/gpu_control/assets"
 fi
-for generated in docker-compose.yml multimodal/Dockerfile gpu_control/server.py gpu_control/benchmarks.py gpu_control/benchmark_views.py gpu_control/operation_poll.js gpu_control/harness_views.py gpu_control/model_catalog.py gpu_control/model_artifacts.py gpu_control/hybrid_memory.py gpu_control/model_views.py gpu_control/catalog_discovery.py gpu_control/engine_updates.py gpu_control/webui_updates.py gpu_control/sharing.py gpu_control/sharing_views.py gpu_control/fairness_gateway.py gpu_control/orchestrator.py gpu_control/gpu_metrics.py gpu_control/parallel_tuning.py gpu_control/install_profile.py gpu_control/install_models.sh gpu_control/context_tuning.py gpu_control/update-engine.sh gpu_control/update-webui.sh gpu_control/tune-parallel.sh gpu_control/tune-context.sh gpu_control/media_catalog.py gpu_control/civitai_catalog.py gpu_control/multimodal_jobs.py gpu_control/multimodal_workers.py gpu_control/multimodal_service.py gpu_control/multimodal_task_profile.py gpu_control/multimodal_profiles.py gpu_control/image_edit.py gpu_control/comfy_private_nodes.py gpu_control/image_edit_views.py gpu_control/image_edit_poll.js gpu_control/assets/gpu-workstation.webp ai-control.sh start-selected.sh; do
+for generated in docker-compose.yml multimodal/Dockerfile gpu_control/server.py gpu_control/benchmarks.py gpu_control/benchmark_views.py gpu_control/operation_poll.js gpu_control/harness_views.py gpu_control/model_catalog.py gpu_control/engine_runtime.py gpu_control/engine_metrics.js gpu_control/model_artifacts.py gpu_control/hybrid_memory.py gpu_control/model_views.py gpu_control/catalog_discovery.py gpu_control/engine_updates.py gpu_control/webui_updates.py gpu_control/sharing.py gpu_control/sharing_views.py gpu_control/fairness_gateway.py gpu_control/orchestrator.py gpu_control/gpu_metrics.py gpu_control/parallel_tuning.py gpu_control/install_profile.py gpu_control/install_models.sh gpu_control/context_tuning.py gpu_control/update-engine.sh gpu_control/update-webui.sh gpu_control/tune-parallel.sh gpu_control/tune-context.sh gpu_control/media_catalog.py gpu_control/civitai_catalog.py gpu_control/multimodal_jobs.py gpu_control/multimodal_workers.py gpu_control/multimodal_service.py gpu_control/multimodal_task_profile.py gpu_control/multimodal_profiles.py gpu_control/image_edit.py gpu_control/comfy_private_nodes.py gpu_control/image_edit_views.py gpu_control/image_edit_poll.js gpu_control/assets/gpu-workstation.webp ai-control.sh start-selected.sh; do
   if [[ -e "$INSTALL_DIR/$generated" && ! -w "$INSTALL_DIR/$generated" ]]; then
     sudo chown "$(id -u):$(id -g)" "$INSTALL_DIR/$generated"
   fi
@@ -162,7 +162,7 @@ services:
       LLAMA_API_KEY: ${AI_API_KEY:?set AI_API_KEY in .env}
     volumes:
       - ${AI_MODEL_CACHE:?set AI_MODEL_CACHE in .env}/gguf:/models:ro
-    command: [--model, /models/Qwen3-0.6B-Q8_0.gguf, --alias, local-planner, --host, 0.0.0.0, --port, '8080', --ctx-size, '4096', --threads, '${AI_CPU_THREADS:-4}', --parallel, '2']
+    command: [--model, /models/Qwen3-0.6B-Q8_0.gguf, --alias, local-planner, --host, 0.0.0.0, --port, '8080', --ctx-size, '4096', --threads, '${AI_CPU_THREADS:-4}', --parallel, '2', --metrics]
     networks: [ai_internal, control_internal]
   cpu-tiny:
     profiles: [cpu-tiny]
@@ -173,7 +173,7 @@ services:
       LLAMA_API_KEY: ${AI_API_KEY:?set AI_API_KEY in .env}
     volumes:
       - ${AI_MODEL_CACHE:?set AI_MODEL_CACHE in .env}/gguf:/models:ro
-    command: [--model, /models/Qwen3-0.6B-Q8_0.gguf, --alias, local-cpu-tiny, --host, 0.0.0.0, --port, '8080', --ctx-size, '${AI_CPU_TINY_CONTEXT_TOKENS:-4096}', --threads, '${AI_CPU_THREADS:-4}', --parallel, '${AI_CPU_TINY_PARALLEL_SLOTS:-1}']
+    command: [--model, /models/Qwen3-0.6B-Q8_0.gguf, --alias, local-cpu-tiny, --host, 0.0.0.0, --port, '8080', --ctx-size, '${AI_CPU_TINY_CONTEXT_TOKENS:-4096}', --threads, '${AI_CPU_THREADS:-4}', --parallel, '${AI_CPU_TINY_PARALLEL_SLOTS:-1}', --metrics]
     networks: [ai_internal]
   cpu-4b:
     profiles: [cpu-4b]
@@ -184,7 +184,7 @@ services:
       LLAMA_API_KEY: ${AI_API_KEY:?set AI_API_KEY in .env}
     volumes:
       - ${AI_MODEL_CACHE:?set AI_MODEL_CACHE in .env}/gguf:/models:ro
-    command: [--model, /models/Qwen3-4B-Q4_K_M.gguf, --alias, local-cpu-4b, --host, 0.0.0.0, --port, '8080', --ctx-size, '${AI_CPU_4B_CONTEXT_TOKENS:-8192}', --threads, '${AI_CPU_THREADS:-4}', --parallel, '${AI_CPU_4B_PARALLEL_SLOTS:-1}']
+    command: [--model, /models/Qwen3-4B-Q4_K_M.gguf, --alias, local-cpu-4b, --host, 0.0.0.0, --port, '8080', --ctx-size, '${AI_CPU_4B_CONTEXT_TOKENS:-8192}', --threads, '${AI_CPU_THREADS:-4}', --parallel, '${AI_CPU_4B_PARALLEL_SLOTS:-1}', --metrics]
     networks: [ai_internal]
   llm:
     profiles: [coder]
@@ -307,6 +307,7 @@ services:
       - draft-mtp
       - --spec-draft-n-max
       - '4'
+      - --metrics
     networks: [ai_internal]
   flint-iq4:
     profiles: [flint]
@@ -343,6 +344,7 @@ services:
       - 'on'
       - --parallel
       - "${AI_FLINT_IQ4_PARALLEL_SLOTS:-1}"
+      - --metrics
     networks: [ai_internal]
   flint-q3:
     profiles: [flint]
@@ -379,6 +381,7 @@ services:
       - 'on'
       - --parallel
       - "${AI_FLINT_Q3_PARALLEL_SLOTS:-1}"
+      - --metrics
     networks: [ai_internal]
   deepseek-v4-distill:
     profiles: [deepseek]
@@ -415,6 +418,7 @@ services:
       - 'on'
       - --parallel
       - "${AI_DEEPSEEK_PARALLEL_SLOTS:-1}"
+      - --metrics
     networks: [ai_internal]
   qwen38-ablit:
     profiles: [qwen38]
@@ -455,6 +459,7 @@ services:
       - q8_0
       - --parallel
       - "${AI_QWEN38_PARALLEL_SLOTS:-1}"
+      - --metrics
     networks: [ai_internal]
   gemma4-ablit:
     profiles: [gemma4]
@@ -495,6 +500,7 @@ services:
       - q8_0
       - --parallel
       - "${AI_GEMMA4_PARALLEL_SLOTS:-1}"
+      - --metrics
     networks: [ai_internal]
   vision:
     profiles: [vision]
@@ -672,6 +678,8 @@ services:
       - ./gpu_control/benchmark_views.py:/app/benchmark_views.py:ro
       - ./gpu_control/harness_views.py:/app/harness_views.py:ro
       - ./gpu_control/model_catalog.py:/app/model_catalog.py:ro
+      - ./gpu_control/engine_runtime.py:/app/engine_runtime.py:ro
+      - ./gpu_control/engine_metrics.js:/app/engine_metrics.js:ro
       - ./gpu_control/hybrid_memory.py:/app/hybrid_memory.py:ro
       - ./gpu_control/model_artifacts.py:/app/model_artifacts.py:ro
       - ./gpu_control/model_views.py:/app/model_views.py:ro
@@ -697,7 +705,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     command: [python, /app/server.py]
     read_only: true
-    networks: [control_internal]
+    networks: [control_internal, ai_internal]
   nginx:
     logging:
       driver: json-file
@@ -972,6 +980,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from benchmarks import BenchmarkManager, MODELS
 import benchmark_views
 from model_catalog import BY_ID, ModelManager, model_display_name
+from engine_runtime import parse_prometheus, strata_image
 from media_catalog import MediaManager, MEDIA_BY_ID
 from catalog_discovery import CatalogDiscovery
 from civitai_catalog import CivitaiCatalog
@@ -1221,6 +1230,7 @@ CSRF = os.environ["CONTROL_CSRF_TOKEN"]
 SELECTED_MODES = {value for value in os.environ.get("AI_SELECTED_MODELS", "").split(",") if value}
 LOCK = threading.RLock()
 LAST_SWITCH_MODE = None
+ENGINE_SWITCHING = False
 MEDIA_LEASE_PATH = Path("/app/data/multimodal/gpu_lease.json")
 try:
     MEDIA_LEASE = json.loads(MEDIA_LEASE_PATH.read_text())
@@ -1288,8 +1298,8 @@ def workload_state(name):
     return status
 
 
-def switch(target, internal=False):
-    global LAST_SWITCH_MODE
+def switch(target, internal=False, engine=None):
+    global LAST_SWITCH_MODE, ENGINE_SWITCHING
     workloads = {mode: container for mode, (_, container) in MODELS.items()}
     if target not in workloads:
         raise ValueError("Unknown mode")
@@ -1302,29 +1312,85 @@ def switch(target, internal=False):
     with LOCK:
         if MEDIA_LEASE and not internal:
             raise RuntimeError("An image job is using the GPU; wait for it to finish")
-        LAST_SWITCH_MODE = target
+        old_mode = LAST_SWITCH_MODE
         start_name = workloads[target]
-        backup = MODEL_MANAGER.ensure_current_engine(target)
+        change = None
+        backup = None
+        change_requested = engine is not None and target.startswith("hf-")
+        if engine is not None and not target.startswith("hf-"):
+            raise ValueError("Engine selection is available for installed GGUF models")
+        if change_requested:
+            row = next((item for item in MODEL_MANAGER.installed() if item["candidate_id"] == target[3:]), None)
+            if not row or row["format"] != "gguf" or engine not in ("llama_cpp", "strata"):
+                raise ValueError("Choose an installed GGUF model and a supported engine")
+            if row["engine"] != engine:
+                from engine_runtime import strata_family
+                if engine == "strata" and not strata_family(row["repo"], row["filename"], row["format"]):
+                    raise ValueError("Strata does not list this model family as supported")
+                image = (strata_image(MODEL_MANAGER.hardware()) if engine == "strata" else
+                         MODEL_MANAGER.runtime_image(row["format"], row["runtime"]))
+                MODEL_MANAGER._ensure_image(image)
+        change_needed = bool(change_requested and row["engine"] != engine)
+        if change_needed:
+            with MODEL_MANAGER.lock:
+                if MODEL_MANAGER.busy:
+                    raise RuntimeError("A model operation is already running")
+                MODEL_MANAGER.busy = True
+            ENGINE_SWITCHING = True
+        elif not change_requested:
+            backup = MODEL_MANAGER.ensure_current_engine(target)
         previous = []
         try:
             previous = [name for name in workloads.values() if name != start_name and running(name)]
             for name in previous:
                 docker("POST", f"/containers/{name}/stop?t=30")
+            if change_needed:
+                if running(start_name):
+                    docker("POST", f"/containers/{start_name}/stop?t=120")
+                    previous.append(start_name)
+                change = MODEL_MANAGER.prepare_engine_change(target, engine)
             if not running(start_name):
                 docker("POST", f"/containers/{start_name}/start")
+            if change:
+                for _ in range(180):
+                    state = workload_state(start_name)
+                    if state.startswith(("exited", "dead")):
+                        raise RuntimeError("Selected engine exited while loading the model")
+                    try:
+                        request = urllib.request.Request("http://" + start_name + ":8080/v1/models",
+                                                         headers={"Authorization": "Bearer " + MODEL_MANAGER.api_key})
+                        with urllib.request.urlopen(request, timeout=4) as response:
+                            data = json.load(response)
+                        if any(isinstance(item, dict) and item.get("id") for item in data.get("data", [])):
+                            break
+                    except (OSError, ValueError, KeyError):
+                        pass
+                    time.sleep(2)
+                else:
+                    raise RuntimeError("Selected engine did not become ready within six minutes")
             MODEL_MANAGER.finish_engine_recreation(target, backup, True)
+            MODEL_MANAGER.finish_engine_change(change, True)
+            LAST_SWITCH_MODE = target
             try:
                 SHARING.settings(MODEL_MANAGER.hardware(), active_server_slots())
             except Exception:
                 pass
         except Exception:
-            MODEL_MANAGER.finish_engine_recreation(target, backup, False)
+            if change:
+                MODEL_MANAGER.finish_engine_change(change, False)
+            else:
+                MODEL_MANAGER.finish_engine_recreation(target, backup, False)
             for name in previous:
                 try:
                     docker("POST", f"/containers/{name}/start")
                 except Exception:
                     pass
+            LAST_SWITCH_MODE = old_mode
             raise
+        finally:
+            if change_needed:
+                ENGINE_SWITCHING = False
+                MODEL_MANAGER._finish_operation()
 
 
 BENCHMARKS = BenchmarkManager(switch)
@@ -1343,6 +1409,38 @@ PARALLEL_TUNER = ParallelTuner(BENCHMARKS.path, MODEL_MANAGER, os.environ["BENCH
 def active_mode():
     active = [mode for mode, (_, container) in MODELS.items() if running(container)]
     return active[0] if len(active) == 1 else None
+
+
+def active_engine(mode=None):
+    mode = mode or active_mode()
+    if not mode or mode == "media":
+        return None
+    if mode.startswith("hf-"):
+        row = next((item for item in MODEL_MANAGER.installed() if item["candidate_id"] == mode[3:]), None)
+        return row.get("engine") if row else None
+    return "llama_cpp" if mode in ("cpu-tiny", "cpu-4b", "huihui", "flint-iq4", "flint-q3",
+                                    "deepseek", "qwen38", "gemma4") else None
+
+
+def engine_metrics_snapshot():
+    mode = active_mode()
+    engine = active_engine(mode)
+    if engine not in ("strata", "llama_cpp"):
+        return {"engine": None, "metrics": {}, "status": "No active Strata or llama.cpp engine"}
+    name = MODELS[mode][1]
+    request = urllib.request.Request("http://" + name + ":8080/metrics",
+                                     headers={"Authorization": "Bearer " + MODEL_MANAGER.api_key,
+                                              "Accept": "text/plain"})
+    try:
+        with urllib.request.urlopen(request, timeout=4) as response:
+            raw = response.read(256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            raise ValueError("Metrics response exceeded the size limit")
+        metrics = parse_prometheus(raw.decode("utf-8", "replace"), engine)
+        return {"engine": engine, "metrics": metrics,
+                "status": "Live engine readings" if metrics else "This engine has not reported metrics yet"}
+    except (OSError, ValueError) as exc:
+        return {"engine": engine, "metrics": {}, "status": "Engine metrics unavailable: " + type(exc).__name__}
 
 
 def planner_available():
@@ -1463,7 +1561,11 @@ def active_server_slots():
     if not mode or mode == "media":
         return 1
     try:
-        command = docker("GET", "/containers/" + MODELS[mode][1] + "/json")["Config"]["Cmd"]
+        config = docker("GET", "/containers/" + MODELS[mode][1] + "/json")["Config"]
+        if config.get("Labels", {}).get("local-ai.engine") == "strata":
+            env = dict(item.split("=", 1) for item in config.get("Env", []) if "=" in item)
+            return max(1, int(env["PARALLEL"]))
+        command = config["Cmd"]
         for flag in ("--parallel", "--max-num-seqs"):
             if flag in command:
                 return max(1, int(command[command.index(flag) + 1]))
@@ -1665,7 +1767,8 @@ class Handler(BaseHTTPRequestHandler):
                             '<button type="submit">Test and save context</button></form>' if choices else
                             '<p>No different supported context preset is available for this model.</p>')
         else:
-            context_form = '<p>Start one model to tune its context.</p>'
+            context_form = ('<p>Strata uses the saved context shown above. Context retuning for Strata is not yet available here.</p>'
+                            if active_engine() == "strata" else '<p>Start one model to tune its context.</p>')
         if context_status["busy"]:
             context_form = '<p>Context test running. Progress updates above without reloading this page.</p>'
         states = (("cpu-tiny", "Qwen3 0.6B CPU", cpu_tiny_state),
@@ -1717,15 +1820,20 @@ class Handler(BaseHTTPRequestHandler):
         else:
             all_usage_panel = sharing_views.usage_panel(all_usage, "all API keys", embedded=True, action="/")
         gpu_present = any(available_builtin(item) for item in ('llm','qwen4b','huihui','flint-iq4','flint-q3','deepseek','qwen38','gemma4','vision','media'))
+        engine_name = active_engine()
+        engine_panel = (f'<div class="engine-metrics" data-engine-metrics><h2>{"Strata" if engine_name == "strata" else "llama.cpp"} engine metrics</h2>'
+                        '<p class="note" data-engine-status>Reading engine metrics…</p><div class="engine-metric-grid" data-engine-values></div></div>'
+                        if engine_name in ("strata", "llama_cpp") else '')
         gpu_card = ('<section class="card">' +
                     ('<h2>Live GPU status</h2><p class="gpu-note">GPU use and VRAM use over recent samples. Temperature and power are current readings. This panel refreshes every five seconds without reloading the switcher controls.</p><iframe class="gpu-frame" src="/gpu/graph" title="Live GPU utilization and memory graph" loading="lazy"></iframe>' if gpu_present else '<h2>API usage</h2>')
-                    + all_usage_panel + '</section>')
+                    + engine_panel + all_usage_panel + '</section>')
         queue_items, queue_error = active_queue()
         queue_card = multimodal_profiles.live_queue_card(queue_items, CSRF, queue_error)
         home_style = """.home-grid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(19rem,1fr);gap:1rem;align-items:start}.home-grid .card{margin:0}.home-grid select{width:100%;margin:.45rem 0}.home-grid button{margin:.55rem .5rem .2rem 0}.home-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.3rem 1rem}.home-actions form{margin:0}.active-line{display:flex;align-items:center;gap:.8rem;flex-wrap:wrap}.active-badge{display:inline-flex;align-items:center;gap:.5rem;background:#1b3a34;border:1px solid #437864;color:#c8efd9;border-radius:99px;padding:.28rem .75rem;font-size:.82rem;font-weight:800}.active-badge:before{content:"";height:.48rem;width:.48rem;border-radius:50%;background:#82d6a2;box-shadow:0 0 0 3px #82d6a226}.services{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.6rem}.service{display:flex;flex-direction:column;gap:.3rem;background:#122126;border:1px solid #30464b;border-radius:.55rem;padding:.75rem}.service span{font-size:.8rem;color:#b5c8c7}.service strong{font-size:.82rem;overflow-wrap:anywhere}.service .ready{color:#a8e0bc}.service .idle{color:#ced8d3}details{margin:1rem 0}summary{cursor:pointer;color:#f3bf80;font-weight:700}details table{font-size:.88rem}.home-footer{display:flex;gap:.6rem;flex-wrap:wrap;margin:1.5rem 0}.home-footer a{padding:.65rem .9rem;border:1px solid #49605e;border-radius:.6rem;text-decoration:none;background:#17282b}.home-footer a:hover{background:#24393a}.message{padding:.75rem 1rem;border-left:3px solid #e9b977;background:#24302d;border-radius:.3rem}@media(max-width:900px){.home-grid{grid-template-columns:1fr}.services{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:480px){.services{grid-template-columns:1fr 1fr}.home-actions button{width:100%}}"""
         home_style += ".update-card{display:grid;grid-template-columns:1fr auto;gap:1rem;align-items:center;border-color:#8a6843;background:linear-gradient(110deg,#27332d,#1a292c)}.update-card h2{margin:.35rem 0}.update-card p{max-width:65rem}.update-card form{margin:0}@media(max-width:740px){.update-card{grid-template-columns:1fr}}"
         home_style += ".message-banner{display:flex;align-items:center;justify-content:space-between;gap:1rem}.message-banner p,.message-banner form{margin:0}.message-banner button{min-height:2.2rem;padding:.3rem .7rem;background:transparent;border-color:#c5a976;color:#f8d9a5;white-space:nowrap}.message-banner button:hover{background:#3a4437}@media(max-width:740px){.message-banner{align-items:flex-start;flex-direction:column}}"
         home_style += ".gpu-frame{width:100%;height:345px;border:0;background:#17262a}.gpu-note{font-size:.9rem;color:#b6c6c4}.all-key-usage{margin-top:1.5rem;padding-top:1.2rem;border-top:1px solid #365056}@media(max-width:740px){.gpu-frame{height:440px}}"
+        home_style += ".engine-metrics{margin-top:1.5rem;padding:1.2rem 0;border-top:1px solid #365056}.engine-metrics h2{margin:.2rem 0}.engine-metric-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));gap:.65rem}.engine-metric{background:#122126;border:1px solid #344b50;border-radius:.55rem;padding:.7rem}.engine-metric span{display:block;color:#b5c8c7;font-size:.78rem}.engine-metric strong{font-size:1.15rem}"
         home_style += ".active-caption{font-size:.83rem;font-weight:750;color:#d4e3db}.active-badge:not(.is-ready){background:#443926;border-color:#987445;color:#ffe1ad}.active-badge:not(.is-ready):before{background:#f0b967;box-shadow:0 0 0 3px #f0b96726}.active-badge.is-failed{background:#492a2a;border-color:#a85b55;color:#ffcbc5}.active-badge.is-failed:before{background:#f28b83}.active-detail{margin:.45rem 0;color:#d5e0db}.api-connection{display:flex;gap:.75rem 1.2rem;flex-wrap:wrap;align-items:end;margin-top:.7rem}.api-connection label{display:grid;gap:.2rem;color:#cad9d5;font-size:.82rem}.api-connection input{width:min(100%,22rem);font-family:ui-monospace,SFMono-Regular,monospace;font-size:.88rem}.api-connection .api-base{width:min(100%,28rem)}.api-note{font-size:.84rem;color:#c4d5d0;margin:.45rem 0 0}"
         home_style += ".api-connection{display:grid;grid-template-columns:minmax(0,12rem) minmax(0,1fr);gap:1rem;align-items:start}.api-connection label{min-width:0;margin:0}.api-connection input[type=text]{width:100%;max-width:none}.api-port{display:block;color:#e8ba78;font-size:.78rem;font-weight:700}@media(max-width:680px){.api-connection{grid-template-columns:1fr}}"
         home_style += ".profile-summary{display:grid;gap:.2rem;margin:.8rem 0;padding:.7rem .9rem;border:1px solid #466066;border-radius:.6rem;background:#102024c9;color:#dce9e4}.profile-summary span{font-size:.88rem;overflow-wrap:anywhere}.profile-summary small{color:#b6c9c3;font-size:.78rem}"
@@ -1734,6 +1842,7 @@ class Handler(BaseHTTPRequestHandler):
 <main><nav aria-label="Main navigation"><a href="/">AI Model Switcher</a><a href="/models">Find models</a><a href="/benchmarks">Benchmarks</a><a href="/profiles">Task profiles</a><a href="/image-edit">Image editor</a><a href="/sharing">Client sharing</a><a href="/harnesses">Coding harnesses</a></nav>
 <header class="hero"><div class="hero-copy"><div class="eyebrow">Local AI / Control desk</div><h1>AI Model Switcher</h1><p>Manage local workloads and model context from one place.</p><div class="active-line"><span class="active-caption">Active workload</span><span class="active-badge {'is-ready' if snapshot['state'] == 'ready' else 'is-failed' if snapshot['state'] == 'failed' else ''}" data-workload-badge>{h(badge_label)}</span><strong data-workload-label>{h(mode)}</strong></div><p class="active-detail" role="status" data-workload-detail>{h(snapshot['detail'])}</p>{profile_banner}<div class="api-connection"><label>Stable API model ID<input type="text" readonly value="local-llm-api" data-copy-field aria-label="Copyable stable API model ID"></label><label>OpenAI API base URL<input type="text" class="api-base" readonly value="{h(PUBLIC_API_URL)}" data-copy-field aria-label="Copyable OpenAI API base URL">{api_port_note}</label></div><p class="api-note">Use <code>local-llm-api</code> as the model in your harness to reach the currently loaded language model. Wait for “Ready to use” before sending requests.</p></div></header>
 <script src="/assets/operation_poll.js?v=queue-2" defer></script>
+<script src="/assets/engine_metrics.js?v=1" defer></script>
 {'<p class="message" role="status" data-operation-monitor="/operations/status?scope=home">Checking operation status…</p>' if context_status['busy'] or webui_status['checking'] or webui_status['busy'] else ''}
 {webui_card}
 {webui_result}
@@ -1762,6 +1871,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path)
+        if path.path == "/engine/metrics":
+            data = json.dumps(engine_metrics_snapshot()).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path.path == "/assets/engine_metrics.js":
+            try:
+                data = Path("/app/engine_metrics.js").read_bytes()
+            except OSError:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path.path == "/profiles/queue":
             items, error = active_queue()
             data = json.dumps({"jobs": items, "error": error}).encode()
@@ -2068,10 +2200,14 @@ class Handler(BaseHTTPRequestHandler):
         if path.path == "/benchmarks/model":
             query = urllib.parse.parse_qs(path.query)
             model_id = query.get("model_id", [])
+            selected_engine = query.get("engine", [])
             if len(model_id) != 1 or not 1 <= len(model_id[0]) <= 256:
                 self.send_error(400, "Invalid model")
                 return
-            runs = BENCHMARKS.model_runs(model_id[0])
+            if selected_engine and (len(selected_engine) != 1 or selected_engine[0] not in ("llama_cpp", "strata", "vllm", "comfyui", "unknown")):
+                self.send_error(400, "Invalid engine")
+                return
+            runs = BENCHMARKS.model_runs(model_id[0], selected_engine[0] if selected_engine else None)
             if not runs:
                 self.send_error(404)
                 return
@@ -2140,6 +2276,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/route":
             try:
+                if ENGINE_SWITCHING:
+                    self.send_error(503, "Model engine is changing")
+                    return
                 mode = active_mode()
                 if not mode or mode == "media":
                     self.send_error(503, "No active language model")
@@ -2155,12 +2294,20 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     backend = backends[mode]
                 model_id = MODELS[mode][0]
+                public_id = model_id
+                if active_engine(mode) == "strata":
+                    request = urllib.request.Request("http://" + backend + "/v1/models",
+                        headers={"Authorization": "Bearer " + MODEL_MANAGER.api_key})
+                    with urllib.request.urlopen(request, timeout=4) as response:
+                        model_id = next(row["id"] for row in json.load(response).get("data", [])
+                                        if isinstance(row, dict) and row.get("id"))
             except Exception:
                 self.send_error(503, "Docker status unavailable")
                 return
             self.send_response(200)
             self.send_header("X-LLM-Backend", backend)
             self.send_header("X-LLM-Model", model_id)
+            self.send_header("X-LLM-Public-Model", public_id)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -2885,7 +3032,11 @@ class Handler(BaseHTTPRequestHandler):
                 elif model_id:
                     if len(model_id) != 1 or not 1 <= len(model_id[0]) <= 256:
                         raise ValueError("Invalid model")
-                    deleted = BENCHMARKS.delete_model(model_id[0])
+                    selected_engine = fields.get("engine", [])
+                    if selected_engine and (len(selected_engine) != 1 or selected_engine[0] not in
+                                            ("llama_cpp", "strata", "vllm", "comfyui", "unknown")):
+                        raise ValueError("Invalid engine")
+                    deleted = BENCHMARKS.delete_model(model_id[0], selected_engine[0] if selected_engine else None)
                 else:
                     date = dt.date.fromisoformat(before[0])
                     if date.isoformat() != before[0]:
@@ -3063,7 +3214,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(409, "Benchmark in progress")
             return
         try:
-            switch(mode)
+            choice = fields.get("engine", [])
+            if choice and (len(choice) != 1 or choice[0] not in ("llama_cpp", "strata")):
+                raise ValueError("Choose llama.cpp or Strata")
+            switch(mode, engine=choice[0] if choice else None)
             self._page(f"Start requested for {mode}. Refresh status before opening the service.")
         except Exception as exc:
             self._page(f"Switch failed: {exc}", 500)
@@ -3318,7 +3472,16 @@ def hardware_snapshot(container):
     for flag in safe_flags:
         if flag in args and args.index(flag) + 1 < len(args):
             config[flag] = args[args.index(flag) + 1]
+    environment = dict(item.split("=", 1) for item in inspect.get("Config", {}).get("Env", []) if "=" in item)
+    engine = inspect.get("Config", {}).get("Labels", {}).get("local-ai.engine")
+    if not engine:
+        image = inspect.get("Config", {}).get("Image", "").lower()
+        engine = "strata" if "strata" in image else "llama_cpp" if "llama.cpp" in image else \
+                 "vllm" if "vllm" in image else "comfyui" if "comfyui" in image else "unknown"
+    if engine == "strata":
+        config.update({key: environment[key] for key in ("CONTEXT", "PARALLEL", "FAMILY", "MODEL_PATH") if key in environment})
     return {
+        "engine": engine,
         "host_os": info.get("OperatingSystem"), "kernel": info.get("KernelVersion"),
         "architecture": info.get("Architecture"), "cpu_model": cpu,
         "cpu_threads": info.get("NCPU"), "ram_gib": round(info.get("MemTotal", 0) / 2**30, 1),
@@ -3327,6 +3490,19 @@ def hardware_snapshot(container):
         "container_image_id": inspect.get("Image"), "serving_config": config,
         "suite_version": SUITE_VERSION,
     }
+
+
+def run_engine(run):
+    """Keep historical runs identifiable even before engine was recorded."""
+    try:
+        system = json.loads(run.get("system_json") or "{}")
+    except (TypeError, ValueError):
+        return "unknown"
+    if system.get("engine") in ("strata", "llama_cpp", "vllm", "comfyui"):
+        return system["engine"]
+    image = str(system.get("container_image") or "").lower()
+    return "strata" if "strata" in image else "llama_cpp" if "llama.cpp" in image else \
+           "vllm" if "vllm" in image else "comfyui" if "comfyui" in image else "unknown"
 
 
 class BenchmarkManager:
@@ -3359,9 +3535,10 @@ class BenchmarkManager:
         with self.connect() as db:
             return [dict(row) for row in db.execute("SELECT * FROM runs ORDER BY started_at DESC")]
 
-    def model_runs(self, model_id):
+    def model_runs(self, model_id, engine=None):
         with self.connect() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM runs WHERE model_id=? ORDER BY started_at DESC", (model_id,))]
+            rows = [dict(row) for row in db.execute("SELECT * FROM runs WHERE model_id=? ORDER BY started_at DESC", (model_id,))]
+        return [row for row in rows if run_engine(row) == engine] if engine else rows
 
     def get_run(self, run_id):
         with self.connect() as db:
@@ -3373,13 +3550,15 @@ class BenchmarkManager:
             result = db.execute("DELETE FROM runs WHERE id=? AND status NOT IN ('queued','running')", (run_id,))
             return result.rowcount
 
-    def delete_model(self, model_id):
+    def delete_model(self, model_id, engine=None):
         with self.connect() as db:
-            active = db.execute("SELECT 1 FROM runs WHERE model_id=? AND status IN ('queued','running') LIMIT 1", (model_id,)).fetchone()
-            if active:
+            rows = [dict(row) for row in db.execute("SELECT * FROM runs WHERE model_id=?", (model_id,))]
+            selected = [row for row in rows if run_engine(row) == engine] if engine else rows
+            if any(row["status"] in ("queued", "running") for row in selected):
                 return None
-            result = db.execute("DELETE FROM runs WHERE model_id=?", (model_id,))
-            return result.rowcount
+            for row in selected:
+                db.execute("DELETE FROM runs WHERE id=?", (row["id"],))
+            return len(selected)
 
     def delete_before(self, cutoff):
         with self.connect() as db:
@@ -3566,11 +3745,16 @@ import json
 import statistics
 import urllib.parse
 
-from benchmarks import MODELS, SUITE_VERSION
+from benchmarks import MODELS, SUITE_VERSION, run_engine
 
 
 def esc(value):
     return html.escape(str(value if value is not None else "—"), quote=True)
+
+
+def engine_label(run):
+    return {"llama_cpp": "llama.cpp", "strata": "Strata", "vllm": "vLLM",
+            "comfyui": "ComfyUI"}.get(run_engine(run), "Unknown")
 
 
 STYLE = """*{box-sizing:border-box}html{color-scheme:dark}body{font:16px/1.55 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;margin:0;background:#0c1418;color:#edf2ef}body:before{content:"";position:fixed;inset:0;z-index:-1;background:radial-gradient(circle at 5% 0%,#1b3034 0,transparent 34%),radial-gradient(circle at 95% 60%,#18272a 0,transparent 36%)}main{width:min(100% - 2.5rem,90rem);margin:0 auto;padding:1.35rem 0 3rem}body.wide main{width:calc(100% - 2rem)}h1,h2,h3{line-height:1.12;letter-spacing:-.035em}h1{font-size:clamp(2rem,4vw,3.7rem);margin:.7rem 0}h2{font-size:clamp(1.35rem,2vw,1.85rem);margin:2rem 0 .8rem}h3{font-size:1.12rem}p{margin:.65rem 0 1rem}a{color:#f1bf81;text-decoration-color:#a47c4f;text-underline-offset:.2em}a:hover{color:#ffe0ad}a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid #f5c786;outline-offset:3px}nav{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;margin-bottom:1.1rem;color:#748c91;font-size:.91rem}nav a{display:inline-block;padding:.5rem .8rem;border-radius:99px;color:#d6e2df;text-decoration:none}nav a:first-child{font-weight:750;color:#f7c586;letter-spacing:.02em;margin-right:auto}nav a:hover{background:#26383a}button,select,input{font:inherit}button{cursor:pointer;background:#e9b977;border:1px solid #f5ce96;color:#172126;border-radius:.55rem;padding:.62rem .9rem;font-weight:700;min-height:2.65rem}button:hover{background:#ffce8b}button:disabled{opacity:.45;cursor:not-allowed}select,input[type=number],input[type=date],input[type=text]{color:#eff5f2;background:#101d21;border:1px solid #466066;border-radius:.5rem;padding:.62rem .75rem;min-height:2.65rem;max-width:100%}label{margin-right:.55rem;font-weight:600}form{margin:.6rem 0}table{border-collapse:separate;border-spacing:0;width:100%;margin:1rem 0;background:#152327;border:1px solid #365056;border-radius:.6rem}th,td{border-bottom:1px solid #31464b;padding:.7rem;text-align:left;vertical-align:top}tr:last-child td{border-bottom:0}th{background:#203236;color:#d9e8e4;font-size:.86em;letter-spacing:.015em}tbody tr:hover{background:#203136}.group th{background:#344649}th a{color:#f6c98d;white-space:normal}.card{background:#17262a;border:1px solid #344b50;padding:clamp(1rem,2vw,1.5rem);border-radius:.9rem;margin:1rem 0;box-shadow:0 10px 40px #0002}.note{color:#b6c6c4}.scroll{overflow-x:auto}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#101b1f;border:1px solid #35494d;border-radius:.65rem;padding:1rem}.hero{position:relative;isolation:isolate;min-height:15rem;display:flex;align-items:center;overflow:hidden;border:1px solid #435653;border-radius:1rem;background:#142328 url('/assets/gpu-workstation.webp') center right/cover no-repeat;padding:clamp(1.4rem,3.5vw,3rem);box-shadow:0 20px 60px #0004}.hero:before{content:"";position:absolute;z-index:-1;inset:0;background:linear-gradient(90deg,#0e1b1f 0%,#102025ed 35%,#10202588 68%,#10202533 100%)}.hero-copy{max-width:42rem}.eyebrow{text-transform:uppercase;font-size:.73rem;letter-spacing:.18em;color:#e8ba78;font-weight:800}.hero p{color:#cbd9d5;max-width:38rem;font-size:1.03rem}.hero h1{color:#fff7e9;text-wrap:balance}.results-table{table-layout:fixed;font-size:clamp(.68rem,.85vw,.9rem)}.results-table th,.results-table td{padding:.4rem .3rem;overflow-wrap:anywhere;word-break:normal}.results-table td form{margin:.2rem 0 0}.results-table td button{padding:.2rem .35rem;font-size:inherit;min-height:1.8rem}.results-table-wrapper{width:100%;overflow-x:visible}@media(max-width:740px){main,body.wide main{width:calc(100% - 1.25rem)}nav a:first-child{width:100%}.hero{min-height:13rem;padding:1.3rem;background-position:62% center}.hero:before{background:linear-gradient(90deg,#0e1b1ff7 0%,#102025e8 60%,#10202588 100%)}.scroll,.results-table-wrapper{overflow-x:auto}.results-table{table-layout:auto;min-width:72rem}table:not(.results-table){display:block;overflow-x:auto}button{max-width:100%}}@media(prefers-reduced-motion:no-preference){button,a{transition:background-color .15s,color .15s}}"""
@@ -3655,7 +3839,7 @@ def summary(run):
         "code": f"{code.get('functional_passes') if code.get('functional_passes') is not None else code.get('syntax_and_function_passes')}/{code.get('total')}" if code else None,
         "image": f"{image.get('seconds')} s" if image.get("status") == "completed" else "NA" if image.get("status") == "not_applicable" else image.get("status"),
         "gpu": (system.get("gpu") or {}).get("name"),
-        "context": (system.get("serving_config") or {}).get("--ctx-size") or (system.get("serving_config") or {}).get("--max-model-len"),
+        "context": (system.get("serving_config") or {}).get("--ctx-size") or (system.get("serving_config") or {}).get("--max-model-len") or (system.get("serving_config") or {}).get("CONTEXT"),
     }
 
 
@@ -3674,6 +3858,8 @@ TEXT_ASCENDING = {"model_id", "status", "gpu", "id"}
 
 def sort_value(run, metric, column):
     value = run.get(column) if column in ("started_at", "model_id", "status", "id") else metric.get(column)
+    if column == "model_id":
+        value = str(value) + " " + run_engine(run)
     if column == "code" and value:
         value = value.split("/", 1)[0]
     if column == "image" and isinstance(value, str) and value.endswith(" s"):
@@ -3711,9 +3897,9 @@ def average_summary(runs):
 def combined_runs(runs):
     by_model = {}
     for run in runs:
-        by_model.setdefault(run["model_id"], []).append(run)
+        by_model.setdefault((run["model_id"], run_engine(run)), []).append(run)
     combined = []
-    for model_id, model_runs in by_model.items():
+    for (model_id, engine), model_runs in by_model.items():
         latest = max(model_runs, key=lambda run: run["started_at"])
         statuses = {run["status"] for run in model_runs}
         combined.append(({**latest, "status": next(iter(statuses)) if len(statuses) == 1 else "Mixed",
@@ -3772,14 +3958,17 @@ def index(runs, csrf, message="", active_mode=None, sort="tokens_per_second", di
             label = "Mixed or no context" if context is None else f"Context: {int(context):,} tokens"
             rows.append(f'<tr class="group"><th colspan="{len(COLUMNS)}" scope="rowgroup">{esc(label)}</th></tr>')
         for run, metric in items:
+            engine = run_engine(run)
             values = [run["started_at"], run["model_id"], run["status"], metric["gpu"], metric["context"],
                       metric["inbound_f1"], metric["outbound_f1"], metric["spam_fpr"], metric["p95"],
                       metric["mail_rate"], metric["tokens_per_second"], metric["code"], metric["image"]]
-            cells = "".join(f"<td>{esc(value)}</td>" for value in values)
-            model_query = urllib.parse.urlencode({"model_id": run["model_id"]})
+            cells = "".join(f"<td>{esc(value)}<br><small class=\"note\">{esc(engine_label(run))}</small></td>" if i == 1 else
+                            f"<td>{esc(value)}</td>" for i, value in enumerate(values))
+            model_query = urllib.parse.urlencode({"model_id": run["model_id"], "engine": engine})
             disabled = " disabled" if run["active"] else ""
             delete = (f'<form method="post" action="/benchmarks/delete"><input type="hidden" name="token" value="{esc(csrf)}">'
-                      f'<input type="hidden" name="model_id" value="{esc(run["model_id"])}"><button type="submit"{disabled}>Delete all</button></form>')
+                      f'<input type="hidden" name="model_id" value="{esc(run["model_id"])}">'
+                      f'<input type="hidden" name="engine" value="{esc(engine)}"><button type="submit"{disabled}>Delete all</button></form>')
             rows.append(f'<tr>{cells}<td>{run["count"]} · <a href="/benchmarks/model?{esc(model_query)}">Details</a>{delete}</td></tr>')
     header = "".join(headers)
     widths = (10, 15, 6, 8, 6, 6, 6, 6, 6, 7, 6, 5, 5, 8)
@@ -3818,7 +4007,8 @@ def model_detail(model_id, runs, csrf):
                   f'<input type="hidden" name="run_id" value="{esc(run["id"])}"><button type="submit"{disabled}>Delete run</button></form>')
         rows.append(f'<tr>{cells}<td><a href="/benchmarks/{esc(run["id"])}">Run details</a>{delete}</td></tr>')
     aggregate_rows = "".join(f'<tr><th>{esc(key.replace("_", " ").title())}</th><td>{esc(value)}</td></tr>' for key, value in aggregate.items())
-    body = (f'<p><strong>Model:</strong> {esc(model_id)} · <strong>Runs:</strong> {len(runs)} · '
+    engines = {engine_label(run) for run in runs}
+    body = (f'<p><strong>Model:</strong> {esc(model_id)} · <strong>Engine:</strong> {esc(next(iter(engines)) if len(engines) == 1 else "Mixed")} · <strong>Runs:</strong> {len(runs)} · '
             f'<strong>Latest start:</strong> {esc(max(run["started_at"] for run in runs))} UTC</p>'
             f'<div class="card"><h2>Averages</h2><table>{aggregate_rows}</table></div>'
             '<div class="results-table-wrapper"><table class="results-table"><thead><tr>'
@@ -3832,7 +4022,7 @@ def detail(run):
     system = json.loads(run["system_json"] or "{}")
     result = json.loads(run["results_json"] or "{}")
     state = f'<p><strong>Status:</strong> {esc(run["status"])} · <strong>Stage:</strong> {esc(run["stage"])} · <strong>Started:</strong> {esc(run["started_at"])} UTC · <strong>Ended:</strong> {esc(run["ended_at"])} UTC</p>'
-    state += f'<p><strong>Selected model:</strong> {esc(run["model_id"])} · <strong>Run ID:</strong> {esc(run["id"])}</p>'
+    state += f'<p><strong>Selected model:</strong> {esc(run["model_id"])} · <strong>Engine:</strong> {esc(engine_label(run))} · <strong>Run ID:</strong> {esc(run["id"])}</p>'
     if run.get("error"):
         state += f'<p><strong>Error:</strong> {esc(run["error"])}</p>'
     if run["status"] in ("queued", "running"):
@@ -3844,7 +4034,7 @@ def detail(run):
         "CPU threads": system.get("cpu_threads"), "RAM visible to Docker GiB": system.get("ram_gib"),
         "GPU": (system.get("gpu") or {}).get("name"), "GPU VRAM MiB": (system.get("gpu") or {}).get("vram_mib"),
         "NVIDIA driver": (system.get("gpu") or {}).get("driver"), "PCI bus": (system.get("gpu") or {}).get("pci_bus_id"),
-        "Docker": system.get("docker_version"), "Container image": system.get("container_image"),
+        "Docker": system.get("docker_version"), "Engine": engine_label(run), "Container image": system.get("container_image"),
         "Image ID": system.get("container_image_id"), "Suite": system.get("suite_version"),
     }
     hardware.update({f"Serve {key}": value for key, value in (system.get("serving_config") or {}).items()})
@@ -4303,6 +4493,7 @@ import urllib.request
 import uuid
 from model_artifacts import artifact_sets, SAFE_PATH
 from hybrid_memory import memory_plan
+from engine_runtime import strata_family, strata_image
 
 from benchmarks import MODELS, docker_api, docker_exec, docker_stream_text
 
@@ -4457,6 +4648,9 @@ class ModelManager:
                 db.execute("UPDATE installed_models SET hybrid_enabled=0 WHERE format='safetensors'")
             if "cpu_offload_gb" not in columns:
                 db.execute("ALTER TABLE installed_models ADD COLUMN cpu_offload_gb INTEGER NOT NULL DEFAULT 0")
+            if "engine" not in columns:
+                db.execute("ALTER TABLE installed_models ADD COLUMN engine TEXT NOT NULL DEFAULT 'llama_cpp'")
+                db.execute("UPDATE installed_models SET engine='vllm' WHERE format='safetensors'")
             db.execute("""CREATE TABLE IF NOT EXISTS model_preferences (
                 id INTEGER PRIMARY KEY CHECK(id=1), hybrid_enabled INTEGER NOT NULL CHECK(hybrid_enabled IN (0,1)))""")
             db.execute("INSERT OR IGNORE INTO model_preferences(id,hybrid_enabled) VALUES(1,1)")
@@ -4529,6 +4723,7 @@ class ModelManager:
             config = self.serving_config(row["filename"], new_alias, row["context_tokens"],
                                          image=inspect["Config"]["Image"], parallel_slots=row["parallel_slots"],
                                          runtime=row["runtime"], model_format=row["format"],
+                                         engine=row["engine"], repo=row["repo"],
                                          cpu_offload_gb=row["cpu_offload_gb"],
                                          hybrid_enabled=bool(row["hybrid_enabled"]))
             docker_api("POST", "/containers/create?name=" + name, config)
@@ -4638,6 +4833,9 @@ class ModelManager:
                 shutil.rmtree(staged)
             else:
                 os.remove(staged)
+            shutil.rmtree(os.path.join(self.model_dir, ".strata-data",
+                                       hashlib.sha256(row["filename"].encode()).hexdigest()[:16]),
+                          ignore_errors=True)
             return row["alias"]
         except Exception:
             if committed:
@@ -4650,6 +4848,7 @@ class ModelManager:
                                self.serving_config(row["filename"], row["alias"], row["context_tokens"],
                                                    image=inspect["Config"]["Image"], parallel_slots=row["parallel_slots"],
                                                    runtime=row["runtime"], model_format=row["format"],
+                                                   engine=row["engine"], repo=row["repo"],
                                                    cpu_offload_gb=row["cpu_offload_gb"],
                                                    hybrid_enabled=bool(row["hybrid_enabled"])))
                 except Exception as rollback_exc:
@@ -4719,8 +4918,8 @@ class ModelManager:
     def _probe_hardware(self):
         info = docker_api("GET", "/info")
         ram = info["MemTotal"]
-        gpu_name, vram_mib, gpu_uuid = None, None, None
-        query = ["nvidia-smi", "--query-gpu=name,memory.total,uuid", "--format=csv,noheader,nounits"]
+        gpu_name, vram_mib, gpu_uuid, driver_version = None, None, None, None
+        query = ["nvidia-smi", "--query-gpu=name,memory.total,uuid,driver_version", "--format=csv,noheader,nounits"]
         output = None
         for _, container in MODELS.values():
             if os.environ.get("AI_GPU_COMPATIBLE") == "0":
@@ -4760,10 +4959,12 @@ class ModelManager:
                         pass
         if output:
             try:
-                gpu_name, vram, gpu_uuid = [part.strip() for part in output.splitlines()[0].split(",", 2)]
+                values = [part.strip() for part in output.splitlines()[0].split(",")]
+                gpu_name, vram, gpu_uuid = values[:3]
+                driver_version = values[3] if len(values) > 3 else None
                 vram_mib = int(vram)
             except (ValueError, IndexError):
-                gpu_name, vram_mib, gpu_uuid = None, None, None
+                gpu_name, vram_mib, gpu_uuid, driver_version = None, None, None, None
         provider = "nvidia" if gpu_name else None
         render_devices = []
         drm_root = "/host_sys/class/drm"
@@ -4791,7 +4992,7 @@ class ModelManager:
                 cpu_model = next((line.split(":", 1)[1].strip() for line in stream if line.startswith("model name")), None)
         except OSError:
             pass
-        signature = {"gpu": gpu_name, "gpu_uuid": gpu_uuid, "gpu_provider": provider,
+        signature = {"gpu": gpu_name, "gpu_uuid": gpu_uuid, "driver_version": driver_version, "gpu_provider": provider,
                      "render_devices": render_devices, "vram_mib": vram_mib,
                      "ram_bytes": ram, "cpu_model": cpu_model, "cpu_threads": info.get("NCPU")}
         fingerprint = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:16]
@@ -4801,7 +5002,7 @@ class ModelManager:
             db.execute("INSERT INTO hardware_state(id,fingerprint,changed_at) VALUES(1,?,?) "
                        "ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,changed_at=excluded.changed_at",
                        (fingerprint, changed_at))
-        return {"gpu": gpu_name, "gpu_uuid": gpu_uuid, "gpu_provider": provider,
+        return {"gpu": gpu_name, "gpu_uuid": gpu_uuid, "driver_version": driver_version, "gpu_provider": provider,
                 "render_devices": render_devices, "vram_mib": vram_mib,
                 "cpu_model": cpu_model, "cpu_threads": info.get("NCPU"),
                 "ram_gib": round(ram / 2**30, 1), "fingerprint": fingerprint,
@@ -4990,6 +5191,8 @@ class ModelManager:
         try:
             self._job(job_id, status="running", stage="preparing engine")
             image = self.runtime_image(row.get("format", "gguf"), plan["runtime"])
+            if row.get("engine") == "strata":
+                image = strata_image(hardware)
             self._ensure_image(image)
             old = docker_api("GET", "/containers/" + name + "/json")
             was_running = bool(old["State"].get("Running"))
@@ -5002,6 +5205,7 @@ class ModelManager:
             config = self.serving_config(row["filename"], row["alias"], row["context_tokens"],
                                          image=image, parallel_slots=row["parallel_slots"],
                                          runtime=plan["runtime"], model_format=row.get("format", "gguf"),
+                                         engine=row.get("engine", "llama_cpp"), repo=row.get("repo", ""),
                                          hardware=hardware, cpu_offload_gb=plan["offload_gb"],
                                          hybrid_enabled=plan["hybrid_enabled"])
             docker_api("POST", "/containers/create?name=" + name, config)
@@ -5138,8 +5342,8 @@ class ModelManager:
                                                  hybrid_enabled=(plan or {}).get("hybrid_enabled", True))
             serving = docker_api("POST", "/containers/create?name=" + container, serving_config)["Id"]
             with self.connect() as db:
-                db.execute("INSERT INTO installed_models(candidate_id,repo,filename,revision,sha256,size,installed_at,alias,container,context_tokens,runtime,format,files_json,hybrid_enabled,cpu_offload_gb) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                           (candidate["id"], candidate["repo"], filename, metadata["revision"], metadata["sha256"], metadata["size"], now(), alias, container, context_tokens, runtime, model_format, json.dumps(files), int((plan or {}).get("hybrid_enabled", True)), (plan or {}).get("offload_gb", 0)))
+                db.execute("INSERT INTO installed_models(candidate_id,repo,filename,revision,sha256,size,installed_at,alias,container,context_tokens,runtime,format,files_json,hybrid_enabled,cpu_offload_gb,engine) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (candidate["id"], candidate["repo"], filename, metadata["revision"], metadata["sha256"], metadata["size"], now(), alias, container, context_tokens, runtime, model_format, json.dumps(files), int((plan or {}).get("hybrid_enabled", True)), (plan or {}).get("offload_gb", 0), "vllm" if model_format == "safetensors" else "llama_cpp"))
             MODELS["hf-" + candidate["id"]] = (alias, container)
             serving = None
             self._job(job_id, status="completed", stage="installed; ready to select", ended_at=now())
@@ -5197,7 +5401,34 @@ class ModelManager:
 
     def serving_config(self, filename, alias, context_tokens, image=None, parallel_slots=1,
                        runtime="gpu", model_format="gguf", hardware=None, cpu_offload_gb=0,
-                       hybrid_enabled=True):
+                       hybrid_enabled=True, engine="llama_cpp", repo=""):
+        if engine == "strata":
+            family = strata_family(repo, filename, model_format)
+            if not family:
+                raise ValueError("Strata has no verified family mapping for this installed model")
+            hardware = hardware or self.hardware()
+            image = image or strata_image(hardware)
+            suffix = hashlib.sha256(filename.encode()).hexdigest()[:16]
+            os.makedirs(os.path.join(self.model_dir, ".strata-data", suffix), mode=0o700, exist_ok=True)
+            data_dir = os.path.join(self.host_dir, ".strata-data", suffix)
+            model_path = "/models/" + filename
+            host = {"Binds": [self.host_dir + ":/models:ro", data_dir + ":/data"],
+                    "NetworkMode": self.network, "RestartPolicy": {"Name": "unless-stopped"},
+                    "ShmSize": 2 * 2**30,
+                    "Ulimits": [{"Name": "memlock", "Soft": -1, "Hard": -1}]}
+            if hardware.get("gpu_provider") == "nvidia":
+                host["DeviceRequests"] = [{"Driver": "nvidia", "Count": 1, "Capabilities": [["gpu"]]}]
+            else:
+                devices = list(hardware.get("render_devices") or [])
+                if hardware.get("gpu_provider") == "amd":
+                    devices.append("/dev/kfd")
+                host["Devices"] = [{"PathOnHost": path, "PathInContainer": path, "CgroupPermissions": "rwm"}
+                                   for path in devices]
+            return {"Image": image, "Env": ["API_KEY=" + self.api_key, "FAMILY=" + family,
+                    "MODEL_PATH=" + model_path, "CONTEXT=" + str(context_tokens or 4096),
+                    "PARALLEL=" + str(parallel_slots), "TUNE=skip", "VISION=off"],
+                    "Labels": {"local-ai.model-manager": "1", "local-ai.engine": "strata"},
+                    "StopTimeout": 120, "HostConfig": host}
         image = image or self.runtime_image(model_format, runtime)
         if model_format == "safetensors":
             command = ["--model", "/models/" + filename, "--served-model-name", alias,
@@ -5207,7 +5438,7 @@ class ModelManager:
                 command += ["--cpu-offload-gb", str(cpu_offload_gb)]
         else:
             command = ["--model", "/models/" + filename, "--alias", alias, "--host", "0.0.0.0", "--port", "8080",
-                       "--ctx-size", str(context_tokens or 4096), "--parallel", str(parallel_slots)]
+                       "--ctx-size", str(context_tokens or 4096), "--parallel", str(parallel_slots), "--metrics"]
         host = {"Binds": [self.host_dir + ":/models:ro"], "NetworkMode": self.network,
                 "RestartPolicy": {"Name": "unless-stopped"}}
         if runtime == "gpu":
@@ -5243,9 +5474,12 @@ class ModelManager:
         inspect = docker_api("GET", "/containers/" + name + "/json")
         if inspect["State"].get("Running"):
             return None
-        image_name = self.runtime_image(row.get("format", "gguf"), row.get("runtime", "gpu"))
+        image_name = (strata_image(self.hardware()) if row.get("engine") == "strata" else
+                      self.runtime_image(row.get("format", "gguf"), row.get("runtime", "gpu")))
         image = docker_api("GET", "/images/" + urllib.parse.quote(image_name, safe="") + "/json")["Id"]
-        if inspect["Image"] == image:
+        needs_metrics = (row.get("engine") == "llama_cpp" and
+                         "--metrics" not in (inspect.get("Config", {}).get("Cmd") or []))
+        if inspect["Image"] == image and not needs_metrics:
             return None
         backup = name + "-rollback-" + uuid.uuid4().hex[:8]
         docker_api("POST", "/containers/" + name + "/rename?name=" + backup)
@@ -5254,12 +5488,60 @@ class ModelManager:
                        self.serving_config(row["filename"], row["alias"], row["context_tokens"],
                                            parallel_slots=row["parallel_slots"], runtime=row.get("runtime", "gpu"),
                                            model_format=row.get("format", "gguf"),
+                                           engine=row.get("engine", "llama_cpp"), repo=row.get("repo", ""),
                                            cpu_offload_gb=row.get("cpu_offload_gb", 0),
                                            hybrid_enabled=bool(row.get("hybrid_enabled", 1))))
         except Exception:
             docker_api("POST", "/containers/" + backup + "/rename?name=" + name)
             raise
         return backup
+
+    def prepare_engine_change(self, mode, engine):
+        """Stage a new managed container, leaving the old one for rollback."""
+        if not mode.startswith("hf-") or engine not in ("llama_cpp", "strata"):
+            raise ValueError("Choose an installed GGUF model and a supported engine")
+        row = next((item for item in self.installed() if item["candidate_id"] == mode[3:]), None)
+        if not row or row["format"] != "gguf":
+            raise ValueError("Engine switching requires an installed single-file GGUF")
+        if engine == "strata" and not strata_family(row["repo"], row["filename"], row["format"]):
+            raise ValueError("Strata does not list this model family as supported")
+        if row["engine"] == engine:
+            return None
+        image = (strata_image(self.hardware()) if engine == "strata" else
+                 self.runtime_image(row["format"], row["runtime"]))
+        self._ensure_image(image)
+        name = row["container"]
+        if docker_api("GET", "/containers/" + name + "/json")["State"].get("Running"):
+            raise RuntimeError("Stop the current model before replacing its engine")
+        backup = name + "-engine-rollback-" + uuid.uuid4().hex[:8]
+        docker_api("POST", "/containers/" + name + "/rename?name=" + backup)
+        try:
+            config = self.serving_config(row["filename"], row["alias"], row["context_tokens"], image=image,
+                                         parallel_slots=row["parallel_slots"], runtime=row["runtime"],
+                                         model_format=row["format"], engine=engine, repo=row["repo"],
+                                         cpu_offload_gb=row["cpu_offload_gb"],
+                                         hybrid_enabled=bool(row["hybrid_enabled"]))
+            docker_api("POST", "/containers/create?name=" + name, config)
+        except Exception:
+            docker_api("POST", "/containers/" + backup + "/rename?name=" + name)
+            raise
+        return {"name": name, "backup": backup, "candidate_id": row["candidate_id"],
+                "engine": engine, "alias": row["alias"]}
+
+    def finish_engine_change(self, change, success):
+        if not change:
+            return
+        if success:
+            with self.connect() as db:
+                db.execute("UPDATE installed_models SET engine=? WHERE candidate_id=?",
+                           (change["engine"], change["candidate_id"]))
+            try:
+                docker_api("DELETE", "/containers/" + change["backup"] + "?force=1")
+            except RuntimeError:
+                pass
+        else:
+            docker_api("DELETE", "/containers/" + change["name"] + "?force=1")
+            docker_api("POST", "/containers/" + change["backup"] + "/rename?name=" + change["name"])
 
     def finish_engine_recreation(self, mode, backup, success):
         if not backup:
@@ -5271,6 +5553,133 @@ class ModelManager:
             docker_api("DELETE", "/containers/" + name + "?force=1")
             docker_api("POST", "/containers/" + backup + "/rename?name=" + name)
 MODEL_CATALOG
+
+cat > "$INSTALL_DIR/gpu_control/engine_runtime.py" <<'ENGINE_RUNTIME'
+"""Engine compatibility, image selection, and bounded runtime metric parsing."""
+import math
+import re
+
+STRATA_VERSION = "0.2.20"
+
+
+def strata_family(repo, filename, model_format):
+    """Only offer families documented by Strata; loading still verifies the pack."""
+    if model_format != "gguf":
+        return None
+    name = (repo + " " + filename).lower().replace("_", "-")
+    if re.search(r"qwen3[.-]?6.*35b.*a3b", name):
+        return "qwen36"
+    if "qwen3.8-flash-next" in name or "qwen3-8-flash-next" in name:
+        return "qwen"
+    # The published Strata Inkling GGUF path supports these two builds.  A
+    # generic Inkling GGUF (including NVFP4) is not an interchangeable pack.
+    if (re.search(r"inkling[.-]?2[.-]?mini", name) and
+            ("gsq-rco-iq3-s" in name or "ud-q4-k-xl" in name)):
+        return "inkling-2-mini"
+    return None
+
+
+def strata_image(hardware):
+    provider = (hardware.get("gpu_provider") or "").lower()
+    gpu = (hardware.get("gpu") or "").lower()
+    if provider == "nvidia":
+        # CUDA 12 also supports newer drivers; it is the safe fallback when the
+        # host driver version is unavailable to the controller.
+        driver = str(hardware.get("driver_version") or "")
+        flavor = "cuda13" if driver and int(driver.split(".")[0]) >= 580 else "cuda12"
+    elif provider == "amd":
+        flavor = ("rocm-gfx120x" if any(x in gpu for x in ("rx 9", "r9700")) else
+                  "rocm-gfx110x" if "rx 7" in gpu else
+                  "rocm-gfx1151" if "8060s" in gpu else None)
+    elif provider == "intel" and "arc" in gpu:
+        flavor = "sycl"
+    else:
+        flavor = None
+    if not flavor:
+        raise ValueError("No documented Strata container image matches this GPU; use llama.cpp")
+    return f"ghcr.io/niko1221/strata:{STRATA_VERSION}-{flavor}"
+
+
+def parse_prometheus(raw, engine):
+    names = ({
+        "llamacpp:prompt_tokens_total": "Prompt tokens",
+        "llamacpp:tokens_predicted_total": "Generated tokens",
+        "llamacpp:prompt_tokens_seconds": "Prompt tokens/s",
+        "llamacpp:predicted_tokens_seconds": "Generation tokens/s",
+        "llamacpp:requests_processing": "Running requests",
+        "llamacpp:requests_deferred": "Queued requests",
+        "llamacpp:spec_decode_num_draft_tokens_total": "Draft tokens",
+        "llamacpp:spec_decode_num_accepted_tokens_total": "Accepted draft tokens",
+    } if engine == "llama_cpp" else {
+        "strata:live_tok_s": "Live generation tokens/s",
+        "strata:last_hit_rate": "Expert VRAM hit rate",
+        "strata:gpu_util": "Engine GPU utilization",
+        "strata:ram_used_bytes": "Engine RAM used",
+        "vllm:num_requests_running": "Running requests",
+        "vllm:kv_cache_usage_perc": "KV cache utilization",
+        "vllm:spec_decode_num_draft_tokens_total": "Draft tokens",
+        "vllm:spec_decode_num_accepted_tokens_total": "Accepted draft tokens",
+    })
+    result = {}
+    for line in raw.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) != 2 or parts[0] not in names or parts[0] in result:
+            continue
+        try:
+            value = float(parts[1])
+        except ValueError:
+            continue
+        if math.isfinite(value):
+            result[parts[0]] = {"label": names[parts[0]], "value": value}
+    return result
+ENGINE_RUNTIME
+
+cat > "$INSTALL_DIR/gpu_control/engine_metrics.js" <<'ENGINE_METRICS_JS'
+/* Poll the active engine without reloading model controls. */
+(() => {
+  const panel = document.querySelector('[data-engine-metrics]');
+  if (!panel) return;
+  const status = panel.querySelector('[data-engine-status]');
+  const values = panel.querySelector('[data-engine-values]');
+  const initial = panel.querySelector('h2').textContent.startsWith('Strata') ? 'strata' : 'llama_cpp';
+  const percent = new Set(['strata:last_hit_rate', 'strata:gpu_util', 'vllm:kv_cache_usage_perc']);
+  async function poll() {
+    if (!document.hidden) {
+      try {
+        const response = await fetch('/engine/metrics', {cache: 'no-store', credentials: 'same-origin'});
+        if (!response.ok) throw new Error('Metrics request failed');
+        const data = await response.json();
+        if (data.engine !== initial) {
+          panel.hidden = true;
+          return;
+        }
+        status.textContent = data.status;
+        values.replaceChildren();
+        Object.entries(data.metrics || {}).forEach(([name, item]) => {
+          const card = document.createElement('div');
+          card.className = 'engine-metric';
+          const label = document.createElement('span');
+          label.textContent = item.label;
+          const value = document.createElement('strong');
+          const number = Number(item.value);
+          value.textContent = Number.isFinite(number)
+            ? (percent.has(name) ? `${(number <= 1 ? number * 100 : number).toFixed(1)}%`
+              : name.endsWith('ram_used_bytes') ? `${(number / 1073741824).toFixed(2)} GiB`
+              : new Intl.NumberFormat(undefined, {maximumFractionDigits: 1}).format(number)) : '—';
+          card.append(label, value);
+          values.append(card);
+        });
+      } catch (_) {
+        status.textContent = 'Engine metrics are temporarily unavailable.';
+      }
+    }
+    setTimeout(poll, 5000);
+  }
+  poll();
+})();
+ENGINE_METRICS_JS
 
 cat > "$INSTALL_DIR/gpu_control/hybrid_memory.py" <<'HYBRID_MEMORY'
 """Conservative RAM/VRAM planning for optional mixed-memory inference."""
@@ -5386,6 +5795,7 @@ from urllib.parse import quote
 from benchmark_views import shell
 from hybrid_memory import memory_plan
 from model_catalog import BY_ID, model_display_name, preferred_alias
+from engine_runtime import strata_family, strata_image
 
 MODEL_TABS = ("system", "language", "image", "inpainting", "video", "transcription", "speech")
 MODEL_TAB_LABELS = ("System", "Language", "Image", "Inpainting", "Video", "Transcription", "Speech")
@@ -5430,6 +5840,28 @@ def installed_model_identity(item):
             f'<small class="note model-meta">API ID: {esc(item["alias"])}</small>'
             f'<small class="note model-meta">Repository: {esc(item["repo"])}</small>'
             f'{hugging_face_source(item.get("repo"))}')
+
+
+def activate_form(item, csrf, hardware=None):
+    mode = "hf-" + item["candidate_id"]
+    engine = item.get("engine") or ("vllm" if item.get("format") == "safetensors" else "llama_cpp")
+    choices = ""
+    if item.get("format", "gguf") == "gguf":
+        choices = f'<option value="llama_cpp"{" selected" if engine == "llama_cpp" else ""}>llama.cpp</option>'
+        supported = bool(strata_family(item.get("repo", ""), item.get("filename", ""), "gguf"))
+        if supported:
+            try:
+                strata_image(hardware or {})
+            except ValueError:
+                supported = False
+        if supported:
+            choices += f'<option value="strata"{" selected" if engine == "strata" else ""}>Strata</option>'
+    selector = (f'<label>Engine <select name="engine">{choices}</select></label>' if choices else
+                f'<span class="note">Engine: {esc(engine)}</span>')
+    return (f'<form class="model-primary-action" method="post" action="/switch">'
+            f'<input type="hidden" name="token" value="{esc(csrf)}">'
+            f'<input type="hidden" name="mode" value="{esc(mode)}">'
+            f'{selector}<button type="submit">Activate</button></form>')
 
 
 def uninstall_form(item, csrf, active_models=()):
@@ -5523,9 +5955,7 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
         installed_rows.append(f'<tr><td>{installed_model_identity(item)}</td>'
                               f'<td>{esc(item.get("format", "gguf").upper())} / {esc(item.get("runtime", "gpu").upper())}</td>'
                               f'<td>{esc(assistance)}</td>'
-                              f'<td><div class="model-actions"><form class="model-primary-action" method="post" action="/switch">'
-                              f'<input type="hidden" name="token" value="{esc(csrf)}">'
-                              f'<button name="mode" value="hf-{esc(item["candidate_id"])}">Activate</button></form>'
+                              f'<td><div class="model-actions">{activate_form(item, csrf, hardware)}'
                               f'{apply_form}{rename_form(item, csrf, installed, active_models)}'
                               f'{uninstall_form(item, csrf, active_models)}</div></td></tr>')
     return (f'<section class="card" id="specific-search"><h2>Search a specific Hugging Face model</h2>'
@@ -5637,8 +6067,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
     installed_rows = []
     for item in installed:
         mode = "hf-" + item["candidate_id"]
-        form = (f'<form method="post" action="/switch"><input type="hidden" name="token" value="{esc(csrf)}">'
-                f'<button name="mode" value="{esc(mode)}" type="submit">Activate</button></form>')
+        form = activate_form(item, csrf, hardware)
         configured_context = f'{item.get("context_tokens") or 32768:,} tokens'
         installed_rows.append(f'<tr><td>{installed_model_identity(item)}</td>'
                               f'<td>{esc(configured_context)}</td><td>{esc(item["installed_at"])}</td>'
@@ -7200,7 +7629,7 @@ def is_media_route(path, method):
             method == "DELETE" and route.startswith("/v1/jobs/"))
 
 
-def resolve_model_alias(raw, content_type, model_id):
+def resolve_model_alias(raw, content_type, model_id, public_id=None):
     """Replace the stable client-facing ID only when a JSON request uses it."""
     if not raw or "application/json" not in content_type.lower():
         return raw
@@ -7208,7 +7637,8 @@ def resolve_model_alias(raw, content_type, model_id):
         payload = json.loads(raw)
     except (ValueError, UnicodeDecodeError):
         return raw
-    if not isinstance(payload, dict) or payload.get("model") != STABLE_MODEL_ID:
+    if not isinstance(payload, dict) or payload.get("model") != STABLE_MODEL_ID and \
+            (not public_id or payload.get("model") != public_id):
         return raw
     if not model_id:
         raise RuntimeError("No active model ID")
@@ -7216,7 +7646,7 @@ def resolve_model_alias(raw, content_type, model_id):
     return json.dumps(payload, separators=(",", ":")).encode()
 
 
-def list_model_alias(raw, model_id):
+def list_model_alias(raw, model_id, public_id=None):
     """Advertise the stable ID beside the actual ID when that model is loaded."""
     try:
         payload = json.loads(raw)
@@ -7225,17 +7655,22 @@ def list_model_alias(raw, model_id):
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
         return raw
     actual = next((item for item in payload["data"] if isinstance(item, dict) and item.get("id") == model_id), None)
-    if not actual or any(isinstance(item, dict) and item.get("id") == STABLE_MODEL_ID for item in payload["data"]):
+    if not actual:
         return raw
-    alias = {**actual, "id": STABLE_MODEL_ID}
-    if isinstance(alias.get("aliases"), list):
-        alias["aliases"] = [STABLE_MODEL_ID]
-    payload["data"].append(alias)
+    for advertised in (public_id, STABLE_MODEL_ID):
+        if not advertised or any(isinstance(item, dict) and item.get("id") == advertised for item in payload["data"]):
+            continue
+        alias = {**actual, "id": advertised}
+        if isinstance(alias.get("aliases"), list):
+            alias["aliases"] = [advertised]
+        payload["data"].append(alias)
     if isinstance(payload.get("models"), list):
         source = next((item for item in payload["models"] if isinstance(item, dict) and
                        (item.get("name") == model_id or item.get("model") == model_id)), None)
         if source:
-            payload["models"].append({**source, "name": STABLE_MODEL_ID, "model": STABLE_MODEL_ID})
+            for advertised in (public_id, STABLE_MODEL_ID):
+                if advertised and not any(isinstance(item, dict) and item.get("name") == advertised for item in payload["models"]):
+                    payload["models"].append({**source, "name": advertised, "model": advertised})
     return json.dumps(payload, separators=(",", ":")).encode()
 
 
@@ -7579,6 +8014,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     self.reply(400, str(exc))
                     response_status = 400
                     return
+            public_id = None
             if media:
                 target = "multimodal:8003"
                 model_id = None
@@ -7594,10 +8030,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 with urllib.request.urlopen(request, timeout=10) as routing:
                     target = routing.headers.get("X-LLM-Backend", "")
                     model_id = routing.headers.get("X-LLM-Model", "")
+                    public_id = routing.headers.get("X-LLM-Public-Model", model_id)
             if not media and not BACKEND.fullmatch(target):
                 raise RuntimeError("No active model backend")
             if self.command == "POST" and not media:
-                raw = resolve_model_alias(raw, self.headers.get("Content-Type", ""), model_id)
+                raw = resolve_model_alias(raw, self.headers.get("Content-Type", ""), model_id, public_id)
             host, port = target.rsplit(":", 1)
             upstream = http.client.HTTPConnection(host, int(port), timeout=600)
             headers = {key: value for key, value in self.headers.items()
@@ -7617,7 +8054,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             collector = UsageCollector(response.getheader("Content-Type")) if admitted else None
             model_list = (self.command == "GET" and path.split("?", 1)[0] == "/v1/models" and
                           response.status == 200 and response.getheader("Content-Encoding", "identity") == "identity")
-            response_body = list_model_alias(response.read(), model_id) if model_list else None
+            response_body = list_model_alias(response.read(), model_id, public_id) if model_list else None
             self.send_response(response.status)
             for key, value in response.getheaders():
                 if key.lower() not in HOP_HEADERS and (response_body is None or key.lower() != "content-length"):
@@ -8009,6 +8446,8 @@ class ParallelTuner:
         inspect = docker_api("GET", "/containers/" + container + "/json")
         if not inspect["State"].get("Running"):
             return None
+        if inspect["Config"].get("Labels", {}).get("local-ai.engine") == "strata":
+            return None
         return {"mode": mode, "container": container, "slots": slot_count(inspect["Config"]["Cmd"]),
                 "alias": MODELS[mode][0]}
 
@@ -8359,8 +8798,12 @@ class ContextTuner:
                 continue
             try:
                 inspect = docker_api("GET", "/containers/" + container + "/json")
-                _, tokens = context_flag(inspect["Config"]["Cmd"])
-                slots = parallel_slots(inspect["Config"]["Cmd"])
+                if inspect["Config"].get("Labels", {}).get("local-ai.engine") == "strata":
+                    env = dict(item.split("=", 1) for item in inspect["Config"].get("Env", []) if "=" in item)
+                    tokens, slots = int(env["CONTEXT"]), int(env["PARALLEL"])
+                else:
+                    _, tokens = context_flag(inspect["Config"]["Cmd"])
+                    slots = parallel_slots(inspect["Config"]["Cmd"])
                 running = bool(inspect["State"].get("Running"))
             except (RuntimeError, ValueError, KeyError, IndexError):
                 result[mode] = {"tokens": None, "state": "unavailable", "running": False}
@@ -8382,6 +8825,8 @@ class ContextTuner:
         inspect = docker_api("GET", "/containers/" + container + "/json")
         if not inspect["State"].get("Running"):
             return None
+        if inspect["Config"].get("Labels", {}).get("local-ai.engine") == "strata":
+            return None  # The llama.cpp Compose tuner cannot edit Strata's environment.
         flag, tokens = context_flag(inspect["Config"]["Cmd"])
         return {"mode": mode, "container": container, "flag": flag, "tokens": tokens,
                 "slots": parallel_slots(inspect["Config"]["Cmd"]),

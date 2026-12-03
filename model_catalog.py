@@ -17,6 +17,7 @@ import urllib.request
 import uuid
 from model_artifacts import artifact_sets, SAFE_PATH
 from hybrid_memory import memory_plan
+from engine_runtime import strata_family, strata_image
 
 from benchmarks import MODELS, docker_api, docker_exec, docker_stream_text
 
@@ -171,6 +172,9 @@ class ModelManager:
                 db.execute("UPDATE installed_models SET hybrid_enabled=0 WHERE format='safetensors'")
             if "cpu_offload_gb" not in columns:
                 db.execute("ALTER TABLE installed_models ADD COLUMN cpu_offload_gb INTEGER NOT NULL DEFAULT 0")
+            if "engine" not in columns:
+                db.execute("ALTER TABLE installed_models ADD COLUMN engine TEXT NOT NULL DEFAULT 'llama_cpp'")
+                db.execute("UPDATE installed_models SET engine='vllm' WHERE format='safetensors'")
             db.execute("""CREATE TABLE IF NOT EXISTS model_preferences (
                 id INTEGER PRIMARY KEY CHECK(id=1), hybrid_enabled INTEGER NOT NULL CHECK(hybrid_enabled IN (0,1)))""")
             db.execute("INSERT OR IGNORE INTO model_preferences(id,hybrid_enabled) VALUES(1,1)")
@@ -243,6 +247,7 @@ class ModelManager:
             config = self.serving_config(row["filename"], new_alias, row["context_tokens"],
                                          image=inspect["Config"]["Image"], parallel_slots=row["parallel_slots"],
                                          runtime=row["runtime"], model_format=row["format"],
+                                         engine=row["engine"], repo=row["repo"],
                                          cpu_offload_gb=row["cpu_offload_gb"],
                                          hybrid_enabled=bool(row["hybrid_enabled"]))
             docker_api("POST", "/containers/create?name=" + name, config)
@@ -352,6 +357,9 @@ class ModelManager:
                 shutil.rmtree(staged)
             else:
                 os.remove(staged)
+            shutil.rmtree(os.path.join(self.model_dir, ".strata-data",
+                                       hashlib.sha256(row["filename"].encode()).hexdigest()[:16]),
+                          ignore_errors=True)
             return row["alias"]
         except Exception:
             if committed:
@@ -364,6 +372,7 @@ class ModelManager:
                                self.serving_config(row["filename"], row["alias"], row["context_tokens"],
                                                    image=inspect["Config"]["Image"], parallel_slots=row["parallel_slots"],
                                                    runtime=row["runtime"], model_format=row["format"],
+                                                   engine=row["engine"], repo=row["repo"],
                                                    cpu_offload_gb=row["cpu_offload_gb"],
                                                    hybrid_enabled=bool(row["hybrid_enabled"])))
                 except Exception as rollback_exc:
@@ -433,8 +442,8 @@ class ModelManager:
     def _probe_hardware(self):
         info = docker_api("GET", "/info")
         ram = info["MemTotal"]
-        gpu_name, vram_mib, gpu_uuid = None, None, None
-        query = ["nvidia-smi", "--query-gpu=name,memory.total,uuid", "--format=csv,noheader,nounits"]
+        gpu_name, vram_mib, gpu_uuid, driver_version = None, None, None, None
+        query = ["nvidia-smi", "--query-gpu=name,memory.total,uuid,driver_version", "--format=csv,noheader,nounits"]
         output = None
         for _, container in MODELS.values():
             if os.environ.get("AI_GPU_COMPATIBLE") == "0":
@@ -474,10 +483,12 @@ class ModelManager:
                         pass
         if output:
             try:
-                gpu_name, vram, gpu_uuid = [part.strip() for part in output.splitlines()[0].split(",", 2)]
+                values = [part.strip() for part in output.splitlines()[0].split(",")]
+                gpu_name, vram, gpu_uuid = values[:3]
+                driver_version = values[3] if len(values) > 3 else None
                 vram_mib = int(vram)
             except (ValueError, IndexError):
-                gpu_name, vram_mib, gpu_uuid = None, None, None
+                gpu_name, vram_mib, gpu_uuid, driver_version = None, None, None, None
         provider = "nvidia" if gpu_name else None
         render_devices = []
         drm_root = "/host_sys/class/drm"
@@ -505,7 +516,7 @@ class ModelManager:
                 cpu_model = next((line.split(":", 1)[1].strip() for line in stream if line.startswith("model name")), None)
         except OSError:
             pass
-        signature = {"gpu": gpu_name, "gpu_uuid": gpu_uuid, "gpu_provider": provider,
+        signature = {"gpu": gpu_name, "gpu_uuid": gpu_uuid, "driver_version": driver_version, "gpu_provider": provider,
                      "render_devices": render_devices, "vram_mib": vram_mib,
                      "ram_bytes": ram, "cpu_model": cpu_model, "cpu_threads": info.get("NCPU")}
         fingerprint = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:16]
@@ -515,7 +526,7 @@ class ModelManager:
             db.execute("INSERT INTO hardware_state(id,fingerprint,changed_at) VALUES(1,?,?) "
                        "ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,changed_at=excluded.changed_at",
                        (fingerprint, changed_at))
-        return {"gpu": gpu_name, "gpu_uuid": gpu_uuid, "gpu_provider": provider,
+        return {"gpu": gpu_name, "gpu_uuid": gpu_uuid, "driver_version": driver_version, "gpu_provider": provider,
                 "render_devices": render_devices, "vram_mib": vram_mib,
                 "cpu_model": cpu_model, "cpu_threads": info.get("NCPU"),
                 "ram_gib": round(ram / 2**30, 1), "fingerprint": fingerprint,
@@ -704,6 +715,8 @@ class ModelManager:
         try:
             self._job(job_id, status="running", stage="preparing engine")
             image = self.runtime_image(row.get("format", "gguf"), plan["runtime"])
+            if row.get("engine") == "strata":
+                image = strata_image(hardware)
             self._ensure_image(image)
             old = docker_api("GET", "/containers/" + name + "/json")
             was_running = bool(old["State"].get("Running"))
@@ -716,6 +729,7 @@ class ModelManager:
             config = self.serving_config(row["filename"], row["alias"], row["context_tokens"],
                                          image=image, parallel_slots=row["parallel_slots"],
                                          runtime=plan["runtime"], model_format=row.get("format", "gguf"),
+                                         engine=row.get("engine", "llama_cpp"), repo=row.get("repo", ""),
                                          hardware=hardware, cpu_offload_gb=plan["offload_gb"],
                                          hybrid_enabled=plan["hybrid_enabled"])
             docker_api("POST", "/containers/create?name=" + name, config)
@@ -852,8 +866,8 @@ class ModelManager:
                                                  hybrid_enabled=(plan or {}).get("hybrid_enabled", True))
             serving = docker_api("POST", "/containers/create?name=" + container, serving_config)["Id"]
             with self.connect() as db:
-                db.execute("INSERT INTO installed_models(candidate_id,repo,filename,revision,sha256,size,installed_at,alias,container,context_tokens,runtime,format,files_json,hybrid_enabled,cpu_offload_gb) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                           (candidate["id"], candidate["repo"], filename, metadata["revision"], metadata["sha256"], metadata["size"], now(), alias, container, context_tokens, runtime, model_format, json.dumps(files), int((plan or {}).get("hybrid_enabled", True)), (plan or {}).get("offload_gb", 0)))
+                db.execute("INSERT INTO installed_models(candidate_id,repo,filename,revision,sha256,size,installed_at,alias,container,context_tokens,runtime,format,files_json,hybrid_enabled,cpu_offload_gb,engine) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (candidate["id"], candidate["repo"], filename, metadata["revision"], metadata["sha256"], metadata["size"], now(), alias, container, context_tokens, runtime, model_format, json.dumps(files), int((plan or {}).get("hybrid_enabled", True)), (plan or {}).get("offload_gb", 0), "vllm" if model_format == "safetensors" else "llama_cpp"))
             MODELS["hf-" + candidate["id"]] = (alias, container)
             serving = None
             self._job(job_id, status="completed", stage="installed; ready to select", ended_at=now())
@@ -911,7 +925,34 @@ class ModelManager:
 
     def serving_config(self, filename, alias, context_tokens, image=None, parallel_slots=1,
                        runtime="gpu", model_format="gguf", hardware=None, cpu_offload_gb=0,
-                       hybrid_enabled=True):
+                       hybrid_enabled=True, engine="llama_cpp", repo=""):
+        if engine == "strata":
+            family = strata_family(repo, filename, model_format)
+            if not family:
+                raise ValueError("Strata has no verified family mapping for this installed model")
+            hardware = hardware or self.hardware()
+            image = image or strata_image(hardware)
+            suffix = hashlib.sha256(filename.encode()).hexdigest()[:16]
+            os.makedirs(os.path.join(self.model_dir, ".strata-data", suffix), mode=0o700, exist_ok=True)
+            data_dir = os.path.join(self.host_dir, ".strata-data", suffix)
+            model_path = "/models/" + filename
+            host = {"Binds": [self.host_dir + ":/models:ro", data_dir + ":/data"],
+                    "NetworkMode": self.network, "RestartPolicy": {"Name": "unless-stopped"},
+                    "ShmSize": 2 * 2**30,
+                    "Ulimits": [{"Name": "memlock", "Soft": -1, "Hard": -1}]}
+            if hardware.get("gpu_provider") == "nvidia":
+                host["DeviceRequests"] = [{"Driver": "nvidia", "Count": 1, "Capabilities": [["gpu"]]}]
+            else:
+                devices = list(hardware.get("render_devices") or [])
+                if hardware.get("gpu_provider") == "amd":
+                    devices.append("/dev/kfd")
+                host["Devices"] = [{"PathOnHost": path, "PathInContainer": path, "CgroupPermissions": "rwm"}
+                                   for path in devices]
+            return {"Image": image, "Env": ["API_KEY=" + self.api_key, "FAMILY=" + family,
+                    "MODEL_PATH=" + model_path, "CONTEXT=" + str(context_tokens or 4096),
+                    "PARALLEL=" + str(parallel_slots), "TUNE=skip", "VISION=off"],
+                    "Labels": {"local-ai.model-manager": "1", "local-ai.engine": "strata"},
+                    "StopTimeout": 120, "HostConfig": host}
         image = image or self.runtime_image(model_format, runtime)
         if model_format == "safetensors":
             command = ["--model", "/models/" + filename, "--served-model-name", alias,
@@ -921,7 +962,7 @@ class ModelManager:
                 command += ["--cpu-offload-gb", str(cpu_offload_gb)]
         else:
             command = ["--model", "/models/" + filename, "--alias", alias, "--host", "0.0.0.0", "--port", "8080",
-                       "--ctx-size", str(context_tokens or 4096), "--parallel", str(parallel_slots)]
+                       "--ctx-size", str(context_tokens or 4096), "--parallel", str(parallel_slots), "--metrics"]
         host = {"Binds": [self.host_dir + ":/models:ro"], "NetworkMode": self.network,
                 "RestartPolicy": {"Name": "unless-stopped"}}
         if runtime == "gpu":
@@ -957,9 +998,12 @@ class ModelManager:
         inspect = docker_api("GET", "/containers/" + name + "/json")
         if inspect["State"].get("Running"):
             return None
-        image_name = self.runtime_image(row.get("format", "gguf"), row.get("runtime", "gpu"))
+        image_name = (strata_image(self.hardware()) if row.get("engine") == "strata" else
+                      self.runtime_image(row.get("format", "gguf"), row.get("runtime", "gpu")))
         image = docker_api("GET", "/images/" + urllib.parse.quote(image_name, safe="") + "/json")["Id"]
-        if inspect["Image"] == image:
+        needs_metrics = (row.get("engine") == "llama_cpp" and
+                         "--metrics" not in (inspect.get("Config", {}).get("Cmd") or []))
+        if inspect["Image"] == image and not needs_metrics:
             return None
         backup = name + "-rollback-" + uuid.uuid4().hex[:8]
         docker_api("POST", "/containers/" + name + "/rename?name=" + backup)
@@ -968,12 +1012,60 @@ class ModelManager:
                        self.serving_config(row["filename"], row["alias"], row["context_tokens"],
                                            parallel_slots=row["parallel_slots"], runtime=row.get("runtime", "gpu"),
                                            model_format=row.get("format", "gguf"),
+                                           engine=row.get("engine", "llama_cpp"), repo=row.get("repo", ""),
                                            cpu_offload_gb=row.get("cpu_offload_gb", 0),
                                            hybrid_enabled=bool(row.get("hybrid_enabled", 1))))
         except Exception:
             docker_api("POST", "/containers/" + backup + "/rename?name=" + name)
             raise
         return backup
+
+    def prepare_engine_change(self, mode, engine):
+        """Stage a new managed container, leaving the old one for rollback."""
+        if not mode.startswith("hf-") or engine not in ("llama_cpp", "strata"):
+            raise ValueError("Choose an installed GGUF model and a supported engine")
+        row = next((item for item in self.installed() if item["candidate_id"] == mode[3:]), None)
+        if not row or row["format"] != "gguf":
+            raise ValueError("Engine switching requires an installed single-file GGUF")
+        if engine == "strata" and not strata_family(row["repo"], row["filename"], row["format"]):
+            raise ValueError("Strata does not list this model family as supported")
+        if row["engine"] == engine:
+            return None
+        image = (strata_image(self.hardware()) if engine == "strata" else
+                 self.runtime_image(row["format"], row["runtime"]))
+        self._ensure_image(image)
+        name = row["container"]
+        if docker_api("GET", "/containers/" + name + "/json")["State"].get("Running"):
+            raise RuntimeError("Stop the current model before replacing its engine")
+        backup = name + "-engine-rollback-" + uuid.uuid4().hex[:8]
+        docker_api("POST", "/containers/" + name + "/rename?name=" + backup)
+        try:
+            config = self.serving_config(row["filename"], row["alias"], row["context_tokens"], image=image,
+                                         parallel_slots=row["parallel_slots"], runtime=row["runtime"],
+                                         model_format=row["format"], engine=engine, repo=row["repo"],
+                                         cpu_offload_gb=row["cpu_offload_gb"],
+                                         hybrid_enabled=bool(row["hybrid_enabled"]))
+            docker_api("POST", "/containers/create?name=" + name, config)
+        except Exception:
+            docker_api("POST", "/containers/" + backup + "/rename?name=" + name)
+            raise
+        return {"name": name, "backup": backup, "candidate_id": row["candidate_id"],
+                "engine": engine, "alias": row["alias"]}
+
+    def finish_engine_change(self, change, success):
+        if not change:
+            return
+        if success:
+            with self.connect() as db:
+                db.execute("UPDATE installed_models SET engine=? WHERE candidate_id=?",
+                           (change["engine"], change["candidate_id"]))
+            try:
+                docker_api("DELETE", "/containers/" + change["backup"] + "?force=1")
+            except RuntimeError:
+                pass
+        else:
+            docker_api("DELETE", "/containers/" + change["name"] + "?force=1")
+            docker_api("POST", "/containers/" + change["backup"] + "/rename?name=" + change["name"])
 
     def finish_engine_recreation(self, mode, backup, success):
         if not backup:

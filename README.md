@@ -9,7 +9,7 @@ It runs on CPU-only systems and supports NVIDIA, AMD, and Intel GPUs where the s
 - **Manage models:** Search Hugging Face for language and media models, search Civitai for image/video checkpoints, review hardware-aware recommendations, and install or remove supported models. The Find models page separates System, Language, Image, Inpainting, Video, Transcription, and Speech.
 - **Run task profiles:** Choose a language model and, where installed, image, inpainting, video, transcription, and speech models. An optional CPU planner routes short chat, complex text, and supported media requests. Media work is queued; ComfyUI temporarily takes the GPU for image and video jobs, then restores the text model.
 - **Create media and process documents:** Generate images from text or reference photos, edit uploaded images with a free-form prompt or mask, parse PDFs, run OCR, transcribe audio, synthesize speech, and render short video. The Image editor offers a private mode that does not retain prompts, uploads, or results in the switcher. [Task API and limits](docs/MULTIMODAL.md)
-- **Operate and share:** See live GPU and API-key usage, set per-client limits, tune context, inspect or cancel queued work, review failed downloads, and compare benchmark runs. The Coding harnesses page includes local API setup guidance.
+- **Operate and share:** See live GPU, active engine, and API-key usage; choose llama.cpp or Strata for supported switcher-installed GGUF models; set per-client limits, tune supported contexts, inspect queued work, and compare benchmarks by engine. The Coding harnesses page includes local API setup guidance.
 
 ## Screenshots
 

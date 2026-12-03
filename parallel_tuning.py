@@ -54,6 +54,8 @@ class ParallelTuner:
         inspect = docker_api("GET", "/containers/" + container + "/json")
         if not inspect["State"].get("Running"):
             return None
+        if inspect["Config"].get("Labels", {}).get("local-ai.engine") == "strata":
+            return None
         return {"mode": mode, "container": container, "slots": slot_count(inspect["Config"]["Cmd"]),
                 "alias": MODELS[mode][0]}
 

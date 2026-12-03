@@ -9,7 +9,7 @@ services:
       LLAMA_API_KEY: ${AI_API_KEY:?set AI_API_KEY in .env}
     volumes:
       - ${AI_MODEL_CACHE:?set AI_MODEL_CACHE in .env}/gguf:/models:ro
-    command: [--model, /models/Qwen3-0.6B-Q8_0.gguf, --alias, local-planner, --host, 0.0.0.0, --port, '8080', --ctx-size, '4096', --threads, '${AI_CPU_THREADS:-4}', --parallel, '2']
+    command: [--model, /models/Qwen3-0.6B-Q8_0.gguf, --alias, local-planner, --host, 0.0.0.0, --port, '8080', --ctx-size, '4096', --threads, '${AI_CPU_THREADS:-4}', --parallel, '2', --metrics]
     networks: [ai_internal, control_internal]
   cpu-tiny:
     profiles: [cpu-tiny]
@@ -20,7 +20,7 @@ services:
       LLAMA_API_KEY: ${AI_API_KEY:?set AI_API_KEY in .env}
     volumes:
       - ${AI_MODEL_CACHE:?set AI_MODEL_CACHE in .env}/gguf:/models:ro
-    command: [--model, /models/Qwen3-0.6B-Q8_0.gguf, --alias, local-cpu-tiny, --host, 0.0.0.0, --port, '8080', --ctx-size, '${AI_CPU_TINY_CONTEXT_TOKENS:-4096}', --threads, '${AI_CPU_THREADS:-4}', --parallel, '${AI_CPU_TINY_PARALLEL_SLOTS:-1}']
+    command: [--model, /models/Qwen3-0.6B-Q8_0.gguf, --alias, local-cpu-tiny, --host, 0.0.0.0, --port, '8080', --ctx-size, '${AI_CPU_TINY_CONTEXT_TOKENS:-4096}', --threads, '${AI_CPU_THREADS:-4}', --parallel, '${AI_CPU_TINY_PARALLEL_SLOTS:-1}', --metrics]
     networks: [ai_internal]
   cpu-4b:
     profiles: [cpu-4b]
@@ -31,7 +31,7 @@ services:
       LLAMA_API_KEY: ${AI_API_KEY:?set AI_API_KEY in .env}
     volumes:
       - ${AI_MODEL_CACHE:?set AI_MODEL_CACHE in .env}/gguf:/models:ro
-    command: [--model, /models/Qwen3-4B-Q4_K_M.gguf, --alias, local-cpu-4b, --host, 0.0.0.0, --port, '8080', --ctx-size, '${AI_CPU_4B_CONTEXT_TOKENS:-8192}', --threads, '${AI_CPU_THREADS:-4}', --parallel, '${AI_CPU_4B_PARALLEL_SLOTS:-1}']
+    command: [--model, /models/Qwen3-4B-Q4_K_M.gguf, --alias, local-cpu-4b, --host, 0.0.0.0, --port, '8080', --ctx-size, '${AI_CPU_4B_CONTEXT_TOKENS:-8192}', --threads, '${AI_CPU_THREADS:-4}', --parallel, '${AI_CPU_4B_PARALLEL_SLOTS:-1}', --metrics]
     networks: [ai_internal]
   llm:
     profiles: [coder]
@@ -154,6 +154,7 @@ services:
       - draft-mtp
       - --spec-draft-n-max
       - '4'
+      - --metrics
     networks: [ai_internal]
   flint-iq4:
     profiles: [flint]
@@ -190,6 +191,7 @@ services:
       - 'on'
       - --parallel
       - "${AI_FLINT_IQ4_PARALLEL_SLOTS:-1}"
+      - --metrics
     networks: [ai_internal]
   flint-q3:
     profiles: [flint]
@@ -226,6 +228,7 @@ services:
       - 'on'
       - --parallel
       - "${AI_FLINT_Q3_PARALLEL_SLOTS:-1}"
+      - --metrics
     networks: [ai_internal]
   deepseek-v4-distill:
     profiles: [deepseek]
@@ -262,6 +265,7 @@ services:
       - 'on'
       - --parallel
       - "${AI_DEEPSEEK_PARALLEL_SLOTS:-1}"
+      - --metrics
     networks: [ai_internal]
   qwen38-ablit:
     profiles: [qwen38]
@@ -302,6 +306,7 @@ services:
       - q8_0
       - --parallel
       - "${AI_QWEN38_PARALLEL_SLOTS:-1}"
+      - --metrics
     networks: [ai_internal]
   gemma4-ablit:
     profiles: [gemma4]
@@ -342,6 +347,7 @@ services:
       - q8_0
       - --parallel
       - "${AI_GEMMA4_PARALLEL_SLOTS:-1}"
+      - --metrics
     networks: [ai_internal]
   vision:
     profiles: [vision]
@@ -519,6 +525,8 @@ services:
       - ./gpu_control/benchmark_views.py:/app/benchmark_views.py:ro
       - ./gpu_control/harness_views.py:/app/harness_views.py:ro
       - ./gpu_control/model_catalog.py:/app/model_catalog.py:ro
+      - ./gpu_control/engine_runtime.py:/app/engine_runtime.py:ro
+      - ./gpu_control/engine_metrics.js:/app/engine_metrics.js:ro
       - ./gpu_control/hybrid_memory.py:/app/hybrid_memory.py:ro
       - ./gpu_control/model_artifacts.py:/app/model_artifacts.py:ro
       - ./gpu_control/model_views.py:/app/model_views.py:ro
@@ -544,7 +552,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     command: [python, /app/server.py]
     read_only: true
-    networks: [control_internal]
+    networks: [control_internal, ai_internal]
   nginx:
     logging:
       driver: json-file

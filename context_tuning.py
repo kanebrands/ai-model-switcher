@@ -95,8 +95,12 @@ class ContextTuner:
                 continue
             try:
                 inspect = docker_api("GET", "/containers/" + container + "/json")
-                _, tokens = context_flag(inspect["Config"]["Cmd"])
-                slots = parallel_slots(inspect["Config"]["Cmd"])
+                if inspect["Config"].get("Labels", {}).get("local-ai.engine") == "strata":
+                    env = dict(item.split("=", 1) for item in inspect["Config"].get("Env", []) if "=" in item)
+                    tokens, slots = int(env["CONTEXT"]), int(env["PARALLEL"])
+                else:
+                    _, tokens = context_flag(inspect["Config"]["Cmd"])
+                    slots = parallel_slots(inspect["Config"]["Cmd"])
                 running = bool(inspect["State"].get("Running"))
             except (RuntimeError, ValueError, KeyError, IndexError):
                 result[mode] = {"tokens": None, "state": "unavailable", "running": False}
@@ -118,6 +122,8 @@ class ContextTuner:
         inspect = docker_api("GET", "/containers/" + container + "/json")
         if not inspect["State"].get("Running"):
             return None
+        if inspect["Config"].get("Labels", {}).get("local-ai.engine") == "strata":
+            return None  # The llama.cpp Compose tuner cannot edit Strata's environment.
         flag, tokens = context_flag(inspect["Config"]["Cmd"])
         return {"mode": mode, "container": container, "flag": flag, "tokens": tokens,
                 "slots": parallel_slots(inspect["Config"]["Cmd"]),

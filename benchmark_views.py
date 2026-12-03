@@ -5,11 +5,16 @@ import json
 import statistics
 import urllib.parse
 
-from benchmarks import MODELS, SUITE_VERSION
+from benchmarks import MODELS, SUITE_VERSION, run_engine
 
 
 def esc(value):
     return html.escape(str(value if value is not None else "—"), quote=True)
+
+
+def engine_label(run):
+    return {"llama_cpp": "llama.cpp", "strata": "Strata", "vllm": "vLLM",
+            "comfyui": "ComfyUI"}.get(run_engine(run), "Unknown")
 
 
 STYLE = """*{box-sizing:border-box}html{color-scheme:dark}body{font:16px/1.55 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;margin:0;background:#0c1418;color:#edf2ef}body:before{content:"";position:fixed;inset:0;z-index:-1;background:radial-gradient(circle at 5% 0%,#1b3034 0,transparent 34%),radial-gradient(circle at 95% 60%,#18272a 0,transparent 36%)}main{width:min(100% - 2.5rem,90rem);margin:0 auto;padding:1.35rem 0 3rem}body.wide main{width:calc(100% - 2rem)}h1,h2,h3{line-height:1.12;letter-spacing:-.035em}h1{font-size:clamp(2rem,4vw,3.7rem);margin:.7rem 0}h2{font-size:clamp(1.35rem,2vw,1.85rem);margin:2rem 0 .8rem}h3{font-size:1.12rem}p{margin:.65rem 0 1rem}a{color:#f1bf81;text-decoration-color:#a47c4f;text-underline-offset:.2em}a:hover{color:#ffe0ad}a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid #f5c786;outline-offset:3px}nav{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;margin-bottom:1.1rem;color:#748c91;font-size:.91rem}nav a{display:inline-block;padding:.5rem .8rem;border-radius:99px;color:#d6e2df;text-decoration:none}nav a:first-child{font-weight:750;color:#f7c586;letter-spacing:.02em;margin-right:auto}nav a:hover{background:#26383a}button,select,input{font:inherit}button{cursor:pointer;background:#e9b977;border:1px solid #f5ce96;color:#172126;border-radius:.55rem;padding:.62rem .9rem;font-weight:700;min-height:2.65rem}button:hover{background:#ffce8b}button:disabled{opacity:.45;cursor:not-allowed}select,input[type=number],input[type=date],input[type=text]{color:#eff5f2;background:#101d21;border:1px solid #466066;border-radius:.5rem;padding:.62rem .75rem;min-height:2.65rem;max-width:100%}label{margin-right:.55rem;font-weight:600}form{margin:.6rem 0}table{border-collapse:separate;border-spacing:0;width:100%;margin:1rem 0;background:#152327;border:1px solid #365056;border-radius:.6rem}th,td{border-bottom:1px solid #31464b;padding:.7rem;text-align:left;vertical-align:top}tr:last-child td{border-bottom:0}th{background:#203236;color:#d9e8e4;font-size:.86em;letter-spacing:.015em}tbody tr:hover{background:#203136}.group th{background:#344649}th a{color:#f6c98d;white-space:normal}.card{background:#17262a;border:1px solid #344b50;padding:clamp(1rem,2vw,1.5rem);border-radius:.9rem;margin:1rem 0;box-shadow:0 10px 40px #0002}.note{color:#b6c6c4}.scroll{overflow-x:auto}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#101b1f;border:1px solid #35494d;border-radius:.65rem;padding:1rem}.hero{position:relative;isolation:isolate;min-height:15rem;display:flex;align-items:center;overflow:hidden;border:1px solid #435653;border-radius:1rem;background:#142328 url('/assets/gpu-workstation.webp') center right/cover no-repeat;padding:clamp(1.4rem,3.5vw,3rem);box-shadow:0 20px 60px #0004}.hero:before{content:"";position:absolute;z-index:-1;inset:0;background:linear-gradient(90deg,#0e1b1f 0%,#102025ed 35%,#10202588 68%,#10202533 100%)}.hero-copy{max-width:42rem}.eyebrow{text-transform:uppercase;font-size:.73rem;letter-spacing:.18em;color:#e8ba78;font-weight:800}.hero p{color:#cbd9d5;max-width:38rem;font-size:1.03rem}.hero h1{color:#fff7e9;text-wrap:balance}.results-table{table-layout:fixed;font-size:clamp(.68rem,.85vw,.9rem)}.results-table th,.results-table td{padding:.4rem .3rem;overflow-wrap:anywhere;word-break:normal}.results-table td form{margin:.2rem 0 0}.results-table td button{padding:.2rem .35rem;font-size:inherit;min-height:1.8rem}.results-table-wrapper{width:100%;overflow-x:visible}@media(max-width:740px){main,body.wide main{width:calc(100% - 1.25rem)}nav a:first-child{width:100%}.hero{min-height:13rem;padding:1.3rem;background-position:62% center}.hero:before{background:linear-gradient(90deg,#0e1b1ff7 0%,#102025e8 60%,#10202588 100%)}.scroll,.results-table-wrapper{overflow-x:auto}.results-table{table-layout:auto;min-width:72rem}table:not(.results-table){display:block;overflow-x:auto}button{max-width:100%}}@media(prefers-reduced-motion:no-preference){button,a{transition:background-color .15s,color .15s}}"""
@@ -94,7 +99,7 @@ def summary(run):
         "code": f"{code.get('functional_passes') if code.get('functional_passes') is not None else code.get('syntax_and_function_passes')}/{code.get('total')}" if code else None,
         "image": f"{image.get('seconds')} s" if image.get("status") == "completed" else "NA" if image.get("status") == "not_applicable" else image.get("status"),
         "gpu": (system.get("gpu") or {}).get("name"),
-        "context": (system.get("serving_config") or {}).get("--ctx-size") or (system.get("serving_config") or {}).get("--max-model-len"),
+        "context": (system.get("serving_config") or {}).get("--ctx-size") or (system.get("serving_config") or {}).get("--max-model-len") or (system.get("serving_config") or {}).get("CONTEXT"),
     }
 
 
@@ -113,6 +118,8 @@ TEXT_ASCENDING = {"model_id", "status", "gpu", "id"}
 
 def sort_value(run, metric, column):
     value = run.get(column) if column in ("started_at", "model_id", "status", "id") else metric.get(column)
+    if column == "model_id":
+        value = str(value) + " " + run_engine(run)
     if column == "code" and value:
         value = value.split("/", 1)[0]
     if column == "image" and isinstance(value, str) and value.endswith(" s"):
@@ -150,9 +157,9 @@ def average_summary(runs):
 def combined_runs(runs):
     by_model = {}
     for run in runs:
-        by_model.setdefault(run["model_id"], []).append(run)
+        by_model.setdefault((run["model_id"], run_engine(run)), []).append(run)
     combined = []
-    for model_id, model_runs in by_model.items():
+    for (model_id, engine), model_runs in by_model.items():
         latest = max(model_runs, key=lambda run: run["started_at"])
         statuses = {run["status"] for run in model_runs}
         combined.append(({**latest, "status": next(iter(statuses)) if len(statuses) == 1 else "Mixed",
@@ -211,14 +218,17 @@ def index(runs, csrf, message="", active_mode=None, sort="tokens_per_second", di
             label = "Mixed or no context" if context is None else f"Context: {int(context):,} tokens"
             rows.append(f'<tr class="group"><th colspan="{len(COLUMNS)}" scope="rowgroup">{esc(label)}</th></tr>')
         for run, metric in items:
+            engine = run_engine(run)
             values = [run["started_at"], run["model_id"], run["status"], metric["gpu"], metric["context"],
                       metric["inbound_f1"], metric["outbound_f1"], metric["spam_fpr"], metric["p95"],
                       metric["mail_rate"], metric["tokens_per_second"], metric["code"], metric["image"]]
-            cells = "".join(f"<td>{esc(value)}</td>" for value in values)
-            model_query = urllib.parse.urlencode({"model_id": run["model_id"]})
+            cells = "".join(f"<td>{esc(value)}<br><small class=\"note\">{esc(engine_label(run))}</small></td>" if i == 1 else
+                            f"<td>{esc(value)}</td>" for i, value in enumerate(values))
+            model_query = urllib.parse.urlencode({"model_id": run["model_id"], "engine": engine})
             disabled = " disabled" if run["active"] else ""
             delete = (f'<form method="post" action="/benchmarks/delete"><input type="hidden" name="token" value="{esc(csrf)}">'
-                      f'<input type="hidden" name="model_id" value="{esc(run["model_id"])}"><button type="submit"{disabled}>Delete all</button></form>')
+                      f'<input type="hidden" name="model_id" value="{esc(run["model_id"])}">'
+                      f'<input type="hidden" name="engine" value="{esc(engine)}"><button type="submit"{disabled}>Delete all</button></form>')
             rows.append(f'<tr>{cells}<td>{run["count"]} · <a href="/benchmarks/model?{esc(model_query)}">Details</a>{delete}</td></tr>')
     header = "".join(headers)
     widths = (10, 15, 6, 8, 6, 6, 6, 6, 6, 7, 6, 5, 5, 8)
@@ -257,7 +267,8 @@ def model_detail(model_id, runs, csrf):
                   f'<input type="hidden" name="run_id" value="{esc(run["id"])}"><button type="submit"{disabled}>Delete run</button></form>')
         rows.append(f'<tr>{cells}<td><a href="/benchmarks/{esc(run["id"])}">Run details</a>{delete}</td></tr>')
     aggregate_rows = "".join(f'<tr><th>{esc(key.replace("_", " ").title())}</th><td>{esc(value)}</td></tr>' for key, value in aggregate.items())
-    body = (f'<p><strong>Model:</strong> {esc(model_id)} · <strong>Runs:</strong> {len(runs)} · '
+    engines = {engine_label(run) for run in runs}
+    body = (f'<p><strong>Model:</strong> {esc(model_id)} · <strong>Engine:</strong> {esc(next(iter(engines)) if len(engines) == 1 else "Mixed")} · <strong>Runs:</strong> {len(runs)} · '
             f'<strong>Latest start:</strong> {esc(max(run["started_at"] for run in runs))} UTC</p>'
             f'<div class="card"><h2>Averages</h2><table>{aggregate_rows}</table></div>'
             '<div class="results-table-wrapper"><table class="results-table"><thead><tr>'
@@ -271,7 +282,7 @@ def detail(run):
     system = json.loads(run["system_json"] or "{}")
     result = json.loads(run["results_json"] or "{}")
     state = f'<p><strong>Status:</strong> {esc(run["status"])} · <strong>Stage:</strong> {esc(run["stage"])} · <strong>Started:</strong> {esc(run["started_at"])} UTC · <strong>Ended:</strong> {esc(run["ended_at"])} UTC</p>'
-    state += f'<p><strong>Selected model:</strong> {esc(run["model_id"])} · <strong>Run ID:</strong> {esc(run["id"])}</p>'
+    state += f'<p><strong>Selected model:</strong> {esc(run["model_id"])} · <strong>Engine:</strong> {esc(engine_label(run))} · <strong>Run ID:</strong> {esc(run["id"])}</p>'
     if run.get("error"):
         state += f'<p><strong>Error:</strong> {esc(run["error"])}</p>'
     if run["status"] in ("queued", "running"):
@@ -283,7 +294,7 @@ def detail(run):
         "CPU threads": system.get("cpu_threads"), "RAM visible to Docker GiB": system.get("ram_gib"),
         "GPU": (system.get("gpu") or {}).get("name"), "GPU VRAM MiB": (system.get("gpu") or {}).get("vram_mib"),
         "NVIDIA driver": (system.get("gpu") or {}).get("driver"), "PCI bus": (system.get("gpu") or {}).get("pci_bus_id"),
-        "Docker": system.get("docker_version"), "Container image": system.get("container_image"),
+        "Docker": system.get("docker_version"), "Engine": engine_label(run), "Container image": system.get("container_image"),
         "Image ID": system.get("container_image_id"), "Suite": system.get("suite_version"),
     }
     hardware.update({f"Serve {key}": value for key, value in (system.get("serving_config") or {}).items()})
