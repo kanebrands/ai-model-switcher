@@ -29,7 +29,7 @@ from engine_runtime import parse_prometheus, strata_image
 from media_catalog import MediaManager, MEDIA_BY_ID
 from catalog_discovery import CatalogDiscovery
 from civitai_catalog import CivitaiCatalog
-from engine_updates import EngineUpdates
+from engine_updates import EngineUpdates, StrataUpdates
 from context_tuning import ContextTuner, context_presets
 from webui_updates import WebUIUpdates
 from sharing import SharingManager, FIELDS
@@ -352,7 +352,7 @@ def switch(target, internal=False, engine=None):
         raise ValueError("This workload was not selected at installation")
     if not SELECTED_MODES and workload_state(workloads[target]) == "not created":
         raise ValueError("This workload is not installed")
-    if ENGINE_UPDATES.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or MODEL_MANAGER.busy:
+    if ENGINE_UPDATES.busy or STRATA_UPDATES.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or MODEL_MANAGER.busy:
         raise RuntimeError("Wait for the model operation or context change to finish before switching models")
     with LOCK:
         if MEDIA_LEASE and not internal:
@@ -372,7 +372,7 @@ def switch(target, internal=False, engine=None):
                 from engine_runtime import strata_family
                 if engine == "strata" and not strata_family(row["repo"], row["filename"], row["format"]):
                     raise ValueError("Strata does not list this model family as supported")
-                image = (strata_image(MODEL_MANAGER.hardware()) if engine == "strata" else
+                image = (MODEL_MANAGER.selected_strata_image(MODEL_MANAGER.hardware()) if engine == "strata" else
                          MODEL_MANAGER.runtime_image(row["format"], row["runtime"]))
                 MODEL_MANAGER._ensure_image(image)
         change_needed = bool(change_requested and row["engine"] != engine)
@@ -444,6 +444,7 @@ MEDIA_MANAGER = MediaManager(BENCHMARKS.path)
 CIVITAI = CivitaiCatalog(BENCHMARKS.path, os.environ["MEDIA_MODEL_DIR"], "/app/data/civitai-token")
 DISCOVERY = CatalogDiscovery(BENCHMARKS.path, MODEL_MANAGER)
 ENGINE_UPDATES = EngineUpdates(BENCHMARKS.path, os.environ["BENCHMARK_API_KEY"])
+STRATA_UPDATES = StrataUpdates(BENCHMARKS.path, MODEL_MANAGER)
 CONTEXT_TUNER = ContextTuner(BENCHMARKS.path, MODEL_MANAGER, os.environ["BENCHMARK_API_KEY"])
 WEBUI_UPDATES = WebUIUpdates(BENCHMARKS.path)
 SHARING = SharingManager(BENCHMARKS.path)
@@ -1123,13 +1124,14 @@ class Handler(BaseHTTPRequestHandler):
                     catalog = DISCOVERY.latest()
                     search = DISCOVERY.latest_search()
                     engine = ENGINE_UPDATES.status()
+                    strata = STRATA_UPDATES.status()
                     job_names = {item["candidate_id"]: model_display_name(item) for item in MODEL_MANAGER.installed()}
                     job_names.update({item["id"]: item.get("name") or model_display_name(item)
                                       for item in catalog["items"] + search["items"]})
                     job_names.update({item["id"]: item["name"] for item in BY_ID.values()})
                     active = (any(job["status"] in ("queued", "running") for job in jobs + media) or
                               catalog["status"] == "running" or search["status"] == "running" or
-                              engine["checking"] or engine["busy"])
+                              engine["checking"] or engine["busy"] or strata["checking"] or strata["busy"])
                     lines = [f'Text {job_names.get(job["candidate_id"], "Hugging Face model")}: {job["status"]} · {job["stage"]}'
                              for job in jobs if job["status"] in ("queued", "running")][:5]
                     lines += [f'Media {job["candidate_id"]}: {job["status"]} · {job["stage"]}'
@@ -1140,6 +1142,8 @@ class Handler(BaseHTTPRequestHandler):
                         lines.append("Hugging Face search running")
                     if engine["checking"] or engine["busy"]:
                         lines.append("Engine check or update running")
+                    if strata["checking"] or strata["busy"]:
+                        lines.append("Strata check or update running")
                     if not lines:
                         latest = jobs[0] if jobs else media[0] if media else None
                         lines = [f'{job_names.get(latest["candidate_id"], latest["candidate_id"])}: {latest["status"]} · {latest["stage"]}' if latest else "Operation finished"]
@@ -1239,6 +1243,18 @@ class Handler(BaseHTTPRequestHandler):
                 if hardware.get("vram_mib"):
                     DISCOVERY.maybe_refresh(hardware)
                     ENGINE_UPDATES.check_async()
+                STRATA_UPDATES.check_async()
+                try:
+                    images = docker("GET", "/images/json")
+                    engine_images = {ref for image in images for ref in
+                                     (image.get("RepoTags") or []) + (image.get("RepoDigests") or [])}
+                    try:
+                        if MODEL_MANAGER.selected_strata_image(hardware) in engine_images:
+                            engine_images.add("strata-selected")
+                    except ValueError:
+                        pass
+                except RuntimeError:
+                    engine_images = set()
                 hardware, suggestions = MODEL_MANAGER.recommendations(prefer_ablit, hardware)
                 media_suggestions = MEDIA_MANAGER.recommendations(hardware, prefer_ablit)
                 installed = MODEL_MANAGER.installed()
@@ -1257,7 +1273,8 @@ class Handler(BaseHTTPRequestHandler):
                                                   civitai_jobs=CIVITAI.jobs(), civitai_token_set=CIVITAI.token_set(),
                                                   media_search={role: MEDIA_MANAGER.latest_search(role) for role in ("image", "inpainting", "video")},
                                                   media_owned=MEDIA_MANAGER.owned(),
-                                                  audio_search=AUDIO_SEARCH, audio_jobs=audio_install_jobs()))
+                                                  audio_search=AUDIO_SEARCH, audio_jobs=audio_install_jobs(),
+                                                  strata=STRATA_UPDATES.status(), engine_images=engine_images))
             except Exception as exc:
                 self.send_error(503, f"Recommendations unavailable: {type(exc).__name__}")
             return
@@ -1350,7 +1367,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/route":
             try:
-                if ENGINE_SWITCHING:
+                if ENGINE_SWITCHING or (STRATA_UPDATES.busy and active_engine() == "strata"):
                     self.send_error(503, "Model engine is changing")
                     return
                 mode = active_mode()
@@ -1651,7 +1668,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in ("/switch", "/benchmark", "/context/tune", "/benchmarks/delete", "/profiles/apply", "/profiles/cancel", "/models/install", "/models/uninstall", "/models/rename",
                              "/models/media/install", "/models/media/search", "/models/media/uninstall", "/models/audio/search", "/models/audio/install", "/models/audio/uninstall", "/models/refresh", "/models/search", "/models/hardware/rescan", "/models/discovered/install", "/models/hybrid", "/models/hybrid/apply",
                              "/models/civitai/search", "/models/civitai/install", "/models/civitai/token", "/models/civitai/uninstall",
-                             "/models/engine/check", "/models/engine/update", "/webui/update", "/webui/update/dismiss",
+                             "/models/engine/check", "/models/engine/update", "/models/strata/check", "/models/strata/update", "/webui/update", "/webui/update/dismiss",
                              "/sharing/save", "/sharing/reset", "/sharing/client", "/sharing/revoke",
                              "/sharing/parallel"):
             self.send_error(404)
@@ -2049,7 +2066,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return
-        if self.path in ("/models/refresh", "/models/search", "/models/hardware/rescan", "/models/engine/check", "/models/engine/update", "/models/discovered/install"):
+        if self.path in ("/models/refresh", "/models/search", "/models/hardware/rescan", "/models/engine/check", "/models/engine/update", "/models/strata/check", "/models/strata/update", "/models/discovered/install"):
             try:
                 if self.path == "/models/refresh":
                     DISCOVERY.start_refresh(fields.get("search", [""])[0])
@@ -2065,9 +2082,15 @@ class Handler(BaseHTTPRequestHandler):
                 elif self.path == "/models/engine/check":
                     ENGINE_UPDATES.check_async(force=True)
                 elif self.path == "/models/engine/update":
-                    if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy:
+                    if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or STRATA_UPDATES.busy:
                         raise RuntimeError("Finish the active benchmark, download or context test first")
                     ENGINE_UPDATES.start_update()
+                elif self.path == "/models/strata/check":
+                    STRATA_UPDATES.check_async(force=True)
+                elif self.path == "/models/strata/update":
+                    if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or ENGINE_UPDATES.busy:
+                        raise RuntimeError("Finish the active benchmark, download or context test first")
+                    STRATA_UPDATES.start_update()
                 else:
                     selected = fields.get("candidate", [])
                     if len(selected) != 1:

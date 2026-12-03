@@ -12,6 +12,7 @@ import urllib.request
 import uuid
 
 from benchmarks import MODELS, docker_api, docker_stream_text
+from engine_runtime import strata_image
 
 
 IMAGE = "ghcr.io/ggml-org/llama.cpp:server-cuda13"
@@ -245,6 +246,231 @@ class EngineUpdates:
             self._job(job_id, status="completed", stage="engine updated; managed models update when next selected",
                       ended_at=utc_now())
         except Exception as exc:
+            self._job(job_id, status="failed", stage="failed", ended_at=utc_now(),
+                      error=f"{type(exc).__name__}: {str(exc)[:500]}")
+        finally:
+            with self.lock:
+                self.busy = False
+                self.check["checked_at"] = None
+            self.check_async(force=True)
+
+
+class StrataUpdates:
+    """Pull a GPU-matched Strata image and roll back a live model on failure."""
+
+    def __init__(self, db_path, manager):
+        self.db_path = db_path
+        self.manager = manager
+        self.lock = threading.Lock()
+        self.checking = False
+        self.busy = False
+        self.check = {"checked_at": None, "update_available": None, "current_image": None,
+                      "latest_image": None, "error": None, "flavor": None}
+        with self.connect() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS strata_update_jobs (
+                id TEXT PRIMARY KEY, started_at TEXT NOT NULL, ended_at TEXT, status TEXT NOT NULL,
+                stage TEXT NOT NULL, old_image TEXT, new_image TEXT, error TEXT,
+                model_name TEXT, backup_name TEXT, flavor TEXT,
+                was_running INTEGER NOT NULL DEFAULT 0)""")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(strata_update_jobs)")}
+            for name, definition in (("model_name", "TEXT"), ("backup_name", "TEXT"),
+                                     ("flavor", "TEXT"), ("was_running", "INTEGER NOT NULL DEFAULT 0")):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE strata_update_jobs ADD COLUMN {name} {definition}")
+        self._recover_interrupted()
+
+    def _recover_interrupted(self):
+        with self.connect() as db:
+            jobs = [dict(row) for row in db.execute("SELECT * FROM strata_update_jobs WHERE status='running'")]
+        for job in jobs:
+            stage = "controller restarted"
+            error = None
+            name, backup = job.get("model_name"), job.get("backup_name")
+            if name and backup:
+                try:
+                    docker_api("GET", "/containers/" + backup + "/json")
+                except RuntimeError:
+                    pass  # The old container was never renamed, or the update committed.
+                else:
+                    try:
+                        try:
+                            docker_api("DELETE", "/containers/" + name + "?force=1")
+                        except RuntimeError:
+                            pass
+                        docker_api("POST", "/containers/" + backup + "/rename?name=" + name)
+                        if job["was_running"]:
+                            docker_api("POST", "/containers/" + name + "/start")
+                        if job.get("flavor") and job.get("old_image"):
+                            self.manager.restore_strata_image(job["flavor"], job["old_image"])
+                        stage = "controller restarted; previous Strata container restored"
+                    except Exception as exc:
+                        error = f"Recovery failed: {type(exc).__name__}: {str(exc)[:300]}"
+            self._job(job["id"], status="interrupted", ended_at=utc_now(), stage=stage, error=error)
+
+    def connect(self):
+        db = sqlite3.connect(self.db_path, timeout=20)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def _job(self, job_id, **values):
+        with self.connect() as db:
+            db.execute("UPDATE strata_update_jobs SET " + ", ".join(key + "=?" for key in values) + " WHERE id=?",
+                       (*values.values(), job_id))
+
+    def status(self):
+        with self.lock:
+            result = {**self.check, "checking": self.checking, "busy": self.busy}
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM strata_update_jobs ORDER BY started_at DESC LIMIT 1").fetchone()
+        result["job"] = dict(row) if row else None
+        result["installed_models"] = sum(item.get("engine") == "strata" for item in self.manager.installed())
+        return result
+
+    @staticmethod
+    def registry_digest(tag):
+        token_url = "https://ghcr.io/token?" + urllib.parse.urlencode(
+            {"scope": "repository:niko1221/strata:pull", "service": "ghcr.io"})
+        with urllib.request.urlopen(token_url, timeout=20) as response:
+            token = json.load(response)["token"]
+        request = urllib.request.Request("https://ghcr.io/v2/niko1221/strata/manifests/" + tag,
+            headers={"Authorization": "Bearer " + token,
+                     "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json",
+                     "User-Agent": "local-ai-model-switcher/2"})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            digest = response.headers.get("Docker-Content-Digest")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest or ""):
+            raise ValueError("GHCR did not provide a Strata image digest")
+        return digest
+
+    def check_async(self, force=False):
+        with self.lock:
+            if self.checking or self.busy:
+                return False
+            checked = self.check.get("checked_at")
+            if not force and checked:
+                try:
+                    if dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(checked) < CHECK_INTERVAL:
+                        return False
+                except ValueError:
+                    pass
+            self.checking = True
+        threading.Thread(target=self._check, daemon=True).start()
+        return True
+
+    def _check(self):
+        try:
+            hardware = self.manager.hardware()
+            baseline = strata_image(hardware)
+            current = self.manager.selected_strata_image(hardware)
+            flavor = baseline.rsplit(":", 1)[1].split("-", 1)[1]
+            current_digest = (current.split("@", 1)[1] if "@" in current else
+                              self.registry_digest(current.rsplit(":", 1)[1]))
+            latest_digest = self.registry_digest("latest-" + flavor)
+            result = {"checked_at": utc_now(), "update_available": current_digest != latest_digest,
+                      "current_image": current, "latest_image": "ghcr.io/niko1221/strata@" + latest_digest,
+                      "error": None, "flavor": flavor}
+        except Exception as exc:
+            result = {"checked_at": utc_now(), "update_available": None, "current_image": None,
+                      "latest_image": None, "error": f"{type(exc).__name__}: {str(exc)[:180]}", "flavor": None}
+        with self.lock:
+            self.check = result
+            self.checking = False
+
+    def start_update(self):
+        with self.lock:
+            if self.busy or self.checking:
+                raise RuntimeError("Strata check or update already running")
+            if not self.check.get("update_available"):
+                raise ValueError("No Strata update is detected; check again first")
+            hardware = self.manager.hardware()
+            old = self.manager.selected_strata_image(hardware)
+            if old != self.check["current_image"]:
+                raise ValueError("Selected Strata image changed; check again")
+            new = self.check["latest_image"]
+            job_id = str(uuid.uuid4())
+            with self.connect() as db:
+                db.execute("INSERT INTO strata_update_jobs(id,started_at,status,stage,old_image,new_image,flavor) "
+                           "VALUES(?,?,?,?,?,?,?)", (job_id, utc_now(), "running", "queued", old, new,
+                                                        self.check["flavor"]))
+            self.busy = True
+        threading.Thread(target=self._update, args=(job_id, hardware, old, new), daemon=True).start()
+        return job_id
+
+    def _wait_ready(self, name):
+        for _ in range(120):
+            state = docker_api("GET", "/containers/" + name + "/json")["State"]
+            if state.get("Status") in ("exited", "dead"):
+                raise RuntimeError("Updated Strata container exited while loading")
+            try:
+                request = urllib.request.Request("http://" + name + ":8080/v1/models",
+                    headers={"Authorization": "Bearer " + self.manager.api_key})
+                with urllib.request.urlopen(request, timeout=4) as response:
+                    payload = json.load(response)
+                if any(item.get("id") for item in payload.get("data", []) if isinstance(item, dict)):
+                    return
+            except (OSError, ValueError, KeyError):
+                pass
+            time.sleep(3)
+        raise TimeoutError("Updated Strata model did not become ready within six minutes")
+
+    def _update(self, job_id, hardware, old, new):
+        name = backup = None
+        was_running = False
+        staged = False
+        try:
+            self._job(job_id, stage="downloading Strata image")
+            self.manager._ensure_image(new)
+            for item in self.manager.installed():
+                if item.get("engine") != "strata":
+                    continue
+                state = docker_api("GET", "/containers/" + item["container"] + "/json")["State"]
+                if state.get("Running"):
+                    name, was_running = item["container"], True
+                    backup = name + "-strata-update-" + job_id[:8]
+                    self._job(job_id, model_name=name, backup_name=backup, was_running=1)
+                    self._job(job_id, stage="stopping active Strata model")
+                    docker_api("POST", "/containers/" + name + "/stop?t=120")
+                    docker_api("POST", "/containers/" + name + "/rename?name=" + backup)
+                    staged = True
+                    self._job(job_id, stage="starting new Strata image")
+                    docker_api("POST", "/containers/create?name=" + name,
+                               self.manager.serving_config(item["filename"], item["alias"], item["context_tokens"],
+                                   image=new, parallel_slots=item["parallel_slots"], runtime=item["runtime"], hardware=hardware,
+                                   model_format=item["format"], engine="strata", repo=item["repo"],
+                                   hybrid_enabled=bool(item["hybrid_enabled"])))
+                    docker_api("POST", "/containers/" + name + "/start")
+                    self._job(job_id, stage="checking updated model readiness")
+                    self._wait_ready(name)
+                    break
+            self.manager.save_strata_image(hardware, new)
+            if staged:
+                try:
+                    docker_api("DELETE", "/containers/" + backup + "?force=1")
+                except RuntimeError:
+                    pass
+            stage = ("Strata updated; stopped models update when next activated" if staged or
+                     any(item.get("engine") == "strata" for item in self.manager.installed()) else
+                     "Strata image downloaded; load-test when a compatible model is activated")
+            self._job(job_id, status="completed", stage=stage,
+                      ended_at=utc_now())
+        except Exception as exc:
+            if staged:
+                self._job(job_id, stage="restoring previous Strata container")
+                try:
+                    if name:
+                        docker_api("DELETE", "/containers/" + name + "?force=1")
+                    docker_api("POST", "/containers/" + backup + "/rename?name=" + name)
+                    if was_running:
+                        docker_api("POST", "/containers/" + name + "/start")
+                    flavor = strata_image(hardware).rsplit(":", 1)[1].split("-", 1)[1]
+                    self.manager.restore_strata_image(flavor, old)
+                except Exception as rollback_exc:
+                    exc = RuntimeError(f"{exc}; rollback also failed: {rollback_exc}")
+            elif was_running and name:
+                try:
+                    docker_api("POST", "/containers/" + name + "/start")
+                except RuntimeError:
+                    pass
             self._job(job_id, status="failed", stage="failed", ended_at=utc_now(),
                       error=f"{type(exc).__name__}: {str(exc)[:500]}")
         finally:

@@ -17,7 +17,7 @@ import urllib.request
 import uuid
 from model_artifacts import artifact_sets, SAFE_PATH
 from hybrid_memory import memory_plan
-from engine_runtime import strata_family, strata_image
+from engine_runtime import STRATA_VERSION, strata_family, strata_image
 
 from benchmarks import MODELS, docker_api, docker_exec, docker_stream_text
 
@@ -175,6 +175,7 @@ class ModelManager:
             if "engine" not in columns:
                 db.execute("ALTER TABLE installed_models ADD COLUMN engine TEXT NOT NULL DEFAULT 'llama_cpp'")
                 db.execute("UPDATE installed_models SET engine='vllm' WHERE format='safetensors'")
+            db.execute("CREATE TABLE IF NOT EXISTS strata_engine_images (flavor TEXT PRIMARY KEY, image TEXT NOT NULL)")
             db.execute("""CREATE TABLE IF NOT EXISTS model_preferences (
                 id INTEGER PRIMARY KEY CHECK(id=1), hybrid_enabled INTEGER NOT NULL CHECK(hybrid_enabled IN (0,1)))""")
             db.execute("INSERT OR IGNORE INTO model_preferences(id,hybrid_enabled) VALUES(1,1)")
@@ -716,7 +717,7 @@ class ModelManager:
             self._job(job_id, status="running", stage="preparing engine")
             image = self.runtime_image(row.get("format", "gguf"), plan["runtime"])
             if row.get("engine") == "strata":
-                image = strata_image(hardware)
+                image = self.selected_strata_image(hardware)
             self._ensure_image(image)
             old = docker_api("GET", "/containers/" + name + "/json")
             was_running = bool(old["State"].get("Running"))
@@ -923,6 +924,40 @@ class ModelManager:
                 "vllm/vllm-openai-cpu:latest-arm64" if platform.machine() in ("aarch64", "arm64") else VLLM_CPU_IMAGE)
         return GGUF_IMAGE if runtime == "gpu" else VULKAN_GGUF_IMAGE if runtime == "vulkan" else CPU_GGUF_IMAGE
 
+    def selected_strata_image(self, hardware=None):
+        base = strata_image(hardware or self.hardware())
+        flavor = base.rsplit(":", 1)[1].split("-", 1)[1]
+        with self.connect() as db:
+            row = db.execute("SELECT image FROM strata_engine_images WHERE flavor=?", (flavor,)).fetchone()
+        image = row[0] if row else base
+        allowed = (re.fullmatch(r"ghcr\.io/niko1221/strata@sha256:[0-9a-f]{64}", image) or
+                   re.fullmatch(r"ghcr\.io/niko1221/strata:[0-9]+\.[0-9]+\.[0-9]+-" + re.escape(flavor), image))
+        if not allowed:
+            raise ValueError("Saved Strata image reference is invalid")
+        return image
+
+    def save_strata_image(self, hardware, image):
+        if not re.fullmatch(r"ghcr\.io/niko1221/strata@sha256:[0-9a-f]{64}", image):
+            raise ValueError("Invalid Strata image digest")
+        flavor = strata_image(hardware).rsplit(":", 1)[1].split("-", 1)[1]
+        with self.connect() as db:
+            db.execute("INSERT INTO strata_engine_images(flavor,image) VALUES(?,?) "
+                       "ON CONFLICT(flavor) DO UPDATE SET image=excluded.image", (flavor, image))
+
+    def restore_strata_image(self, flavor, image):
+        if not re.fullmatch(r"(?:cuda12|cuda13|rocm-gfx120x|rocm-gfx110x|rocm-gfx1151|sycl)", flavor):
+            raise ValueError("Invalid Strata image flavor")
+        baseline = f"ghcr.io/niko1221/strata:{STRATA_VERSION}-{flavor}"
+        with self.connect() as db:
+            if image == baseline:
+                db.execute("DELETE FROM strata_engine_images WHERE flavor=?", (flavor,))
+            elif (re.fullmatch(r"ghcr\.io/niko1221/strata@sha256:[0-9a-f]{64}", image) or
+                  re.fullmatch(r"ghcr\.io/niko1221/strata:[0-9]+\.[0-9]+\.[0-9]+-" + re.escape(flavor), image)):
+                db.execute("INSERT INTO strata_engine_images(flavor,image) VALUES(?,?) "
+                           "ON CONFLICT(flavor) DO UPDATE SET image=excluded.image", (flavor, image))
+            else:
+                raise ValueError("Invalid previous Strata image")
+
     def serving_config(self, filename, alias, context_tokens, image=None, parallel_slots=1,
                        runtime="gpu", model_format="gguf", hardware=None, cpu_offload_gb=0,
                        hybrid_enabled=True, engine="llama_cpp", repo=""):
@@ -931,7 +966,7 @@ class ModelManager:
             if not family:
                 raise ValueError("Strata has no verified family mapping for this installed model")
             hardware = hardware or self.hardware()
-            image = image or strata_image(hardware)
+            image = image or self.selected_strata_image(hardware)
             suffix = hashlib.sha256(filename.encode()).hexdigest()[:16]
             os.makedirs(os.path.join(self.model_dir, ".strata-data", suffix), mode=0o700, exist_ok=True)
             data_dir = os.path.join(self.host_dir, ".strata-data", suffix)
@@ -998,7 +1033,7 @@ class ModelManager:
         inspect = docker_api("GET", "/containers/" + name + "/json")
         if inspect["State"].get("Running"):
             return None
-        image_name = (strata_image(self.hardware()) if row.get("engine") == "strata" else
+        image_name = (self.selected_strata_image(self.hardware()) if row.get("engine") == "strata" else
                       self.runtime_image(row.get("format", "gguf"), row.get("runtime", "gpu")))
         image = docker_api("GET", "/images/" + urllib.parse.quote(image_name, safe="") + "/json")["Id"]
         needs_metrics = (row.get("engine") == "llama_cpp" and
@@ -1031,7 +1066,7 @@ class ModelManager:
             raise ValueError("Strata does not list this model family as supported")
         if row["engine"] == engine:
             return None
-        image = (strata_image(self.hardware()) if engine == "strata" else
+        image = (self.selected_strata_image(self.hardware()) if engine == "strata" else
                  self.runtime_image(row["format"], row["runtime"]))
         self._ensure_image(image)
         name = row["container"]

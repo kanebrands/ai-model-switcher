@@ -984,7 +984,7 @@ from engine_runtime import parse_prometheus, strata_image
 from media_catalog import MediaManager, MEDIA_BY_ID
 from catalog_discovery import CatalogDiscovery
 from civitai_catalog import CivitaiCatalog
-from engine_updates import EngineUpdates
+from engine_updates import EngineUpdates, StrataUpdates
 from context_tuning import ContextTuner, context_presets
 from webui_updates import WebUIUpdates
 from sharing import SharingManager, FIELDS
@@ -1307,7 +1307,7 @@ def switch(target, internal=False, engine=None):
         raise ValueError("This workload was not selected at installation")
     if not SELECTED_MODES and workload_state(workloads[target]) == "not created":
         raise ValueError("This workload is not installed")
-    if ENGINE_UPDATES.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or MODEL_MANAGER.busy:
+    if ENGINE_UPDATES.busy or STRATA_UPDATES.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or MODEL_MANAGER.busy:
         raise RuntimeError("Wait for the model operation or context change to finish before switching models")
     with LOCK:
         if MEDIA_LEASE and not internal:
@@ -1327,7 +1327,7 @@ def switch(target, internal=False, engine=None):
                 from engine_runtime import strata_family
                 if engine == "strata" and not strata_family(row["repo"], row["filename"], row["format"]):
                     raise ValueError("Strata does not list this model family as supported")
-                image = (strata_image(MODEL_MANAGER.hardware()) if engine == "strata" else
+                image = (MODEL_MANAGER.selected_strata_image(MODEL_MANAGER.hardware()) if engine == "strata" else
                          MODEL_MANAGER.runtime_image(row["format"], row["runtime"]))
                 MODEL_MANAGER._ensure_image(image)
         change_needed = bool(change_requested and row["engine"] != engine)
@@ -1399,6 +1399,7 @@ MEDIA_MANAGER = MediaManager(BENCHMARKS.path)
 CIVITAI = CivitaiCatalog(BENCHMARKS.path, os.environ["MEDIA_MODEL_DIR"], "/app/data/civitai-token")
 DISCOVERY = CatalogDiscovery(BENCHMARKS.path, MODEL_MANAGER)
 ENGINE_UPDATES = EngineUpdates(BENCHMARKS.path, os.environ["BENCHMARK_API_KEY"])
+STRATA_UPDATES = StrataUpdates(BENCHMARKS.path, MODEL_MANAGER)
 CONTEXT_TUNER = ContextTuner(BENCHMARKS.path, MODEL_MANAGER, os.environ["BENCHMARK_API_KEY"])
 WEBUI_UPDATES = WebUIUpdates(BENCHMARKS.path)
 SHARING = SharingManager(BENCHMARKS.path)
@@ -2078,13 +2079,14 @@ class Handler(BaseHTTPRequestHandler):
                     catalog = DISCOVERY.latest()
                     search = DISCOVERY.latest_search()
                     engine = ENGINE_UPDATES.status()
+                    strata = STRATA_UPDATES.status()
                     job_names = {item["candidate_id"]: model_display_name(item) for item in MODEL_MANAGER.installed()}
                     job_names.update({item["id"]: item.get("name") or model_display_name(item)
                                       for item in catalog["items"] + search["items"]})
                     job_names.update({item["id"]: item["name"] for item in BY_ID.values()})
                     active = (any(job["status"] in ("queued", "running") for job in jobs + media) or
                               catalog["status"] == "running" or search["status"] == "running" or
-                              engine["checking"] or engine["busy"])
+                              engine["checking"] or engine["busy"] or strata["checking"] or strata["busy"])
                     lines = [f'Text {job_names.get(job["candidate_id"], "Hugging Face model")}: {job["status"]} · {job["stage"]}'
                              for job in jobs if job["status"] in ("queued", "running")][:5]
                     lines += [f'Media {job["candidate_id"]}: {job["status"]} · {job["stage"]}'
@@ -2095,6 +2097,8 @@ class Handler(BaseHTTPRequestHandler):
                         lines.append("Hugging Face search running")
                     if engine["checking"] or engine["busy"]:
                         lines.append("Engine check or update running")
+                    if strata["checking"] or strata["busy"]:
+                        lines.append("Strata check or update running")
                     if not lines:
                         latest = jobs[0] if jobs else media[0] if media else None
                         lines = [f'{job_names.get(latest["candidate_id"], latest["candidate_id"])}: {latest["status"]} · {latest["stage"]}' if latest else "Operation finished"]
@@ -2194,6 +2198,18 @@ class Handler(BaseHTTPRequestHandler):
                 if hardware.get("vram_mib"):
                     DISCOVERY.maybe_refresh(hardware)
                     ENGINE_UPDATES.check_async()
+                STRATA_UPDATES.check_async()
+                try:
+                    images = docker("GET", "/images/json")
+                    engine_images = {ref for image in images for ref in
+                                     (image.get("RepoTags") or []) + (image.get("RepoDigests") or [])}
+                    try:
+                        if MODEL_MANAGER.selected_strata_image(hardware) in engine_images:
+                            engine_images.add("strata-selected")
+                    except ValueError:
+                        pass
+                except RuntimeError:
+                    engine_images = set()
                 hardware, suggestions = MODEL_MANAGER.recommendations(prefer_ablit, hardware)
                 media_suggestions = MEDIA_MANAGER.recommendations(hardware, prefer_ablit)
                 installed = MODEL_MANAGER.installed()
@@ -2212,7 +2228,8 @@ class Handler(BaseHTTPRequestHandler):
                                                   civitai_jobs=CIVITAI.jobs(), civitai_token_set=CIVITAI.token_set(),
                                                   media_search={role: MEDIA_MANAGER.latest_search(role) for role in ("image", "inpainting", "video")},
                                                   media_owned=MEDIA_MANAGER.owned(),
-                                                  audio_search=AUDIO_SEARCH, audio_jobs=audio_install_jobs()))
+                                                  audio_search=AUDIO_SEARCH, audio_jobs=audio_install_jobs(),
+                                                  strata=STRATA_UPDATES.status(), engine_images=engine_images))
             except Exception as exc:
                 self.send_error(503, f"Recommendations unavailable: {type(exc).__name__}")
             return
@@ -2305,7 +2322,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/route":
             try:
-                if ENGINE_SWITCHING:
+                if ENGINE_SWITCHING or (STRATA_UPDATES.busy and active_engine() == "strata"):
                     self.send_error(503, "Model engine is changing")
                     return
                 mode = active_mode()
@@ -2606,7 +2623,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in ("/switch", "/benchmark", "/context/tune", "/benchmarks/delete", "/profiles/apply", "/profiles/cancel", "/models/install", "/models/uninstall", "/models/rename",
                              "/models/media/install", "/models/media/search", "/models/media/uninstall", "/models/audio/search", "/models/audio/install", "/models/audio/uninstall", "/models/refresh", "/models/search", "/models/hardware/rescan", "/models/discovered/install", "/models/hybrid", "/models/hybrid/apply",
                              "/models/civitai/search", "/models/civitai/install", "/models/civitai/token", "/models/civitai/uninstall",
-                             "/models/engine/check", "/models/engine/update", "/webui/update", "/webui/update/dismiss",
+                             "/models/engine/check", "/models/engine/update", "/models/strata/check", "/models/strata/update", "/webui/update", "/webui/update/dismiss",
                              "/sharing/save", "/sharing/reset", "/sharing/client", "/sharing/revoke",
                              "/sharing/parallel"):
             self.send_error(404)
@@ -3004,7 +3021,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return
-        if self.path in ("/models/refresh", "/models/search", "/models/hardware/rescan", "/models/engine/check", "/models/engine/update", "/models/discovered/install"):
+        if self.path in ("/models/refresh", "/models/search", "/models/hardware/rescan", "/models/engine/check", "/models/engine/update", "/models/strata/check", "/models/strata/update", "/models/discovered/install"):
             try:
                 if self.path == "/models/refresh":
                     DISCOVERY.start_refresh(fields.get("search", [""])[0])
@@ -3020,9 +3037,15 @@ class Handler(BaseHTTPRequestHandler):
                 elif self.path == "/models/engine/check":
                     ENGINE_UPDATES.check_async(force=True)
                 elif self.path == "/models/engine/update":
-                    if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy:
+                    if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or STRATA_UPDATES.busy:
                         raise RuntimeError("Finish the active benchmark, download or context test first")
                     ENGINE_UPDATES.start_update()
+                elif self.path == "/models/strata/check":
+                    STRATA_UPDATES.check_async(force=True)
+                elif self.path == "/models/strata/update":
+                    if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or ENGINE_UPDATES.busy:
+                        raise RuntimeError("Finish the active benchmark, download or context test first")
+                    STRATA_UPDATES.start_update()
                 else:
                     selected = fields.get("candidate", [])
                     if len(selected) != 1:
@@ -4522,7 +4545,7 @@ import urllib.request
 import uuid
 from model_artifacts import artifact_sets, SAFE_PATH
 from hybrid_memory import memory_plan
-from engine_runtime import strata_family, strata_image
+from engine_runtime import STRATA_VERSION, strata_family, strata_image
 
 from benchmarks import MODELS, docker_api, docker_exec, docker_stream_text
 
@@ -4680,6 +4703,7 @@ class ModelManager:
             if "engine" not in columns:
                 db.execute("ALTER TABLE installed_models ADD COLUMN engine TEXT NOT NULL DEFAULT 'llama_cpp'")
                 db.execute("UPDATE installed_models SET engine='vllm' WHERE format='safetensors'")
+            db.execute("CREATE TABLE IF NOT EXISTS strata_engine_images (flavor TEXT PRIMARY KEY, image TEXT NOT NULL)")
             db.execute("""CREATE TABLE IF NOT EXISTS model_preferences (
                 id INTEGER PRIMARY KEY CHECK(id=1), hybrid_enabled INTEGER NOT NULL CHECK(hybrid_enabled IN (0,1)))""")
             db.execute("INSERT OR IGNORE INTO model_preferences(id,hybrid_enabled) VALUES(1,1)")
@@ -5221,7 +5245,7 @@ class ModelManager:
             self._job(job_id, status="running", stage="preparing engine")
             image = self.runtime_image(row.get("format", "gguf"), plan["runtime"])
             if row.get("engine") == "strata":
-                image = strata_image(hardware)
+                image = self.selected_strata_image(hardware)
             self._ensure_image(image)
             old = docker_api("GET", "/containers/" + name + "/json")
             was_running = bool(old["State"].get("Running"))
@@ -5428,6 +5452,40 @@ class ModelManager:
                 "vllm/vllm-openai-cpu:latest-arm64" if platform.machine() in ("aarch64", "arm64") else VLLM_CPU_IMAGE)
         return GGUF_IMAGE if runtime == "gpu" else VULKAN_GGUF_IMAGE if runtime == "vulkan" else CPU_GGUF_IMAGE
 
+    def selected_strata_image(self, hardware=None):
+        base = strata_image(hardware or self.hardware())
+        flavor = base.rsplit(":", 1)[1].split("-", 1)[1]
+        with self.connect() as db:
+            row = db.execute("SELECT image FROM strata_engine_images WHERE flavor=?", (flavor,)).fetchone()
+        image = row[0] if row else base
+        allowed = (re.fullmatch(r"ghcr\.io/niko1221/strata@sha256:[0-9a-f]{64}", image) or
+                   re.fullmatch(r"ghcr\.io/niko1221/strata:[0-9]+\.[0-9]+\.[0-9]+-" + re.escape(flavor), image))
+        if not allowed:
+            raise ValueError("Saved Strata image reference is invalid")
+        return image
+
+    def save_strata_image(self, hardware, image):
+        if not re.fullmatch(r"ghcr\.io/niko1221/strata@sha256:[0-9a-f]{64}", image):
+            raise ValueError("Invalid Strata image digest")
+        flavor = strata_image(hardware).rsplit(":", 1)[1].split("-", 1)[1]
+        with self.connect() as db:
+            db.execute("INSERT INTO strata_engine_images(flavor,image) VALUES(?,?) "
+                       "ON CONFLICT(flavor) DO UPDATE SET image=excluded.image", (flavor, image))
+
+    def restore_strata_image(self, flavor, image):
+        if not re.fullmatch(r"(?:cuda12|cuda13|rocm-gfx120x|rocm-gfx110x|rocm-gfx1151|sycl)", flavor):
+            raise ValueError("Invalid Strata image flavor")
+        baseline = f"ghcr.io/niko1221/strata:{STRATA_VERSION}-{flavor}"
+        with self.connect() as db:
+            if image == baseline:
+                db.execute("DELETE FROM strata_engine_images WHERE flavor=?", (flavor,))
+            elif (re.fullmatch(r"ghcr\.io/niko1221/strata@sha256:[0-9a-f]{64}", image) or
+                  re.fullmatch(r"ghcr\.io/niko1221/strata:[0-9]+\.[0-9]+\.[0-9]+-" + re.escape(flavor), image)):
+                db.execute("INSERT INTO strata_engine_images(flavor,image) VALUES(?,?) "
+                           "ON CONFLICT(flavor) DO UPDATE SET image=excluded.image", (flavor, image))
+            else:
+                raise ValueError("Invalid previous Strata image")
+
     def serving_config(self, filename, alias, context_tokens, image=None, parallel_slots=1,
                        runtime="gpu", model_format="gguf", hardware=None, cpu_offload_gb=0,
                        hybrid_enabled=True, engine="llama_cpp", repo=""):
@@ -5436,7 +5494,7 @@ class ModelManager:
             if not family:
                 raise ValueError("Strata has no verified family mapping for this installed model")
             hardware = hardware or self.hardware()
-            image = image or strata_image(hardware)
+            image = image or self.selected_strata_image(hardware)
             suffix = hashlib.sha256(filename.encode()).hexdigest()[:16]
             os.makedirs(os.path.join(self.model_dir, ".strata-data", suffix), mode=0o700, exist_ok=True)
             data_dir = os.path.join(self.host_dir, ".strata-data", suffix)
@@ -5503,7 +5561,7 @@ class ModelManager:
         inspect = docker_api("GET", "/containers/" + name + "/json")
         if inspect["State"].get("Running"):
             return None
-        image_name = (strata_image(self.hardware()) if row.get("engine") == "strata" else
+        image_name = (self.selected_strata_image(self.hardware()) if row.get("engine") == "strata" else
                       self.runtime_image(row.get("format", "gguf"), row.get("runtime", "gpu")))
         image = docker_api("GET", "/images/" + urllib.parse.quote(image_name, safe="") + "/json")["Id"]
         needs_metrics = (row.get("engine") == "llama_cpp" and
@@ -5536,7 +5594,7 @@ class ModelManager:
             raise ValueError("Strata does not list this model family as supported")
         if row["engine"] == engine:
             return None
-        image = (strata_image(self.hardware()) if engine == "strata" else
+        image = (self.selected_strata_image(self.hardware()) if engine == "strata" else
                  self.runtime_image(row["format"], row["runtime"]))
         self._ensure_image(image)
         name = row["container"]
@@ -5851,7 +5909,7 @@ from urllib.parse import quote
 
 from benchmark_views import shell
 from hybrid_memory import memory_plan
-from model_catalog import BY_ID, model_display_name, preferred_alias
+from model_catalog import BY_ID, ModelManager, model_display_name, preferred_alias
 from engine_runtime import strata_family, strata_image
 
 MODEL_TABS = ("system", "language", "image", "inpainting", "video", "transcription", "speech")
@@ -5868,6 +5926,7 @@ html[data-model-tab=speech] #tab-speech{display:block}
 .model-tab-panel>h2:first-child{margin-top:.2rem}
 .recent-tab-list{display:flex;gap:.35rem;flex-wrap:wrap;margin-top:1rem}
 .recent-install-table td{overflow-wrap:anywhere}
+.strata-updates{border-top:1px solid #3b5557;margin-top:1.2rem;padding-top:.8rem}.strata-updates h3{margin:.25rem 0}
 input[type=password]{color:#eff5f2;background:#101d21;border:1px solid #466066;border-radius:.5rem;padding:.62rem .75rem;min-height:2.65rem;max-width:100%}
 html[data-recent-tab]:not([data-recent-tab=all]) .recent-install-table tr[data-type]{display:none}
 html[data-recent-tab=language] .recent-install-table tr[data-type=language],
@@ -5892,10 +5951,37 @@ def hugging_face_source(repo):
     return f'<a class="model-source" href="{esc(url)}" target="_blank" rel="noopener noreferrer">Hugging Face source</a>'
 
 
-def installed_model_identity(item):
+def compatible_engines(item, hardware=None, engine_images=()):
+    """Show compatible runtimes and whether their image is already present."""
+    fmt = item.get("format", "gguf")
+    if fmt == "safetensors":
+        names = ("vLLM",)
+    elif fmt.startswith("gguf"):
+        names = ("llama.cpp",)
+        filename = item.get("filename") or item.get("file") or ""
+        if fmt == "gguf" and strata_family(item.get("repo", ""), filename, fmt):
+            try:
+                strata_image(hardware or {})
+            except ValueError:
+                pass
+            else:
+                names += ("Strata",)
+    else:
+        return "Engine compatibility unknown"
+    runtime = item.get("runtime", "gpu")
+    expected = {"llama.cpp": ModelManager.runtime_image("gguf", runtime),
+                "vLLM": ModelManager.runtime_image("safetensors", runtime)}
+    def present(name):
+        return ("strata-selected" in engine_images if name == "Strata" else
+                expected[name] in engine_images)
+    return " · ".join(name + (" (installed)" if present(name) else " (downloads on use)") for name in names)
+
+
+def installed_model_identity(item, hardware=None, engine_images=()):
     return (f'<strong>{esc(model_display_name(item))}</strong>'
             f'<small class="note model-meta">API ID: {esc(item["alias"])}</small>'
             f'<small class="note model-meta">Repository: {esc(item["repo"])}</small>'
+            f'<small class="note model-meta">Compatible engines: {esc(compatible_engines(item, hardware, engine_images))}</small>'
             f'{hugging_face_source(item.get("repo"))}')
 
 
@@ -5956,7 +6042,7 @@ def rename_form(item, csrf, installed, active_models=()):
 
 
 def specific_search_section(search, installed, jobs, csrf, engine=None, hardware=None, hybrid_enabled=True,
-                            active_models=()):
+                            active_models=(), engine_images=()):
     search = search or {"status": "not searched", "items": [], "query": "", "error": None}
     installing = {job["candidate_id"]: job["status"] for job in jobs if job["status"] in ("queued", "running")}
     installed_files = {(item["repo"], item["sha256"]) for item in installed}
@@ -5990,7 +6076,7 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
         if item.get("hybrid_used"):
             runtime_label += f' + RAM (est. {item.get("ram_needed_gib", "?")} GiB)'
         rows.append(f'<tr><td><a href="https://huggingface.co/{esc(item["repo"])}" target="_blank" rel="noopener noreferrer">'
-                    f'{esc(item["repo"])}</a></td><td>{esc(variant)}<br>{esc(file_label)}</td><td>{esc(item["size_gb"])} GB</td>'
+                    f'{esc(item["repo"])}</a><small class="note model-meta">Compatible engines: {esc(compatible_engines(item, hardware, engine_images))}</small></td><td>{esc(variant)}<br>{esc(file_label)}</td><td>{esc(item["size_gb"])} GB</td>'
                     f'<td>{esc(runtime_label)}</td><td>{esc(state)}</td><td>{action}</td></tr>')
     status = esc(search["status"])
     if search.get("error"):
@@ -6015,7 +6101,7 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
                           f'<input type="hidden" name="token" value="{esc(csrf)}">'
                           f'<input type="hidden" name="candidate" value="{esc(item["candidate_id"])}">'
                           f'{override}<button type="submit">Apply saved preference</button></form></details>')
-        installed_rows.append(f'<tr><td>{installed_model_identity(item)}</td>'
+        installed_rows.append(f'<tr><td>{installed_model_identity(item, hardware, engine_images)}</td>'
                               f'<td>{esc(item.get("format", "gguf").upper())} / {esc(item.get("runtime", "gpu").upper())}</td>'
                               f'<td>{esc(assistance)}</td>'
                               f'<td><div class="model-actions">{activate_form(item, csrf, hardware)}'
@@ -6052,7 +6138,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
           media_suggestions=(), media_jobs=(), comfy_url="", discovery=None, engine=None, search=None,
           hybrid_enabled=True, active_models=(), message="", media_query="", civitai=None,
           civitai_installed=(), civitai_jobs=(), civitai_token_set=False, media_search=None,
-          audio_search=None, audio_jobs=(), media_owned=()):
+          audio_search=None, audio_jobs=(), media_owned=(), strata=None, engine_images=()):
     selected_on = " selected" if prefer_ablit else ""
     selected_off = "" if prefer_ablit else " selected"
     hardware_line = (f'<h2>Detected hardware</h2><p>GPU: <strong>{esc(hardware["gpu"] or "unavailable")}</strong> · '
@@ -6067,7 +6153,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                      f'<form method="post" action="/models/hardware/rescan"><input type="hidden" name="token" value="{esc(csrf)}">'
                      '<button type="submit">Rescan hardware and suggestions</button></form>')
     search_section = specific_search_section(search, installed, jobs, csrf, engine, hardware, hybrid_enabled,
-                                             active_models)
+                                             active_models, engine_images)
     hybrid_box = (f'<section class="card" id="hybrid-memory"><h2>GPU + system RAM</h2>'
                   f'<p>New model installs: <strong>{"Enabled" if hybrid_enabled else "Disabled"}</strong> (default: enabled).</p>'
                   '<p>When a model exceeds GPU memory, llama.cpp can keep some GGUF layers in system RAM. '
@@ -6105,12 +6191,35 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                   'The previous image is restored if the active model does not become ready. '
                   'Models installed from discoveries use the updated engine when next activated after switching away. '
                   'This check is for llama.cpp CUDA 13 regardless of which engine is active. '
-                  'Strata uses a pinned image version from the installed switcher release; this button does not update it. '
-                  'vLLM and ComfyUI have separate engines and are not changed by this button.</p>'
+                  'Strata, vLLM, and ComfyUI are not changed by this button.</p>'
                   f'<form method="post" action="/models/engine/check"><input type="hidden" name="token" value="{esc(csrf)}">'
                   '<button type="submit">Check engine updates now</button></form>' + engine_action
                   + (f'<p>Latest update job: <strong>{esc(engine_job.get("status"))}</strong> · {esc(engine_job.get("stage"))}'
                      f' · {esc(engine_job.get("error"))}</p>' if engine_job else ''))
+    strata = strata or {"checking": False, "busy": False, "update_available": None,
+                        "error": None, "installed_models": 0, "job": None}
+    strata_status = ("Checking the GPU-matched Strata image…" if strata.get("checking") else
+                     "Update available" if strata.get("update_available") else
+                     "Current" if strata.get("update_available") is False else
+                     "Not checked")
+    if strata.get("error"):
+        strata_status = "Update check unavailable: " + str(strata["error"])
+    strata_job = strata.get("job") or {}
+    strata_action = (f'<form method="post" action="/models/strata/update"><input type="hidden" name="token" value="{esc(csrf)}">'
+                     f'<button type="submit">{"Update Strata" if strata.get("installed_models") else "Download latest Strata image"}</button></form>'
+                     if strata.get("update_available") and
+                        not strata.get("busy") and not strata.get("checking") else '')
+    engine_box += (f'<div class="strata-updates"><h3>Strata updates</h3><p><strong>{esc(strata_status)}</strong> · '
+                   f'GPU image: {esc(strata.get("flavor"))} · Last checked UTC: {esc(strata.get("checked_at"))}</p>'
+                   f'<p class="note">{esc(strata.get("installed_models", 0))} switcher-installed model(s) use Strata. '
+                   'The update checks the matching GHCR image for this GPU. Updating downloads that image, '
+                   'restarts an active Strata model, verifies readiness, and restores its previous container on failure. '
+                   'Model files and Strata preparation data remain on disk. Stopped models use the new image when activated. '
+                   'If no model currently uses Strata, the button downloads the image and its load test happens at first activation.</p>'
+                   f'<form method="post" action="/models/strata/check"><input type="hidden" name="token" value="{esc(csrf)}">'
+                   '<button type="submit">Check Strata updates</button></form>' + strata_action +
+                   (f'<p>Latest Strata update: <strong>{esc(strata_job.get("status"))}</strong> · '
+                    f'{esc(strata_job.get("stage"))} · {esc(strata_job.get("error"))}</p>' if strata_job else '') + '</div>')
     rows = []
     installing = {job["candidate_id"]: job["status"] for job in jobs if job["status"] in ("queued", "running")}
     for number, item in enumerate(suggestions, 1):
@@ -6126,7 +6235,8 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
         button_text = state if disabled else "Download and install"
         form = (f'<form method="post" action="/models/install"><input type="hidden" name="token" value="{esc(csrf)}">'
                 f'<input type="hidden" name="candidate" value="{esc(item["id"])}"><button type="submit"{disabled}>{esc(button_text)}</button></form>')
-        rows.append(f'<tr><td>{number}</td><td><strong>{esc(item["name"])}</strong><br><a href="{esc(source)}" target="_blank" rel="noopener noreferrer">Hugging Face source</a></td>'
+        rows.append(f'<tr><td>{number}</td><td><strong>{esc(item["name"])}</strong><br><a href="{esc(source)}" target="_blank" rel="noopener noreferrer">Hugging Face source</a>'
+                    f'<small class="note model-meta">Compatible engines: {esc(compatible_engines(item, hardware, engine_images))}</small></td>'
                     f'<td>{esc(item["features"])}</td><td>{"Yes" if item["ablit"] else "No"}</td><td>{download}</td>'
                     f'<td>{esc(estimate)}</td><td>{esc(context)}</td><td><strong>{esc(state)}</strong></td><td>{form}</td></tr>')
     installed_rows = []
@@ -6134,7 +6244,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
         mode = "hf-" + item["candidate_id"]
         form = activate_form(item, csrf, hardware)
         configured_context = f'{item.get("context_tokens") or 32768:,} tokens'
-        installed_rows.append(f'<tr><td>{installed_model_identity(item)}</td>'
+        installed_rows.append(f'<tr><td>{installed_model_identity(item, hardware, engine_images)}</td>'
                               f'<td>{esc(configured_context)}</td><td>{esc(item["installed_at"])}</td>'
                               f'<td><div class="model-actions">{form}{rename_form(item, csrf, installed, active_models)}'
                               f'{uninstall_form(item, csrf, active_models)}</div></td></tr>')
@@ -6164,7 +6274,8 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
         form = (f'<form method="post" action="/models/discovered/install"><input type="hidden" name="token" value="{esc(csrf)}">'
                 f'<input type="hidden" name="candidate" value="{esc(item["id"])}"><button type="submit"{disabled}>{esc(label)}</button></form>')
         discovery_rows.append(f'<tr><td>{number}</td><td><strong>{esc(item["name"])}</strong><br>'
-                              f'<a href="https://huggingface.co/{esc(item["repo"])}" target="_blank" rel="noopener noreferrer">Hugging Face source</a></td>'
+                              f'<a href="https://huggingface.co/{esc(item["repo"])}" target="_blank" rel="noopener noreferrer">Hugging Face source</a>'
+                              f'<small class="note model-meta">Compatible engines: {esc(compatible_engines(item, hardware, engine_images))}</small></td>'
                               f'<td>{esc(item["created_at"])}</td><td>{esc(item["file"])}</td><td>{esc(item["size_gb"])} GB</td>'
                               f'<td>{esc(item["pipeline"])}</td><td>{"Yes" if item["ablit"] else "No"}</td>'
                               f'<td>{esc(state)}</td><td>{form}</td></tr>')
@@ -6186,7 +6297,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                 f'<input type="hidden" name="candidate" value="{esc(item["id"])}"><button type="submit"{disabled}>{esc(label)}</button></form>')
         estimates = item.get("estimates", ("Uncalibrated",) * 4)
         media_rows.setdefault(item["kind"], []).append(f'<tr><td>{number}</td><td>{esc(item["kind"])}</td>'
-                          f'<td><strong>{esc(item["name"])}</strong><br><a href="https://huggingface.co/{esc(repo)}" target="_blank" rel="noopener noreferrer">Hugging Face source</a></td>'
+                          f'<td><strong>{esc(item["name"])}</strong><br><a href="https://huggingface.co/{esc(repo)}" target="_blank" rel="noopener noreferrer">Hugging Face source</a><small class="note model-meta">Compatible engine: ComfyUI</small></td>'
                           f'<td>{esc(item["use"])}</td><td>{"Prompt encoder only" if item.get("ablit") else "No"}</td><td>{esc(item["vram"])} GiB</td>'
                           f'<td>{esc(item["total_gb"])} GB total<br>{esc(item["download_gb"])} GB needed · {esc(item["files_count"])} files</td>'
                           f'<td>{esc(estimates[0])}</td><td>{esc(estimates[1])}</td><td>{esc(estimates[2])}</td><td>{esc(estimates[3])}</td>'
@@ -6197,38 +6308,39 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
         media_job_rows.append(f'<tr><td>{esc(job["candidate_id"])}</td><td>{esc(job["status"])}</td>'
                               f'<td>{esc(job["stage"])}</td><td>{esc(job["error"])}</td></tr>')
     refreshing = (refreshing or bool(media_installing) or discovery["status"] == "running"
-                  or bool(engine.get("checking")) or bool(engine.get("busy")))
+                  or bool(engine.get("checking")) or bool(engine.get("busy")) or
+                  bool(strata.get("checking")) or bool(strata.get("busy")))
     comfy_link = f'<a href="{esc(comfy_url)}">Open ComfyUI</a>' if comfy_url else "Open ComfyUI from the switcher"
     tab_buttons = ''.join(f'<button type="button" role="tab" id="button-{tab}" aria-controls="tab-{tab}" '
                           f'aria-selected="{str(tab == "system").lower()}" data-tab-target="{tab}">{label}</button>'
                           for tab, label in zip(MODEL_TABS, MODEL_TAB_LABELS))
     recent_rows = []
     for item in installed:
-        recent_rows.append(f'<tr data-type="language"><td>Language</td><td>{installed_model_identity(item)}</td>'
+        recent_rows.append(f'<tr data-type="language"><td>Language</td><td>{installed_model_identity(item, hardware, engine_images)}</td>'
                            f'<td>{esc(item.get("installed_at"))}</td><td>Installed</td></tr>')
     owned_media_ids = {item['candidate_id'] for item in media_owned}
     for item in media_suggestions:
         if item.get("installed") and item['id'] not in owned_media_ids:
             kind = item["kind"].lower()
             recent_rows.append(f'<tr data-type="{esc(kind)}"><td>{esc(item["kind"])}</td>'
-                               f'<td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["files"][0][0])}</td>'
+                               f'<td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["files"][0][0])}<small class="note model-meta">Compatible engine: ComfyUI</small></td>'
                                '<td>Installed file</td><td>Ready in ComfyUI</td></tr>')
     for item in media_owned:
         recent_rows.append(f'<tr data-type="{esc(item["role"])}"><td>{esc(item["role"].title())}</td>'
-                           f'<td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}</td>'
+                           f'<td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}<small class="note model-meta">Compatible engine: ComfyUI</small></td>'
                            f'<td>{esc(item["installed_at"])}</td><td>Installed from Hugging Face</td></tr>')
     for item in civitai_installed:
         recent_rows.append(f'<tr data-type="{esc(item["role"])}"><td>{esc(item["role"].title())}</td>'
-                           f'<td><strong>{esc(item["name"])}</strong><br><a href="{esc(item["source_url"])}" target="_blank" rel="noopener noreferrer">Civitai source</a></td>'
+                           f'<td><strong>{esc(item["name"])}</strong><br><a href="{esc(item["source_url"])}" target="_blank" rel="noopener noreferrer">Civitai source</a><small class="note model-meta">Compatible engine: ComfyUI</small></td>'
                            f'<td>{esc(item["installed_at"])}</td><td>Installed from Civitai</td></tr>')
     from pathlib import Path
     audio_root = Path('/app/data/multimodal')
     for size in ('tiny', 'base', 'small'):
         if any((audio_root / 'asr-models').glob('models--Systran--faster-whisper-' + size + '/snapshots/*/model.bin')):
-            recent_rows.append(f'<tr data-type="transcription"><td>Transcription</td><td>Whisper {size}</td><td>Installed file</td><td>Available</td></tr>')
+            recent_rows.append(f'<tr data-type="transcription"><td>Transcription</td><td>Whisper {size}<small class="note model-meta">Compatible engine: faster-whisper CPU worker</small></td><td>Installed file</td><td>Available</td></tr>')
     for voice in ('en_US-lessac-medium', 'en_US-joe-medium'):
         if (audio_root / 'piper-voices' / (voice + '.onnx')).is_file():
-            recent_rows.append(f'<tr data-type="speech"><td>Speech</td><td>Piper {voice}</td><td>Installed file</td><td>Available</td></tr>')
+            recent_rows.append(f'<tr data-type="speech"><td>Speech</td><td>Piper {voice}<small class="note model-meta">Compatible engine: Piper CPU worker</small></td><td>Installed file</td><td>Available</td></tr>')
     recent_buttons = ''.join(f'<button type="button" aria-selected="{str(tab == "all").lower()}" '
                              f'data-recent-target="{tab}">{label}</button>'
                              for tab, label in zip(('all',) + MODEL_TABS[1:], ('All',) + MODEL_TAB_LABELS[1:]))
@@ -6241,7 +6353,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                     (''.join(job_rows + media_job_rows + [f'<tr><td>{esc(job["candidate_id"])}</td><td>{esc(job["status"])}</td><td>{esc(job["stage"])}</td><td>{esc(job["error"])}</td></tr>' for job in civitai_jobs])
                      if job_rows or media_job_rows or civitai_jobs else '<tr><td colspan="4">No download jobs yet.</td></tr>') + '</table></div></section>')
     language_panel = (search_section + '<h2 id="text-models">Recommended language models</h2>'
-                      '<p class="note">Top reviewed GGUF choices for this hardware. Downloading does not activate a model; use its installed row to activate it.</p>'
+                      '<p class="note">Top reviewed GGUF choices for this hardware. Engine compatibility is inferred from file type, model family, hardware, and locally installed images; a successful load confirms it. Downloading does not activate a model; use its installed row to activate it.</p>'
                       f'<form method="get" action="/models"><input type="hidden" name="tab" value="language"><label for="ablit">Abliterated preference</label> '
                       f'<select id="ablit" name="ablit"><option value="1"{selected_on}>Prefer abliterated</option><option value="0"{selected_off}>No preference</option></select>'
                       ' <button type="submit">Update recommendations</button></form>'
@@ -6270,7 +6382,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
         for item in hf_search.get('items', []):
             installed_here = all((Path('/app/media_models') / destination).is_file() for _, _, destination in item['files'])
             state = 'Installed' if installed_here else media_installing.get(item['id'], 'Available')
-            hf_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}</td>'
+            hf_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}<small class="note model-meta">Compatible engine: ComfyUI</small></td>'
                               f'<td>{esc(item["total_gb"])} GB</td><td>{"Manual ComfyUI workflow" if item.get("profile_role") == "manual" else "Candidate for Task profiles; load test required"}</td>'
                               f'<td>{esc(state)}</td><td><form method="post" action="/models/media/install">'
                               f'<input type="hidden" name="token" value="{esc(csrf)}"><input type="hidden" name="candidate" value="{esc(item["id"])}">'
@@ -6279,7 +6391,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
         owned_ids = {item['candidate_id'] for item in owned_in_role}
         installed_media = ''.join(
             f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}'
-            f'<br><small>{esc(item["destination"])}</small></td><td>Installed {esc(item["installed_at"])}; '
+            f'<br><small>{esc(item["destination"])}</small><small class="note model-meta">Compatible engine: ComfyUI</small></td><td>Installed {esc(item["installed_at"])}; '
             'use a compatible Task profile or manual ComfyUI workflow</td>'
             f'<td><a href="/profiles">Task profiles</a> · {comfy_link} '
             f'<details class="model-action-panel danger"><summary>Uninstall</summary>'
@@ -6289,7 +6401,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
             '<button type="submit">Uninstall</button></form></details></td></tr>'
             for item in owned_in_role)
         installed_media += ''.join(
-            f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["files"][0][0])}</td>'
+            f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["files"][0][0])}<small class="note model-meta">Compatible engine: ComfyUI</small></td>'
             '<td>Existing file; switcher ownership was not recorded</td>'
             f'<td><a href="/profiles">Task profiles</a> · {comfy_link}</td></tr>'
             for item in installed_items if item['id'] not in owned_ids)
@@ -6304,7 +6416,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
             button = (f'<form method="post" action="/models/civitai/install"><input type="hidden" name="token" value="{esc(csrf)}">'
                       f'<input type="hidden" name="role" value="{tab}"><input type="hidden" name="candidate" value="{esc(item["id"])}">'
                       f'<button type="submit"{" disabled" if state != "Available" else ""}>{"Download and install" if state == "Available" else esc(state)}</button></form>')
-            civitai_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br><a href="{esc(item["source_url"])}" target="_blank" rel="noopener noreferrer">Civitai source</a></td>'
+            civitai_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br><a href="{esc(item["source_url"])}" target="_blank" rel="noopener noreferrer">Civitai source</a><small class="note model-meta">Compatible engine: ComfyUI</small></td>'
                                    f'<td>{esc(item["base_model"])}</td><td>{esc(item["file"])}</td><td>{esc(item["size_gb"])} GB</td>'
                                    f'<td>{esc(profile_fit)}</td>'
                                    f'<td>{esc(state)}</td><td>{button}</td></tr>')
@@ -6318,7 +6430,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                       '<label><input type="checkbox" name="delete_ack" value="1" required> Delete this model file</label>'
                       '<button type="submit">Uninstall</button></form></details>')
             select_link = '<a href="/profiles">Select in profile</a>' if item.get('profile_ready') else comfy_link + ' · manual workflow'
-            civitai_installed_rows.append(f'<tr><td>{esc(item["name"])}<br><a href="{esc(item["source_url"])}" target="_blank" rel="noopener noreferrer">Civitai source</a></td>'
+            civitai_installed_rows.append(f'<tr><td>{esc(item["name"])}<br><a href="{esc(item["source_url"])}" target="_blank" rel="noopener noreferrer">Civitai source</a><small class="note model-meta">Compatible engine: ComfyUI</small></td>'
                                           f'<td>{esc(item["destination"])}</td><td>{esc(item["installed_at"])}</td>'
                                           f'<td>{select_link} {delete}</td></tr>')
         civitai_block = ''
@@ -6387,7 +6499,8 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                            f'<input type="hidden" name="role" value="{role}"><input type="hidden" name="model" value="{esc(model)}">'
                            '<label><input type="checkbox" name="delete_ack" value="1" required> Delete cached weights</label>'
                            '<button type="submit">Uninstall</button></form></details>')
-            return (f'<tr><td>{esc("Whisper " if role == "transcription" else "Piper ")}{esc(model)}</td>'
+            return (f'<tr><td>{esc("Whisper " if role == "transcription" else "Piper ")}{esc(model)}'
+                    f'<small class="note model-meta">Compatible engine: {"faster-whisper CPU worker" if role == "transcription" else "Piper CPU worker"}</small></td>'
                     f'<td>{hugging_face_source(repo)}</td><td>{esc(status)}</td><td>{action}</td></tr>')
         known = {item['model'] for item in found.get('items', [])}
         search_rows = ''.join(row(item['model'], item['repo'], True) for item in found.get('items', []))
@@ -6763,6 +6876,7 @@ import urllib.request
 import uuid
 
 from benchmarks import MODELS, docker_api, docker_stream_text
+from engine_runtime import strata_image
 
 
 IMAGE = "ghcr.io/ggml-org/llama.cpp:server-cuda13"
@@ -6996,6 +7110,231 @@ class EngineUpdates:
             self._job(job_id, status="completed", stage="engine updated; managed models update when next selected",
                       ended_at=utc_now())
         except Exception as exc:
+            self._job(job_id, status="failed", stage="failed", ended_at=utc_now(),
+                      error=f"{type(exc).__name__}: {str(exc)[:500]}")
+        finally:
+            with self.lock:
+                self.busy = False
+                self.check["checked_at"] = None
+            self.check_async(force=True)
+
+
+class StrataUpdates:
+    """Pull a GPU-matched Strata image and roll back a live model on failure."""
+
+    def __init__(self, db_path, manager):
+        self.db_path = db_path
+        self.manager = manager
+        self.lock = threading.Lock()
+        self.checking = False
+        self.busy = False
+        self.check = {"checked_at": None, "update_available": None, "current_image": None,
+                      "latest_image": None, "error": None, "flavor": None}
+        with self.connect() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS strata_update_jobs (
+                id TEXT PRIMARY KEY, started_at TEXT NOT NULL, ended_at TEXT, status TEXT NOT NULL,
+                stage TEXT NOT NULL, old_image TEXT, new_image TEXT, error TEXT,
+                model_name TEXT, backup_name TEXT, flavor TEXT,
+                was_running INTEGER NOT NULL DEFAULT 0)""")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(strata_update_jobs)")}
+            for name, definition in (("model_name", "TEXT"), ("backup_name", "TEXT"),
+                                     ("flavor", "TEXT"), ("was_running", "INTEGER NOT NULL DEFAULT 0")):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE strata_update_jobs ADD COLUMN {name} {definition}")
+        self._recover_interrupted()
+
+    def _recover_interrupted(self):
+        with self.connect() as db:
+            jobs = [dict(row) for row in db.execute("SELECT * FROM strata_update_jobs WHERE status='running'")]
+        for job in jobs:
+            stage = "controller restarted"
+            error = None
+            name, backup = job.get("model_name"), job.get("backup_name")
+            if name and backup:
+                try:
+                    docker_api("GET", "/containers/" + backup + "/json")
+                except RuntimeError:
+                    pass  # The old container was never renamed, or the update committed.
+                else:
+                    try:
+                        try:
+                            docker_api("DELETE", "/containers/" + name + "?force=1")
+                        except RuntimeError:
+                            pass
+                        docker_api("POST", "/containers/" + backup + "/rename?name=" + name)
+                        if job["was_running"]:
+                            docker_api("POST", "/containers/" + name + "/start")
+                        if job.get("flavor") and job.get("old_image"):
+                            self.manager.restore_strata_image(job["flavor"], job["old_image"])
+                        stage = "controller restarted; previous Strata container restored"
+                    except Exception as exc:
+                        error = f"Recovery failed: {type(exc).__name__}: {str(exc)[:300]}"
+            self._job(job["id"], status="interrupted", ended_at=utc_now(), stage=stage, error=error)
+
+    def connect(self):
+        db = sqlite3.connect(self.db_path, timeout=20)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def _job(self, job_id, **values):
+        with self.connect() as db:
+            db.execute("UPDATE strata_update_jobs SET " + ", ".join(key + "=?" for key in values) + " WHERE id=?",
+                       (*values.values(), job_id))
+
+    def status(self):
+        with self.lock:
+            result = {**self.check, "checking": self.checking, "busy": self.busy}
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM strata_update_jobs ORDER BY started_at DESC LIMIT 1").fetchone()
+        result["job"] = dict(row) if row else None
+        result["installed_models"] = sum(item.get("engine") == "strata" for item in self.manager.installed())
+        return result
+
+    @staticmethod
+    def registry_digest(tag):
+        token_url = "https://ghcr.io/token?" + urllib.parse.urlencode(
+            {"scope": "repository:niko1221/strata:pull", "service": "ghcr.io"})
+        with urllib.request.urlopen(token_url, timeout=20) as response:
+            token = json.load(response)["token"]
+        request = urllib.request.Request("https://ghcr.io/v2/niko1221/strata/manifests/" + tag,
+            headers={"Authorization": "Bearer " + token,
+                     "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json",
+                     "User-Agent": "local-ai-model-switcher/2"})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            digest = response.headers.get("Docker-Content-Digest")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest or ""):
+            raise ValueError("GHCR did not provide a Strata image digest")
+        return digest
+
+    def check_async(self, force=False):
+        with self.lock:
+            if self.checking or self.busy:
+                return False
+            checked = self.check.get("checked_at")
+            if not force and checked:
+                try:
+                    if dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(checked) < CHECK_INTERVAL:
+                        return False
+                except ValueError:
+                    pass
+            self.checking = True
+        threading.Thread(target=self._check, daemon=True).start()
+        return True
+
+    def _check(self):
+        try:
+            hardware = self.manager.hardware()
+            baseline = strata_image(hardware)
+            current = self.manager.selected_strata_image(hardware)
+            flavor = baseline.rsplit(":", 1)[1].split("-", 1)[1]
+            current_digest = (current.split("@", 1)[1] if "@" in current else
+                              self.registry_digest(current.rsplit(":", 1)[1]))
+            latest_digest = self.registry_digest("latest-" + flavor)
+            result = {"checked_at": utc_now(), "update_available": current_digest != latest_digest,
+                      "current_image": current, "latest_image": "ghcr.io/niko1221/strata@" + latest_digest,
+                      "error": None, "flavor": flavor}
+        except Exception as exc:
+            result = {"checked_at": utc_now(), "update_available": None, "current_image": None,
+                      "latest_image": None, "error": f"{type(exc).__name__}: {str(exc)[:180]}", "flavor": None}
+        with self.lock:
+            self.check = result
+            self.checking = False
+
+    def start_update(self):
+        with self.lock:
+            if self.busy or self.checking:
+                raise RuntimeError("Strata check or update already running")
+            if not self.check.get("update_available"):
+                raise ValueError("No Strata update is detected; check again first")
+            hardware = self.manager.hardware()
+            old = self.manager.selected_strata_image(hardware)
+            if old != self.check["current_image"]:
+                raise ValueError("Selected Strata image changed; check again")
+            new = self.check["latest_image"]
+            job_id = str(uuid.uuid4())
+            with self.connect() as db:
+                db.execute("INSERT INTO strata_update_jobs(id,started_at,status,stage,old_image,new_image,flavor) "
+                           "VALUES(?,?,?,?,?,?,?)", (job_id, utc_now(), "running", "queued", old, new,
+                                                        self.check["flavor"]))
+            self.busy = True
+        threading.Thread(target=self._update, args=(job_id, hardware, old, new), daemon=True).start()
+        return job_id
+
+    def _wait_ready(self, name):
+        for _ in range(120):
+            state = docker_api("GET", "/containers/" + name + "/json")["State"]
+            if state.get("Status") in ("exited", "dead"):
+                raise RuntimeError("Updated Strata container exited while loading")
+            try:
+                request = urllib.request.Request("http://" + name + ":8080/v1/models",
+                    headers={"Authorization": "Bearer " + self.manager.api_key})
+                with urllib.request.urlopen(request, timeout=4) as response:
+                    payload = json.load(response)
+                if any(item.get("id") for item in payload.get("data", []) if isinstance(item, dict)):
+                    return
+            except (OSError, ValueError, KeyError):
+                pass
+            time.sleep(3)
+        raise TimeoutError("Updated Strata model did not become ready within six minutes")
+
+    def _update(self, job_id, hardware, old, new):
+        name = backup = None
+        was_running = False
+        staged = False
+        try:
+            self._job(job_id, stage="downloading Strata image")
+            self.manager._ensure_image(new)
+            for item in self.manager.installed():
+                if item.get("engine") != "strata":
+                    continue
+                state = docker_api("GET", "/containers/" + item["container"] + "/json")["State"]
+                if state.get("Running"):
+                    name, was_running = item["container"], True
+                    backup = name + "-strata-update-" + job_id[:8]
+                    self._job(job_id, model_name=name, backup_name=backup, was_running=1)
+                    self._job(job_id, stage="stopping active Strata model")
+                    docker_api("POST", "/containers/" + name + "/stop?t=120")
+                    docker_api("POST", "/containers/" + name + "/rename?name=" + backup)
+                    staged = True
+                    self._job(job_id, stage="starting new Strata image")
+                    docker_api("POST", "/containers/create?name=" + name,
+                               self.manager.serving_config(item["filename"], item["alias"], item["context_tokens"],
+                                   image=new, parallel_slots=item["parallel_slots"], runtime=item["runtime"], hardware=hardware,
+                                   model_format=item["format"], engine="strata", repo=item["repo"],
+                                   hybrid_enabled=bool(item["hybrid_enabled"])))
+                    docker_api("POST", "/containers/" + name + "/start")
+                    self._job(job_id, stage="checking updated model readiness")
+                    self._wait_ready(name)
+                    break
+            self.manager.save_strata_image(hardware, new)
+            if staged:
+                try:
+                    docker_api("DELETE", "/containers/" + backup + "?force=1")
+                except RuntimeError:
+                    pass
+            stage = ("Strata updated; stopped models update when next activated" if staged or
+                     any(item.get("engine") == "strata" for item in self.manager.installed()) else
+                     "Strata image downloaded; load-test when a compatible model is activated")
+            self._job(job_id, status="completed", stage=stage,
+                      ended_at=utc_now())
+        except Exception as exc:
+            if staged:
+                self._job(job_id, stage="restoring previous Strata container")
+                try:
+                    if name:
+                        docker_api("DELETE", "/containers/" + name + "?force=1")
+                    docker_api("POST", "/containers/" + backup + "/rename?name=" + name)
+                    if was_running:
+                        docker_api("POST", "/containers/" + name + "/start")
+                    flavor = strata_image(hardware).rsplit(":", 1)[1].split("-", 1)[1]
+                    self.manager.restore_strata_image(flavor, old)
+                except Exception as rollback_exc:
+                    exc = RuntimeError(f"{exc}; rollback also failed: {rollback_exc}")
+            elif was_running and name:
+                try:
+                    docker_api("POST", "/containers/" + name + "/start")
+                except RuntimeError:
+                    pass
             self._job(job_id, status="failed", stage="failed", ended_at=utc_now(),
                       error=f"{type(exc).__name__}: {str(exc)[:500]}")
         finally:
