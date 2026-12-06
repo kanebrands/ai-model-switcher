@@ -78,16 +78,49 @@ VULKAN_GGUF_IMAGE = "ghcr.io/ggml-org/llama.cpp:server-vulkan"
 VLLM_CUDA_IMAGE = "vllm/vllm-openai:latest"
 VLLM_CPU_IMAGE = "vllm/vllm-openai-cpu:latest-x86_64"
 DOWNLOAD_IMAGE = "python:3.12-alpine"
-DOWNLOAD_SCRIPT = """import json, pathlib, sys, urllib.parse, urllib.request
+DOWNLOAD_SCRIPT = """import errno, http.client, json, pathlib, sys, time, urllib.error, urllib.parse, urllib.request
 base, target, manifest = sys.argv[1:]
 for item in json.loads(manifest):
     path = pathlib.Path(target) / item['path']
     path.parent.mkdir(parents=True, exist_ok=True)
     url = base + '/' + urllib.parse.quote(item['path'], safe='/')
-    request = urllib.request.Request(url, headers={'User-Agent': 'local-ai-model-switcher/2'})
-    with urllib.request.urlopen(request, timeout=90) as response, path.open('wb') as output:
-        while chunk := response.read(4 * 1024 * 1024):
-            output.write(chunk)
+    expected = item['size']
+    for attempt in range(20):
+        current = path.stat().st_size if path.exists() else 0
+        if current > expected:
+            path.unlink()
+            current = 0
+        if current == expected:
+            break
+        headers = {'User-Agent': 'local-ai-model-switcher/2'}
+        if current:
+            headers['Range'] = 'bytes=' + str(current) + '-'
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=90) as response:
+                if current and (response.status != 206 or not (response.headers.get('Content-Range') or '').startswith('bytes ' + str(current) + '-')):
+                    raise ValueError('Hugging Face did not honor the resume range for ' + item['path'])
+                with path.open('ab' if current else 'wb') as output:
+                    while chunk := response.read(4 * 1024 * 1024):
+                        output.write(chunk)
+            if path.stat().st_size == expected:
+                break
+            if path.stat().st_size > expected:
+                raise ValueError('Hugging Face sent more bytes than expected for ' + item['path'])
+            print('Connection ended early for', item['path'], 'at', path.stat().st_size, 'of', expected, 'bytes', flush=True)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (408, 429, 500, 502, 503, 504):
+                raise
+            print('Temporary HTTP', exc.code, 'for', item['path'], 'at byte', current, flush=True)
+        except (OSError, http.client.HTTPException) as exc:
+            if isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.ENOSPC, errno.EROFS):
+                raise
+            print('Interrupted', item['path'], 'at byte', path.stat().st_size if path.exists() else 0,
+                  type(exc).__name__, str(exc)[:150], flush=True)
+        if attempt == 19:
+            raise RuntimeError('Download retries exhausted for ' + item['path'] +
+                               ' at ' + str(path.stat().st_size if path.exists() else 0) + ' of ' + str(expected) + ' bytes')
+        time.sleep(min(2 ** min(attempt, 5), 30))
     print('Downloaded', item['path'], path.stat().st_size, 'bytes', flush=True)
 """
 NATIVE_CONTEXT = {"gpt-oss-20b": 131072}
@@ -107,6 +140,17 @@ def context_for_hardware(candidate, size_bytes, vram_mib):
 
 def now():
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def download_exit_error(state, raw=b""):
+    """Preserve the actual container exit reason before Docker removes it."""
+    reason = f"container exited with code {state.get('ExitCode', '?')}"
+    if state.get("OOMKilled"):
+        reason += " (out of memory)"
+    lines = [line.strip() for line in docker_stream_text(raw).splitlines() if line.strip()]
+    if lines:
+        reason += "; " + " | ".join(lines[-3:])[-550:]
+    return reason
 
 
 def hub_metadata(candidate):
@@ -803,7 +847,7 @@ class ModelManager:
                           "/resolve/" + metadata["revision"])
             config = {"Image": DOWNLOAD_IMAGE, "Cmd": ["python", "-c", DOWNLOAD_SCRIPT, source_url,
                       "/models/" + stage_dir, json.dumps(files)],
-                      "HostConfig": {"Binds": [self.host_dir + ":/models"], "NetworkMode": "bridge", "Memory": 512 * 2**20}}
+                      "HostConfig": {"Binds": [self.host_dir + ":/models"], "NetworkMode": "bridge"}}
             downloader = docker_api("POST", "/containers/create?name=" + name, config)["Id"]
             self._check_download(job_id)
             docker_api("POST", f"/containers/{downloader}/start")
@@ -812,7 +856,11 @@ class ModelManager:
                 state = docker_api("GET", f"/containers/{downloader}/json")["State"]
                 if not state.get("Running"):
                     if state.get("ExitCode") != 0:
-                        raise RuntimeError("Hugging Face download failed; inspect the download container logs")
+                        try:
+                            raw = docker_api("GET", f"/containers/{downloader}/logs?stdout=1&stderr=1&tail=30")
+                        except RuntimeError:
+                            raw = b""
+                        raise RuntimeError("Hugging Face download failed: " + download_exit_error(state, raw))
                     break
                 if tick % 6 == 0:
                     received = 0
@@ -882,7 +930,7 @@ class ModelManager:
                 self._job(job_id, status="cancelled", stage="cancelled; partial download removed", ended_at=now())
                 shutil.rmtree(os.path.join(self.model_dir, stage_dir), ignore_errors=True)
             else:
-                self._job(job_id, status="failed", stage="failed", ended_at=now(), error=f"{type(exc).__name__}: {str(exc)[:250]}")
+                self._job(job_id, status="failed", stage="failed", ended_at=now(), error=f"{type(exc).__name__}: {str(exc)[:750]}")
         finally:
             for container_id in (downloader, serving):
                 if container_id:
