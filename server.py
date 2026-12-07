@@ -845,8 +845,7 @@ class Handler(BaseHTTPRequestHandler):
                             '<button type="submit">Test and save context</button></form>' if choices else
                             '<p>No different supported context preset is available for this model.</p>')
         else:
-            context_form = ('<p>Strata uses the saved context shown above. Context retuning for Strata is not yet available here.</p>'
-                            if active_engine() == "strata" else '<p>Start one model to tune its context.</p>')
+            context_form = '<p>Start one model to tune its context.</p>'
         if context_status["busy"]:
             context_form = '<p>Context test running. Progress updates above without reloading this page.</p>'
         states = (("cpu-tiny", "Qwen3 0.6B CPU", cpu_tiny_state),

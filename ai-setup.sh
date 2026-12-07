@@ -1801,8 +1801,7 @@ class Handler(BaseHTTPRequestHandler):
                             '<button type="submit">Test and save context</button></form>' if choices else
                             '<p>No different supported context preset is available for this model.</p>')
         else:
-            context_form = ('<p>Strata uses the saved context shown above. Context retuning for Strata is not yet available here.</p>'
-                            if active_engine() == "strata" else '<p>Start one model to tune its context.</p>')
+            context_form = '<p>Start one model to tune its context.</p>'
         if context_status["busy"]:
             context_form = '<p>Context test running. Progress updates above without reloading this page.</p>'
         states = (("cpu-tiny", "Qwen3 0.6B CPU", cpu_tiny_state),
@@ -9709,11 +9708,17 @@ class ContextTuner:
         inspect = docker_api("GET", "/containers/" + container + "/json")
         if not inspect["State"].get("Running"):
             return None
-        if inspect["Config"].get("Labels", {}).get("local-ai.engine") == "strata":
-            return None  # The llama.cpp Compose tuner cannot edit Strata's environment.
-        flag, tokens = context_flag(inspect["Config"]["Cmd"])
+        engine = inspect["Config"].get("Labels", {}).get("local-ai.engine")
+        if engine == "strata":
+            env = dict(item.split("=", 1) for item in inspect["Config"].get("Env", []) if "=" in item)
+            tokens = int(env["CONTEXT"])
+            slots = int(env.get("PARALLEL", 1))
+            flag = "CONTEXT"
+        else:
+            flag, tokens = context_flag(inspect["Config"]["Cmd"])
+            slots = parallel_slots(inspect["Config"]["Cmd"])
         return {"mode": mode, "container": container, "flag": flag, "tokens": tokens,
-                "slots": parallel_slots(inspect["Config"]["Cmd"]),
+                "slots": slots, "engine": engine,
                 "alias": MODELS[mode][0]}
 
     def start(self, mode, tokens):
@@ -9775,7 +9780,11 @@ class ContextTuner:
             try:
                 inspect = docker_api("GET", "/containers/" + current["container"] + "/json")
                 health = (inspect["State"].get("Health") or {}).get("Status")
-                _, actual = context_flag(inspect["Config"]["Cmd"])
+                if current.get("engine") == "strata":
+                    env = dict(item.split("=", 1) for item in inspect["Config"].get("Env", []) if "=" in item)
+                    actual = int(env["CONTEXT"])
+                else:
+                    _, actual = context_flag(inspect["Config"]["Cmd"])
                 if (inspect["State"].get("Running") and actual == tokens and
                         (old_id is None or inspect["Id"] != old_id) and health != "unhealthy"):
                     request = urllib.request.Request("http://nginx:8080/v1/models",
@@ -9814,7 +9823,8 @@ class ContextTuner:
                                                              row["parallel_slots"], row.get("runtime", "gpu"),
                                                              row.get("format", "gguf"),
                                                              cpu_offload_gb=row.get("cpu_offload_gb", 0),
-                                                             hybrid_enabled=bool(row.get("hybrid_enabled", 1))))
+                                                             hybrid_enabled=bool(row.get("hybrid_enabled", 1)),
+                                                             engine=row.get("engine", "llama_cpp"), repo=row["repo"]))
                 docker_api("POST", "/containers/" + current["container"] + "/start")
             self._job(job_id, stage="waiting for model readiness")
             if not self._wait_ready(current, tokens, old_id):

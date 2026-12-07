@@ -51,6 +51,32 @@ class ContextTuningTests(unittest.TestCase):
         self.assertEqual(current["tokens"], 32768)
         self.assertEqual(current["alias"], "local-gemma4-ablit")
 
+    def test_strata_context_is_tunable_and_recreated_with_same_engine(self):
+        mode = "hf-example"
+        container = "local-ai-example"
+        with patch.dict("context_tuning.MODELS", {mode: ("local-example", container)}):
+            inspect = {"State": {"Running": True}, "Config": {
+                "Labels": {"local-ai.engine": "strata"},
+                "Env": ["CONTEXT=32768", "PARALLEL=1"]}}
+            with patch("context_tuning.docker_api", return_value=inspect):
+                current = self.tuner.active(mode)
+            self.assertEqual((current["tokens"], current["slots"], current["engine"]),
+                             (32768, 1, "strata"))
+            with self.tuner.connect() as db:
+                db.execute("INSERT INTO context_jobs(id,mode,previous_tokens,requested_tokens,started_at,status,stage) "
+                           "VALUES(?,?,?,?,?,?,?)", ("job", mode, 32768, 65536, "2026-12-06", "running", "queued"))
+            row = {"candidate_id": "example", "container": container, "filename": "hf-example",
+                   "alias": "local-example", "parallel_slots": 1, "runtime": "gpu", "format": "strata-pack",
+                   "engine": "strata", "repo": "strata-engine/Qwen4-35B-A3B-Strata"}
+            with patch("context_tuning.docker_api", return_value={"Image": "image", "Id": "old"}), \
+                 patch.object(self.manager, "installed", return_value=[row]), \
+                 patch.object(self.manager, "serving_config", return_value={"Image": "image"}) as config, \
+                 patch.object(self.tuner, "_wait_ready", return_value=True):
+                self.tuner._run("job", current, 65536)
+            self.assertEqual(config.call_args.kwargs["engine"], "strata")
+            self.assertEqual(config.call_args.kwargs["repo"], row["repo"])
+            self.assertEqual(self.tuner.status()["job"]["status"], "completed")
+
     def test_only_completed_matching_hardware_is_labeled_tuned(self):
         with self.tuner.connect() as db:
             db.execute("INSERT INTO context_jobs(id,mode,previous_tokens,requested_tokens,started_at,ended_at,status,stage,hardware_fingerprint) "
