@@ -19,7 +19,7 @@ USER_AGENT = {"User-Agent": "local-ai-model-switcher/2"}
 MAX_RESULTS = 10
 SEARCH_RESULTS = 200
 STRATA_REPO_LIMIT = 120
-STRATA_SEARCH_TERMS = ("Qwen3.6-35B-A3B", "Qwen3.8-Flash-Next", "Inkling-2-Mini")
+STRATA_SEARCH_TERMS = ("Qwen4-35B-A3B-Strata", "Qwen3.6-35B-A3B", "Qwen3.8-Flash-Next", "Inkling-2-Mini")
 SEARCH_ENGINES = ("any", "llama_cpp", "strata", "vllm")
 REPO_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}"
 MIN_ENGINE_BUILD = {"inkling-2-mini": 12600}
@@ -180,7 +180,8 @@ class CatalogDiscovery:
                         raise ValueError("Hugging Face search returned an unexpected response")
                     for summary in summaries:
                         repo = summary.get("id", "")
-                        if (not isinstance(repo, str) or repo in seen or "gguf" not in repo.lower() or
+                        if (not isinstance(repo, str) or repo in seen or
+                                "gguf" not in repo.lower() and repo != "strata-engine/Qwen4-35B-A3B-Strata" or
                                 not all(term in repo.lower() for term in terms)):
                             continue
                         seen.add(repo)
@@ -212,6 +213,8 @@ class CatalogDiscovery:
                 lower = repo.lower()
                 minimum = max((build for family, build in MIN_ENGINE_BUILD.items() if family in lower), default=0)
                 artifacts = artifact_sets(info.get("siblings", []), info.get("config"))
+                if repo != "strata-engine/Qwen4-35B-A3B-Strata" or hardware.get("gpu_provider") == "intel":
+                    artifacts = [entry for entry in artifacts if entry["format"] != "strata-pack"]
                 return [{"id": candidate_id(repo, entry["file"]), "name": repo.split("/", 1)[1],
                          "repo": repo, "file": entry["file"], "files": entry["files"],
                          "format": entry["format"], "quantization": entry.get("quantization", ""),
@@ -226,7 +229,7 @@ class CatalogDiscovery:
                         if ((engine == "any") or
                             (engine == "llama_cpp" and entry["format"].startswith("gguf")) or
                             (engine == "vllm" and entry["format"] == "safetensors") or
-                            (engine == "strata" and entry["format"] == "gguf" and
+                            (engine == "strata" and entry["format"] in ("gguf", "strata-pack") and
                              strata_family(repo, entry["file"], entry["format"]))) ]
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                 batches = list(pool.map(inspect, repos[:STRATA_REPO_LIMIT if engine == "strata" else 20]))
@@ -359,7 +362,10 @@ class CatalogDiscovery:
             return None
         if (not re.fullmatch(REPO_PATTERN, item["repo"]) or
                 not (SAFE_PATH.fullmatch(item["file"]) and item["file"].lower().endswith(".gguf") or
-                     item.get("format") == "safetensors" and item["file"] == "config.json") or
+                     item.get("format") == "safetensors" and item["file"] == "config.json" or
+                     item.get("format") == "strata-pack" and
+                     item["repo"] == "strata-engine/Qwen4-35B-A3B-Strata" and
+                     re.fullmatch(r"Qwen4-35B-A3B-(?:Compact|Balanced|Ultra)\.strata", item["file"])) or
                 candidate_id(item["repo"], item["file"]) != item["id"]):
             return None
         return {**item, "active_b": 0, "moe": False, "features": "Model capabilities unverified", "priority": 0}

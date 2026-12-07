@@ -363,6 +363,7 @@ def switch(target, internal=False, engine=None):
         change = None
         backup = None
         change_requested = False
+        started_here = False
         if engine is not None and target.startswith("hf-"):
             row = next((item for item in MODEL_MANAGER.installed() if item["candidate_id"] == target[3:]), None)
             if not row or engine not in model_views.selectable_engines(row, MODEL_MANAGER.hardware()):
@@ -395,7 +396,8 @@ def switch(target, internal=False, engine=None):
                 change = MODEL_MANAGER.prepare_engine_change(target, engine)
             if not running(start_name):
                 docker("POST", f"/containers/{start_name}/start")
-            if change:
+                started_here = True
+            if change or (started_here and target.startswith("hf-") and active_engine(target) == "strata"):
                 for _ in range(180):
                     state = workload_state(start_name)
                     if state.startswith(("exited", "dead")):
@@ -420,6 +422,11 @@ def switch(target, internal=False, engine=None):
             except Exception:
                 pass
         except Exception:
+            if started_here and running(start_name):
+                try:
+                    docker("POST", f"/containers/{start_name}/stop?t=120")
+                except Exception:
+                    pass
             if change:
                 MODEL_MANAGER.finish_engine_change(change, False)
             else:

@@ -51,6 +51,20 @@ class ModelUninstallTests(unittest.TestCase):
         self.assertNotIn("hf-" + self.candidate, MODELS)
         self.assertTrue(any(call.args[0] == "DELETE" for call in docker.call_args_list))
 
+    def test_removes_stopped_native_strata_pack_as_one_verified_folder(self):
+        self.install_row("hf-test-owned-model", "strata-pack")
+        folder = pathlib.Path(self.temp.name, "hf-test-owned-model")
+        folder.mkdir()
+        (folder / "model.strata").write_bytes(b"pack")
+        (folder / "table.gguf").write_bytes(b"table")
+        with self.manager.connect() as db:
+            db.execute("UPDATE installed_models SET files_json=? WHERE candidate_id=?",
+                       (json.dumps([{"path": "model.strata"}, {"path": "table.gguf"}]), self.candidate))
+        with patch("model_catalog.docker_api", return_value={"State": {"Running": False}}):
+            self.manager.uninstall(self.candidate, self.alias)
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.manager.installed(), [])
+
     def test_refuses_running_model_without_changes(self):
         self.install_row()
         target = pathlib.Path(self.temp.name, "owned.gguf")

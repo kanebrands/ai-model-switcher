@@ -2,11 +2,15 @@
 import math
 import re
 
-STRATA_VERSION = "0.2.20"
+STRATA_VERSION = "0.2.28"
 
 
 def strata_family(repo, filename, model_format):
     """Only offer families documented by Strata; loading still verifies the pack."""
+    if (model_format == "strata-pack" and repo == "strata-engine/Qwen4-35B-A3B-Strata" and
+            (re.fullmatch(r"hf-[a-z0-9-]+", filename) or
+             re.fullmatch(r"Qwen4-35B-A3B-(?:Compact|Balanced|Ultra)\.strata", filename))):
+        return "qwen4-35b-a3b"
     if model_format != "gguf":
         return None
     name = (repo + " " + filename).lower().replace("_", "-")

@@ -27,9 +27,26 @@ def artifact_sets(siblings, config=None):
     """Return complete GGUF sets and one supported Safetensors snapshot."""
     files = {row["path"]: row for raw in siblings if (row := file_record(raw))}
     result = []
+    # The native Qwen4 packs require a companion PLE table. Never offer the
+    # table as a standalone language model or mix different pack tiers.
+    ple_q4 = files.get("Qwen4-35B-A3B-PLE-Q4.gguf")
+    ple_q8 = files.get("Qwen4-35B-A3B-PLE-Q8_0.gguf")
+    tokenizer_names = ("tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json",
+                       "tokenizer/chat_template.jinja", "tokenizer/generation_config.json")
+    tokenizer = [files.get(name) for name in tokenizer_names]
+    if ple_q4 and ple_q8 and ple_q4["sha256"] and ple_q8["sha256"] and all(tokenizer):
+        for tier in ("Compact", "Balanced", "Ultra"):
+            pack = files.get(f"Qwen4-35B-A3B-{tier}.strata")
+            if pack and pack["sha256"]:
+                parts = [pack, ple_q4, ple_q8, *tokenizer]
+                result.append({"format": "strata-pack", "file": pack["path"], "files": parts,
+                               "size": sum(part["size"] for part in parts),
+                               "sha256": hashlib.sha256("".join(
+                                   f'{part["path"]}:{part["sha256"] or part["size"]}' for part in parts).encode()).hexdigest()})
     shards = {}
     for name, row in files.items():
-        if not name.lower().endswith(".gguf") or "mmproj" in name.lower() or not row["sha256"]:
+        if (not name.lower().endswith(".gguf") or "mmproj" in name.lower() or
+                re.search(r"-PLE-Q(?:4|8_0)\.gguf$", name, re.I) or not row["sha256"]):
             continue
         match = SHARD.fullmatch(name)
         if match:

@@ -12,9 +12,45 @@ with patch.dict(os.environ, {"BENCHMARK_API_KEY": "legacy-test-key"}):
 from model_catalog import ModelManager
 from model_views import activate_form, compatible_engines, selectable_engines, index as models_page
 from engine_updates import StrataUpdates
+from model_artifacts import artifact_sets
 
 
 class EngineSwitchingTests(unittest.TestCase):
+    def test_native_qwen4_pack_requires_ple_and_uses_strata_only(self):
+        files = [
+            {"rfilename": "Qwen4-35B-A3B-Balanced.strata", "size": 22_636_199_936,
+             "lfs": {"sha256": "a" * 64}},
+            {"rfilename": "Qwen4-35B-A3B-PLE-Q4.gguf", "size": 11_520_226_288,
+             "lfs": {"sha256": "b" * 64}},
+            {"rfilename": "Qwen4-35B-A3B-PLE-Q8_0.gguf", "size": 21_760_423_792,
+             "lfs": {"sha256": "c" * 64}},
+            *({"rfilename": "tokenizer/" + name, "size": 1000}
+              for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
+                           "generation_config.json")),
+        ]
+        entries = artifact_sets(files)
+        pack = next(item for item in entries if item["format"] == "strata-pack")
+        self.assertEqual(pack["size"], 55_916_854_016)
+        self.assertFalse(any(item["format"] == "gguf" for item in entries))
+        self.assertFalse(any(item["format"] == "strata-pack" for item in artifact_sets(files[:1])))
+        self.assertFalse(any(item["format"] == "strata-pack" for item in artifact_sets(files[:-1])))
+        self.assertFalse(any(item["format"] == "strata-pack" for item in artifact_sets(files[:2] + files[3:])))
+        hardware = {"gpu": "RTX 3090", "gpu_provider": "nvidia", "driver_version": "580.196.07"}
+        item = {"repo": "strata-engine/Qwen4-35B-A3B-Strata", "filename": "hf-discovered-example",
+                "format": "strata-pack"}
+        self.assertEqual(selectable_engines(item, hardware), ("strata",))
+        self.assertEqual(strata_family(item["repo"], pack["file"], pack["format"]), "qwen4-35b-a3b")
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "MODEL_DIR": folder, "MODEL_HOST_DIR": folder, "MODEL_NETWORK": "test"}):
+            manager = ModelManager(folder + "/benchmarks.db", "x" * 24)
+            os.mkdir(folder + "/hf-discovered-example")
+            open(folder + "/hf-discovered-example/Qwen4-35B-A3B-Balanced.strata", "wb").close()
+            config = manager.serving_config("hf-discovered-example", "local-qwen4", 32768,
+                engine="strata", repo=item["repo"], model_format="strata-pack", hardware=hardware)
+        self.assertIn("MODEL_PATH=/models/hf-discovered-example", config["Env"])
+        self.assertIn("MODEL=Balanced", config["Env"])
+        self.assertIn("FAMILY=qwen4-35b-a3b", config["Env"])
+
     def test_strata_is_offered_only_for_documented_single_gguf_families(self):
         self.assertEqual(strata_family("owner/Huihui-Qwen3.6-35B-A3B-GGUF", "model.Q3_K.gguf", "gguf"), "qwen36")
         self.assertEqual(strata_family("unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q4_K_XL.gguf", "gguf"), "inkling-2-mini")

@@ -1319,6 +1319,7 @@ def switch(target, internal=False, engine=None):
         change = None
         backup = None
         change_requested = False
+        started_here = False
         if engine is not None and target.startswith("hf-"):
             row = next((item for item in MODEL_MANAGER.installed() if item["candidate_id"] == target[3:]), None)
             if not row or engine not in model_views.selectable_engines(row, MODEL_MANAGER.hardware()):
@@ -1351,7 +1352,8 @@ def switch(target, internal=False, engine=None):
                 change = MODEL_MANAGER.prepare_engine_change(target, engine)
             if not running(start_name):
                 docker("POST", f"/containers/{start_name}/start")
-            if change:
+                started_here = True
+            if change or (started_here and target.startswith("hf-") and active_engine(target) == "strata"):
                 for _ in range(180):
                     state = workload_state(start_name)
                     if state.startswith(("exited", "dead")):
@@ -1376,6 +1378,11 @@ def switch(target, internal=False, engine=None):
             except Exception:
                 pass
         except Exception:
+            if started_here and running(start_name):
+                try:
+                    docker("POST", f"/containers/{start_name}/stop?t=120")
+                except Exception:
+                    pass
             if change:
                 MODEL_MANAGER.finish_engine_change(change, False)
             else:
@@ -4592,6 +4599,19 @@ def model_display_name(item):
     repo = re.sub(r"[-_]GGUF$", "", repo, flags=re.I)
     name = re.sub(r"[-_]+", " ", repo).strip() or "Hugging Face model"
     filename = item.get("filename") or item.get("file") or ""
+    if item.get("format") == "strata-pack":
+        manifest = item.get("files_json") or "[]"
+        try:
+            files = json.loads(manifest) if isinstance(manifest, str) else manifest
+        except (ValueError, TypeError):
+            files = []
+        tier = next((match.group(1) for part in files if isinstance(part, dict)
+                     if (match := re.fullmatch(r"Qwen4-35B-A3B-(Compact|Balanced|Ultra)\.strata",
+                                               part.get("path", "")))), None)
+        if not tier:
+            match = re.fullmatch(r"Qwen4-35B-A3B-(Compact|Balanced|Ultra)\.strata", filename)
+            tier = match.group(1) if match else None
+        return name + (" · " + tier if tier else "")
     variant = re.search(r"(?:^|[-_.])(IQ\d_[A-Za-z0-9_]+|Q\d_[A-Za-z0-9_]+|BF16|F16|FP16)(?=\.gguf$|[-_.])",
                         filename, re.I)
     return name + (" · " + variant.group(1).upper() if variant else "")
@@ -4604,6 +4624,10 @@ def preferred_alias(candidate, used_aliases=()):
     variant = re.search(r"(?:^|[-_.])(IQ\d_[A-Za-z0-9_]+|Q\d_[A-Za-z0-9_]+|BF16|F16|FP16)(?=\.gguf$|[-_.])",
                         candidate.get("file", ""), re.I)
     suffix = re.sub(r"[^a-z0-9]+", "-", variant.group(1).lower()).strip("-") if variant else ""
+    if candidate.get("format") == "strata-pack":
+        tier = re.fullmatch(r"Qwen4-35B-A3B-(Compact|Balanced|Ultra)\.strata",
+                            candidate.get("file", ""))
+        suffix = tier.group(1).lower() if tier else suffix
     alias = "local-" + stem + ("-" + suffix if suffix else "")
     if alias in used_aliases:
         alias = alias[:55].rstrip("-") + "-" + hashlib.sha256(candidate["id"].encode()).hexdigest()[:8]
@@ -4618,7 +4642,7 @@ VULKAN_GGUF_IMAGE = "ghcr.io/ggml-org/llama.cpp:server-vulkan"
 VLLM_CUDA_IMAGE = "vllm/vllm-openai:latest"
 VLLM_CPU_IMAGE = "vllm/vllm-openai-cpu:latest-x86_64"
 DOWNLOAD_IMAGE = "python:3.12-alpine"
-DOWNLOAD_SCRIPT = """import errno, http.client, json, pathlib, sys, time, urllib.error, urllib.parse, urllib.request
+DOWNLOAD_SCRIPT = """import errno, http.client, json, os, pathlib, sys, time, urllib.error, urllib.parse, urllib.request
 base, target, manifest = sys.argv[1:]
 for item in json.loads(manifest):
     path = pathlib.Path(target) / item['path']
@@ -4643,6 +4667,9 @@ for item in json.loads(manifest):
                 with path.open('ab' if current else 'wb') as output:
                     while chunk := response.read(4 * 1024 * 1024):
                         output.write(chunk)
+                    # Flush NFS writes before the controller trusts its checksum.
+                    output.flush()
+                    os.fsync(output.fileno())
             if path.stat().st_size == expected:
                 break
             if path.stat().st_size > expected:
@@ -4700,7 +4727,7 @@ def hub_metadata(candidate):
         info = json.load(response)
     if info.get("gated") or not re.fullmatch(r"[0-9a-f]{40}", info.get("sha", "")):
         raise ValueError("Repository is gated or missing a commit hash")
-    if candidate.get("format") in ("gguf", "gguf-sharded", "safetensors"):
+    if candidate.get("format") in ("gguf", "gguf-sharded", "safetensors", "strata-pack"):
         entry = next((item for item in artifact_sets(info.get("siblings", []), info.get("config"))
                       if item["format"] == candidate["format"] and item["file"] == candidate["file"]), None)
         if not entry:
@@ -4890,7 +4917,7 @@ class ModelManager:
                     relative = filename
                 elif (model_format in ("gguf-sharded", "safetensors") or model_format == "gguf") and filename.startswith("hf-" + candidate_id + "/"):
                     relative = "hf-" + candidate_id
-                elif model_format == "safetensors" and filename == "hf-" + candidate_id:
+                elif model_format in ("safetensors", "strata-pack") and filename == "hf-" + candidate_id:
                     relative = filename
                 else:
                     raise ValueError("Stored model path does not match a switcher-owned installation")
@@ -5229,6 +5256,15 @@ class ModelManager:
             model_format = metadata.get("format", "gguf")
             plan = self.plan(hardware, metadata["size"], model_format)
             runtime = plan["runtime"]
+            if model_format == "strata-pack":
+                if (candidate["repo"] != "strata-engine/Qwen4-35B-A3B-Strata" or
+                        not re.fullmatch(r"Qwen4-35B-A3B-(?:Compact|Balanced|Ultra)\.strata", candidate["file"])):
+                    raise ValueError("Unsupported Strata pack")
+                if hardware.get("gpu_provider") == "intel":
+                    raise ValueError("Strata's native Qwen4 tiers do not yet support Intel Arc")
+                self.selected_strata_image(hardware)
+                if runtime != "gpu" and runtime != "vulkan":
+                    raise ValueError("A supported GPU is required for this Strata pack")
             if runtime == "gpu" and model_format.startswith("gguf") and candidate.get("min_engine_build", 0) and (engine_build or 0) < candidate["min_engine_build"]:
                 raise ValueError(f"This model requires llama.cpp build {candidate['min_engine_build']} or newer; update the engine first")
             if runtime == "gpu" and hardware.get("gpu_provider", "nvidia") != "nvidia":
@@ -5247,7 +5283,8 @@ class ModelManager:
                 raise ValueError("Estimated model memory exceeds the available GPU/RAM budget; select Try anyway to override")
             if metadata["size"] * 1.2 + self.reserved_bytes > hardware["disk_free_gib"] * 2**30:
                 raise ValueError("Insufficient model storage")
-            context_tokens = (context_for_hardware(candidate, metadata["size"], hardware.get("vram_mib"))
+            context_tokens = (32768 if model_format == "strata-pack" else
+                              context_for_hardware(candidate, metadata["size"], hardware.get("vram_mib"))
                               if runtime == "gpu" and hardware.get("vram_mib") else
                               min(16384 if available_bytes - metadata["size"] >= 16 * 2**30 else
                                   8192 if available_bytes - metadata["size"] >= 8 * 2**30 else 4096,
@@ -5418,7 +5455,7 @@ class ModelManager:
                 self._check_download(job_id)
                 path = os.path.join(self.model_dir, stage_dir, item["path"])
                 if os.path.islink(path) or os.path.getsize(path) != item["size"]:
-                    raise ValueError("Downloaded file size does not match Hugging Face")
+                    raise ValueError("Downloaded file size does not match Hugging Face: " + item["path"])
                 if item.get("sha256"):
                     digest = hashlib.sha256()
                     with open(path, "rb") as stream:
@@ -5426,7 +5463,8 @@ class ModelManager:
                             self._check_download(job_id)
                             digest.update(chunk)
                     if digest.hexdigest() != item["sha256"]:
-                        raise ValueError("Downloaded file SHA256 does not match Hugging Face")
+                        os.unlink(path)  # A retry must fetch this file again, not skip its matching size.
+                        raise ValueError("Downloaded file SHA256 does not match Hugging Face: " + item["path"])
             self._check_download(job_id, final=True)
             model_format = metadata.get("format", "gguf")
             if model_format == "gguf" and len(files) == 1 and "/" not in candidate["file"]:
@@ -5443,20 +5481,23 @@ class ModelManager:
                 if os.path.lexists(destination):
                     raise ValueError("Model destination already exists")
                 os.replace(os.path.join(self.model_dir, stage_dir), destination)
-                filename = folder if model_format == "safetensors" else folder + "/" + candidate["file"]
+                filename = folder if model_format in ("safetensors", "strata-pack") else folder + "/" + candidate["file"]
             self._job(job_id, stage="creating serving container")
             container = "local-ai-hf-" + candidate["id"]
             alias = preferred_alias(candidate, {item["alias"] for item in self.installed()})
-            image = self.runtime_image(model_format, runtime)
+            image = (self.selected_strata_image(hardware) if model_format == "strata-pack" else
+                     self.runtime_image(model_format, runtime))
             self._ensure_image(image)
             serving_config = self.serving_config(filename, alias, context_tokens, runtime=runtime,
                                                  model_format=model_format, hardware=hardware,
+                                                 engine="strata" if model_format == "strata-pack" else "llama_cpp",
+                                                 repo=candidate["repo"],
                                                  cpu_offload_gb=(plan or {}).get("offload_gb", 0),
                                                  hybrid_enabled=(plan or {}).get("hybrid_enabled", True))
             serving = docker_api("POST", "/containers/create?name=" + container, serving_config)["Id"]
             with self.connect() as db:
                 db.execute("INSERT INTO installed_models(candidate_id,repo,filename,revision,sha256,size,installed_at,alias,container,context_tokens,runtime,format,files_json,hybrid_enabled,cpu_offload_gb,engine) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                           (candidate["id"], candidate["repo"], filename, metadata["revision"], metadata["sha256"], metadata["size"], now(), alias, container, context_tokens, runtime, model_format, json.dumps(files), int((plan or {}).get("hybrid_enabled", True)), (plan or {}).get("offload_gb", 0), "vllm" if model_format == "safetensors" else "llama_cpp"))
+                           (candidate["id"], candidate["repo"], filename, metadata["revision"], metadata["sha256"], metadata["size"], now(), alias, container, context_tokens, runtime, model_format, json.dumps(files), int((plan or {}).get("hybrid_enabled", True)), (plan or {}).get("offload_gb", 0), "strata" if model_format == "strata-pack" else "vllm" if model_format == "safetensors" else "llama_cpp"))
             MODELS["hf-" + candidate["id"]] = (alias, container)
             serving = None
             self._job(job_id, status="completed", stage="installed; ready to select", ended_at=now())
@@ -5571,9 +5612,16 @@ class ModelManager:
                     devices.append("/dev/kfd")
                 host["Devices"] = [{"PathOnHost": path, "PathInContainer": path, "CgroupPermissions": "rwm"}
                                    for path in devices]
-            return {"Image": image, "Env": ["API_KEY=" + self.api_key, "FAMILY=" + family,
-                    "MODEL_PATH=" + model_path, "CONTEXT=" + str(context_tokens or 4096),
-                    "PARALLEL=" + str(parallel_slots), "TUNE=skip", "VISION=off"],
+            env = ["API_KEY=" + self.api_key, "FAMILY=" + family,
+                   "MODEL_PATH=" + model_path, "CONTEXT=" + str(context_tokens or 4096),
+                   "PARALLEL=" + str(parallel_slots), "TUNE=skip", "VISION=off"]
+            if model_format == "strata-pack":
+                # Strata chooses the Q4 or Q8 PLE table from detected RAM.
+                env.extend(["MODEL=" + next(tier for tier in ("Compact", "Balanced", "Ultra")
+                                              if os.path.exists(os.path.join(self.model_dir, filename,
+                                                  f"Qwen4-35B-A3B-{tier}.strata"))),
+                            "DRAFTING=off"])
+            return {"Image": image, "Env": env,
                     "Labels": {"local-ai.model-manager": "1", "local-ai.engine": "strata"},
                     "StopTimeout": 120, "HostConfig": host}
         image = image or self.runtime_image(model_format, runtime)
@@ -5706,11 +5754,15 @@ cat > "$INSTALL_DIR/gpu_control/engine_runtime.py" <<'ENGINE_RUNTIME'
 import math
 import re
 
-STRATA_VERSION = "0.2.20"
+STRATA_VERSION = "0.2.28"
 
 
 def strata_family(repo, filename, model_format):
     """Only offer families documented by Strata; loading still verifies the pack."""
+    if (model_format == "strata-pack" and repo == "strata-engine/Qwen4-35B-A3B-Strata" and
+            (re.fullmatch(r"hf-[a-z0-9-]+", filename) or
+             re.fullmatch(r"Qwen4-35B-A3B-(?:Compact|Balanced|Ultra)\.strata", filename))):
+        return "qwen4-35b-a3b"
     if model_format != "gguf":
         return None
     name = (repo + " " + filename).lower().replace("_", "-")
@@ -5869,7 +5921,7 @@ def memory_plan(hardware, weight_bytes, model_format="gguf", enabled=True):
     gpu_budget = max(0, vram - max(2 * GIB, vram * .1))
     demand = weight_bytes + WORKING_BYTES
     provider = hardware.get("gpu_provider") or ("nvidia" if vram else None)
-    gguf = model_format.startswith("gguf")
+    gguf = model_format.startswith("gguf") or model_format == "strata-pack"
     gpu_runtime = ("gpu" if provider == "nvidia" and vram else
                    "vulkan" if gguf and provider in ("amd", "intel") and hardware.get("render_devices") else None)
     if not gpu_runtime:
@@ -5918,9 +5970,26 @@ def artifact_sets(siblings, config=None):
     """Return complete GGUF sets and one supported Safetensors snapshot."""
     files = {row["path"]: row for raw in siblings if (row := file_record(raw))}
     result = []
+    # The native Qwen4 packs require a companion PLE table. Never offer the
+    # table as a standalone language model or mix different pack tiers.
+    ple_q4 = files.get("Qwen4-35B-A3B-PLE-Q4.gguf")
+    ple_q8 = files.get("Qwen4-35B-A3B-PLE-Q8_0.gguf")
+    tokenizer_names = ("tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json",
+                       "tokenizer/chat_template.jinja", "tokenizer/generation_config.json")
+    tokenizer = [files.get(name) for name in tokenizer_names]
+    if ple_q4 and ple_q8 and ple_q4["sha256"] and ple_q8["sha256"] and all(tokenizer):
+        for tier in ("Compact", "Balanced", "Ultra"):
+            pack = files.get(f"Qwen4-35B-A3B-{tier}.strata")
+            if pack and pack["sha256"]:
+                parts = [pack, ple_q4, ple_q8, *tokenizer]
+                result.append({"format": "strata-pack", "file": pack["path"], "files": parts,
+                               "size": sum(part["size"] for part in parts),
+                               "sha256": hashlib.sha256("".join(
+                                   f'{part["path"]}:{part["sha256"] or part["size"]}' for part in parts).encode()).hexdigest()})
     shards = {}
     for name, row in files.items():
-        if not name.lower().endswith(".gguf") or "mmproj" in name.lower() or not row["sha256"]:
+        if (not name.lower().endswith(".gguf") or "mmproj" in name.lower() or
+                re.search(r"-PLE-Q(?:4|8_0)\.gguf$", name, re.I) or not row["sha256"]):
             continue
         match = SHARD.fullmatch(name)
         if match:
@@ -6008,7 +6077,11 @@ def hugging_face_source(repo):
 def compatible_engines(item, hardware=None, engine_images=()):
     """Show compatible runtimes and whether their image is already present."""
     fmt = item.get("format", "gguf")
-    if fmt == "safetensors":
+    if fmt == "strata-pack":
+        if (hardware or {}).get("gpu_provider") == "intel":
+            return "Strata native Qwen4 tiers unavailable on Intel Arc"
+        names = ("Strata",)
+    elif fmt == "safetensors":
         names = ("vLLM",)
     elif fmt.startswith("gguf"):
         names = ("llama.cpp",)
@@ -6042,6 +6115,14 @@ def installed_model_identity(item, hardware=None, engine_images=()):
 def selectable_engines(item, hardware=None):
     """Engines actually selectable for this installed model and host."""
     model_format = item.get("format", "gguf")
+    if model_format == "strata-pack":
+        if (hardware or {}).get("gpu_provider") == "intel":
+            return ()
+        try:
+            strata_image(hardware or {})
+        except ValueError:
+            return ()
+        return ("strata",)
     if model_format == "safetensors":
         return ("vllm",)
     if not model_format.startswith("gguf"):
@@ -6133,7 +6214,8 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
         if item.get("quantization"):
             variant += " / " + item["quantization"].upper()
         file_label = item["file"] + (f' ({len(item["files"])} files)' if len(item.get("files", [])) > 1 else "")
-        runtime_label = item.get("runtime", "gpu").upper()
+        runtime_label = ("Strata GPU" if item.get("format") == "strata-pack" else
+                         item.get("runtime", "gpu").upper())
         if item.get("hybrid_used"):
             runtime_label += f' + RAM (est. {item.get("ram_needed_gib", "?")} GiB)'
         rows.append(f'<tr><td><a href="https://huggingface.co/{esc(item["repo"])}" target="_blank" rel="noopener noreferrer">'
@@ -6173,17 +6255,17 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
                           f'<input type="hidden" name="candidate" value="{esc(item["candidate_id"])}">'
                           f'{override}<button type="submit">Apply saved preference</button></form></details>')
         installed_rows.append(f'<tr><td>{installed_model_identity(item, hardware, engine_images)}</td>'
-                              f'<td>{esc(item.get("format", "gguf").upper())} / {esc(item.get("runtime", "gpu").upper())}</td>'
+                              f'<td>{"STRATA / GPU" if item.get("format") == "strata-pack" else esc(item.get("format", "gguf").upper()) + " / " + esc(item.get("runtime", "gpu").upper())}</td>'
                               f'<td>{esc(assistance)}</td>'
                               f'<td><div class="model-actions">{activate_form(item, csrf, hardware)}'
                               f'{apply_form}{rename_form(item, csrf, installed, active_models)}'
                               f'{uninstall_form(item, csrf, active_models)}</div></td></tr>')
     return (f'<section class="card" id="specific-search"><h2>Search Hugging Face models by name or engine</h2>'
             '<p>Search by model name, publisher, exact owner/repository ID, or a Hugging Face repository URL. '
-            'Choose Strata and leave the text box blank to browse its recognized model families; enter Qwen or unsloth to refine that list. '
+            'Choose Strata and leave the text box blank to browse its recognized model families, including Qwen4 native packs; enter Qwen or unsloth to refine that list. '
             'The engine filter shows candidates the switcher can stage on detected hardware, not a successful engine load test. '
             'Broad Strata searches inspect up to 120 popular GGUF repositories and show up to 200 verified variants; use a name or publisher to find others. '
-            'Without an engine filter, search lists complete GGUF shard sets, single-file GGUF, and Safetensors repositories with standard tokenizer and configuration files. '
+            'Without an engine filter, search lists complete GGUF shard sets, single-file GGUF, verified Qwen4 Strata packs, and Safetensors repositories with standard tokenizer and configuration files. '
             'A model is downloaded only after you choose Install. The memory estimate reserves space for serving and the host; '
             'you can explicitly try a model that exceeds this estimate. Disk capacity and SHA256 verification still apply. '
             'NVIDIA uses CUDA, AMD and Intel use Vulkan for GGUF where render devices are available, and CPU inference remains available. '
@@ -6653,7 +6735,7 @@ USER_AGENT = {"User-Agent": "local-ai-model-switcher/2"}
 MAX_RESULTS = 10
 SEARCH_RESULTS = 200
 STRATA_REPO_LIMIT = 120
-STRATA_SEARCH_TERMS = ("Qwen3.6-35B-A3B", "Qwen3.8-Flash-Next", "Inkling-2-Mini")
+STRATA_SEARCH_TERMS = ("Qwen4-35B-A3B-Strata", "Qwen3.6-35B-A3B", "Qwen3.8-Flash-Next", "Inkling-2-Mini")
 SEARCH_ENGINES = ("any", "llama_cpp", "strata", "vllm")
 REPO_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}"
 MIN_ENGINE_BUILD = {"inkling-2-mini": 12600}
@@ -6814,7 +6896,8 @@ class CatalogDiscovery:
                         raise ValueError("Hugging Face search returned an unexpected response")
                     for summary in summaries:
                         repo = summary.get("id", "")
-                        if (not isinstance(repo, str) or repo in seen or "gguf" not in repo.lower() or
+                        if (not isinstance(repo, str) or repo in seen or
+                                "gguf" not in repo.lower() and repo != "strata-engine/Qwen4-35B-A3B-Strata" or
                                 not all(term in repo.lower() for term in terms)):
                             continue
                         seen.add(repo)
@@ -6846,6 +6929,8 @@ class CatalogDiscovery:
                 lower = repo.lower()
                 minimum = max((build for family, build in MIN_ENGINE_BUILD.items() if family in lower), default=0)
                 artifacts = artifact_sets(info.get("siblings", []), info.get("config"))
+                if repo != "strata-engine/Qwen4-35B-A3B-Strata" or hardware.get("gpu_provider") == "intel":
+                    artifacts = [entry for entry in artifacts if entry["format"] != "strata-pack"]
                 return [{"id": candidate_id(repo, entry["file"]), "name": repo.split("/", 1)[1],
                          "repo": repo, "file": entry["file"], "files": entry["files"],
                          "format": entry["format"], "quantization": entry.get("quantization", ""),
@@ -6860,7 +6945,7 @@ class CatalogDiscovery:
                         if ((engine == "any") or
                             (engine == "llama_cpp" and entry["format"].startswith("gguf")) or
                             (engine == "vllm" and entry["format"] == "safetensors") or
-                            (engine == "strata" and entry["format"] == "gguf" and
+                            (engine == "strata" and entry["format"] in ("gguf", "strata-pack") and
                              strata_family(repo, entry["file"], entry["format"]))) ]
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                 batches = list(pool.map(inspect, repos[:STRATA_REPO_LIMIT if engine == "strata" else 20]))
@@ -6993,7 +7078,10 @@ class CatalogDiscovery:
             return None
         if (not re.fullmatch(REPO_PATTERN, item["repo"]) or
                 not (SAFE_PATH.fullmatch(item["file"]) and item["file"].lower().endswith(".gguf") or
-                     item.get("format") == "safetensors" and item["file"] == "config.json") or
+                     item.get("format") == "safetensors" and item["file"] == "config.json" or
+                     item.get("format") == "strata-pack" and
+                     item["repo"] == "strata-engine/Qwen4-35B-A3B-Strata" and
+                     re.fullmatch(r"Qwen4-35B-A3B-(?:Compact|Balanced|Ultra)\.strata", item["file"])) or
                 candidate_id(item["repo"], item["file"]) != item["id"]):
             return None
         return {**item, "active_b": 0, "moe": False, "features": "Model capabilities unverified", "priority": 0}

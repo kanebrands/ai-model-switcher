@@ -25,6 +25,21 @@ class CatalogRefreshTests(unittest.TestCase):
         self.env.stop()
         self.temp.cleanup()
 
+    def test_native_strata_pack_can_be_selected_from_search(self):
+        repo = "strata-engine/Qwen4-35B-A3B-Strata"
+        filename = "Qwen4-35B-A3B-Balanced.strata"
+        candidate = {"id": candidate_id(repo, filename), "repo": repo, "file": filename,
+                     "format": "strata-pack", "sha256": "a" * 64, "size": 34_156_426_224}
+        with self.discovery.connect() as db:
+            db.execute("INSERT INTO model_searches(id,started_at,query,status,engine,items_json) "
+                       "VALUES(?,?,?,?,?,?)", ("qwen4", "2026-12-06T00:00:00Z", repo,
+                                           "completed", "strata", json.dumps([candidate])))
+        self.assertEqual(self.discovery.candidate(candidate["id"])["format"], "strata-pack")
+        candidate["repo"] = "untrusted/Qwen4-35B-A3B-Strata"
+        with self.discovery.connect() as db:
+            db.execute("UPDATE model_searches SET items_json=? WHERE id='qwen4'", (json.dumps([candidate]),))
+        self.assertIsNone(self.discovery.candidate(candidate["id"]))
+
     def test_selects_complete_verified_gguf_not_projector_or_shard(self):
         siblings = [
             {"rfilename": "model-Q4_K_M-00001-of-00002.gguf", "size": 9_000_000_000,

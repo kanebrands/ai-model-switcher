@@ -50,7 +50,11 @@ def hugging_face_source(repo):
 def compatible_engines(item, hardware=None, engine_images=()):
     """Show compatible runtimes and whether their image is already present."""
     fmt = item.get("format", "gguf")
-    if fmt == "safetensors":
+    if fmt == "strata-pack":
+        if (hardware or {}).get("gpu_provider") == "intel":
+            return "Strata native Qwen4 tiers unavailable on Intel Arc"
+        names = ("Strata",)
+    elif fmt == "safetensors":
         names = ("vLLM",)
     elif fmt.startswith("gguf"):
         names = ("llama.cpp",)
@@ -84,6 +88,14 @@ def installed_model_identity(item, hardware=None, engine_images=()):
 def selectable_engines(item, hardware=None):
     """Engines actually selectable for this installed model and host."""
     model_format = item.get("format", "gguf")
+    if model_format == "strata-pack":
+        if (hardware or {}).get("gpu_provider") == "intel":
+            return ()
+        try:
+            strata_image(hardware or {})
+        except ValueError:
+            return ()
+        return ("strata",)
     if model_format == "safetensors":
         return ("vllm",)
     if not model_format.startswith("gguf"):
@@ -175,7 +187,8 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
         if item.get("quantization"):
             variant += " / " + item["quantization"].upper()
         file_label = item["file"] + (f' ({len(item["files"])} files)' if len(item.get("files", [])) > 1 else "")
-        runtime_label = item.get("runtime", "gpu").upper()
+        runtime_label = ("Strata GPU" if item.get("format") == "strata-pack" else
+                         item.get("runtime", "gpu").upper())
         if item.get("hybrid_used"):
             runtime_label += f' + RAM (est. {item.get("ram_needed_gib", "?")} GiB)'
         rows.append(f'<tr><td><a href="https://huggingface.co/{esc(item["repo"])}" target="_blank" rel="noopener noreferrer">'
@@ -215,17 +228,17 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
                           f'<input type="hidden" name="candidate" value="{esc(item["candidate_id"])}">'
                           f'{override}<button type="submit">Apply saved preference</button></form></details>')
         installed_rows.append(f'<tr><td>{installed_model_identity(item, hardware, engine_images)}</td>'
-                              f'<td>{esc(item.get("format", "gguf").upper())} / {esc(item.get("runtime", "gpu").upper())}</td>'
+                              f'<td>{"STRATA / GPU" if item.get("format") == "strata-pack" else esc(item.get("format", "gguf").upper()) + " / " + esc(item.get("runtime", "gpu").upper())}</td>'
                               f'<td>{esc(assistance)}</td>'
                               f'<td><div class="model-actions">{activate_form(item, csrf, hardware)}'
                               f'{apply_form}{rename_form(item, csrf, installed, active_models)}'
                               f'{uninstall_form(item, csrf, active_models)}</div></td></tr>')
     return (f'<section class="card" id="specific-search"><h2>Search Hugging Face models by name or engine</h2>'
             '<p>Search by model name, publisher, exact owner/repository ID, or a Hugging Face repository URL. '
-            'Choose Strata and leave the text box blank to browse its recognized model families; enter Qwen or unsloth to refine that list. '
+            'Choose Strata and leave the text box blank to browse its recognized model families, including Qwen4 native packs; enter Qwen or unsloth to refine that list. '
             'The engine filter shows candidates the switcher can stage on detected hardware, not a successful engine load test. '
             'Broad Strata searches inspect up to 120 popular GGUF repositories and show up to 200 verified variants; use a name or publisher to find others. '
-            'Without an engine filter, search lists complete GGUF shard sets, single-file GGUF, and Safetensors repositories with standard tokenizer and configuration files. '
+            'Without an engine filter, search lists complete GGUF shard sets, single-file GGUF, verified Qwen4 Strata packs, and Safetensors repositories with standard tokenizer and configuration files. '
             'A model is downloaded only after you choose Install. The memory estimate reserves space for serving and the host; '
             'you can explicitly try a model that exceeds this estimate. Disk capacity and SHA256 verification still apply. '
             'NVIDIA uses CUDA, AMD and Intel use Vulkan for GGUF where render devices are available, and CPU inference remains available. '

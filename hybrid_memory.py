@@ -16,7 +16,7 @@ def memory_plan(hardware, weight_bytes, model_format="gguf", enabled=True):
     gpu_budget = max(0, vram - max(2 * GIB, vram * .1))
     demand = weight_bytes + WORKING_BYTES
     provider = hardware.get("gpu_provider") or ("nvidia" if vram else None)
-    gguf = model_format.startswith("gguf")
+    gguf = model_format.startswith("gguf") or model_format == "strata-pack"
     gpu_runtime = ("gpu" if provider == "nvidia" and vram else
                    "vulkan" if gguf and provider in ("amd", "intel") and hardware.get("render_devices") else None)
     if not gpu_runtime:
