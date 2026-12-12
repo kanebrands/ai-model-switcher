@@ -17,7 +17,7 @@ import urllib.request
 import uuid
 from model_artifacts import artifact_sets, SAFE_PATH
 from hybrid_memory import memory_plan
-from engine_runtime import STRATA_VERSION, strata_family, strata_image
+from engine_runtime import BASALT_IMAGE, basalt_blocker, drm_name, STRATA_VERSION, strata_family, strata_image
 
 from benchmarks import MODELS, docker_api, docker_exec, docker_stream_text
 
@@ -180,7 +180,7 @@ def hub_metadata(candidate):
         info = json.load(response)
     if info.get("gated") or not re.fullmatch(r"[0-9a-f]{40}", info.get("sha", "")):
         raise ValueError("Repository is gated or missing a commit hash")
-    if candidate.get("format") in ("gguf", "gguf-sharded", "safetensors", "strata-pack"):
+    if candidate.get("format") in ("gguf", "gguf-sharded", "safetensors", "strata-pack", "basalt"):
         entry = next((item for item in artifact_sets(info.get("siblings", []), info.get("config"))
                       if item["format"] == candidate["format"] and item["file"] == candidate["file"]), None)
         if not entry:
@@ -368,7 +368,7 @@ class ModelManager:
                     raise ValueError("Stored model path is unsafe")
                 if model_format == "gguf" and "/" not in filename and filename.endswith(".gguf"):
                     relative = filename
-                elif (model_format in ("gguf-sharded", "safetensors") or model_format == "gguf") and filename.startswith("hf-" + candidate_id + "/"):
+                elif (model_format in ("gguf-sharded", "safetensors", "basalt") or model_format == "gguf") and filename.startswith("hf-" + candidate_id + "/"):
                     relative = "hf-" + candidate_id
                 elif model_format in ("safetensors", "strata-pack") and filename == "hf-" + candidate_id:
                     relative = filename
@@ -508,7 +508,7 @@ class ModelManager:
         info = docker_api("GET", "/info")
         ram = info["MemTotal"]
         gpu_name, vram_mib, gpu_uuid, driver_version = None, None, None, None
-        query = ["nvidia-smi", "--query-gpu=name,memory.total,uuid,driver_version", "--format=csv,noheader,nounits"]
+        query = ["nvidia-smi", "--query-gpu=name,memory.total,uuid,driver_version,compute_cap", "--format=csv,noheader,nounits"]
         output = None
         for _, container in MODELS.values():
             if os.environ.get("AI_GPU_COMPATIBLE") == "0":
@@ -518,7 +518,9 @@ class ModelManager:
                 if not state.get("Running"):
                     continue
                 output = docker_exec(container, query)
-                break
+                if output and len(output.splitlines()[0].split(",")) >= 4:
+                    break
+                output = None
             except (RuntimeError, ValueError, IndexError, KeyError):
                 continue
         if not output and os.environ.get("AI_GPU_COMPATIBLE") != "0":
@@ -526,8 +528,13 @@ class ModelManager:
             # after a GPU replacement, before any model container is running.
             container_id = None
             try:
+                try:
+                    docker_api("GET", "/images/ubuntu:24.04/json")
+                    probe_image = "ubuntu:24.04"
+                except RuntimeError:
+                    probe_image = GGUF_IMAGE
                 container_id = docker_api("POST", "/containers/create?name=local-ai-hardware-" + uuid.uuid4().hex[:12], {
-                    "Image": GGUF_IMAGE, "Entrypoint": ["nvidia-smi"], "Cmd": query[1:],
+                    "Image": probe_image, "Entrypoint": ["nvidia-smi"], "Cmd": query[1:],
                     "HostConfig": {"NetworkMode": "none", "Memory": 256 * 2**20,
                                    "DeviceRequests": [{"Driver": "nvidia", "Count": 1, "Capabilities": [["gpu"]]}]}})["Id"]
                 docker_api("POST", f"/containers/{container_id}/start")
@@ -546,12 +553,14 @@ class ModelManager:
                         docker_api("DELETE", f"/containers/{container_id}?force=1")
                     except RuntimeError:
                         pass
+        compute_cap = None
         if output:
             try:
                 values = [part.strip() for part in output.splitlines()[0].split(",")]
                 gpu_name, vram, gpu_uuid = values[:3]
                 driver_version = values[3] if len(values) > 3 else None
                 vram_mib = int(vram)
+                compute_cap = values[4] if len(values) > 4 else None
             except (ValueError, IndexError):
                 gpu_name, vram_mib, gpu_uuid, driver_version = None, None, None, None
         provider = "nvidia" if gpu_name else None
@@ -569,16 +578,23 @@ class ModelManager:
                 render_devices.append("/dev/dri/" + entry)
                 if not provider:
                     provider = "amd" if vendor == "0x1002" else "intel"
-                    gpu_name = ("AMD" if provider == "amd" else "Intel") + " GPU (Vulkan)"
+                    try:
+                        with open(f"{drm_root}/{entry}/device/device", encoding="ascii") as stream:
+                            device_id = stream.read().strip().lower()
+                    except OSError:
+                        device_id = ""
+                    gpu_name = drm_name(provider, device_id)
                     try:
                         with open(f"{drm_root}/{entry}/device/mem_info_vram_total", encoding="ascii") as stream:
                             vram_mib = int(stream.read().strip()) // 2**20
                     except (OSError, ValueError):
                         pass
+        avx2 = False
         cpu_model = None
         try:
             with open("/proc/cpuinfo", encoding="utf-8") as stream:
                 cpu_model = next((line.split(":", 1)[1].strip() for line in stream if line.startswith("model name")), None)
+                avx2 = "avx2" in stream.read().split()
         except OSError:
             pass
         signature = {"gpu": gpu_name, "gpu_uuid": gpu_uuid, "driver_version": driver_version, "gpu_provider": provider,
@@ -591,7 +607,7 @@ class ModelManager:
             db.execute("INSERT INTO hardware_state(id,fingerprint,changed_at) VALUES(1,?,?) "
                        "ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,changed_at=excluded.changed_at",
                        (fingerprint, changed_at))
-        return {"gpu": gpu_name, "gpu_uuid": gpu_uuid, "driver_version": driver_version, "gpu_provider": provider,
+        return {"compute_cap": compute_cap, "architecture": info.get("Architecture"), "avx2": avx2, "gpu": gpu_name, "gpu_uuid": gpu_uuid, "driver_version": driver_version, "gpu_provider": provider,
                 "render_devices": render_devices, "vram_mib": vram_mib,
                 "cpu_model": cpu_model, "cpu_threads": info.get("NCPU"),
                 "ram_gib": round(ram / 2**30, 1), "fingerprint": fingerprint,
@@ -709,6 +725,10 @@ class ModelManager:
             model_format = metadata.get("format", "gguf")
             plan = self.plan(hardware, metadata["size"], model_format)
             runtime = plan["runtime"]
+            if model_format == "basalt":
+                if basalt_blocker(hardware) or runtime != "gpu":
+                    raise ValueError(basalt_blocker(hardware) or "Basalt requires GPU placement")
+                self._ensure_image(BASALT_IMAGE)
             if model_format == "strata-pack":
                 if (candidate["repo"] != "strata-engine/Qwen4-35B-A3B-Strata" or
                         not re.fullmatch(r"Qwen4-35B-A3B-(?:Compact|Balanced|Ultra)\.strata", candidate["file"])):
@@ -736,7 +756,7 @@ class ModelManager:
                 raise ValueError("Estimated model memory exceeds the available GPU/RAM budget; select Try anyway to override")
             if metadata["size"] * 1.2 + self.reserved_bytes > hardware["disk_free_gib"] * 2**30:
                 raise ValueError("Insufficient model storage")
-            context_tokens = (32768 if model_format == "strata-pack" else
+            context_tokens = (8192 if model_format == "basalt" else 32768 if model_format == "strata-pack" else
                               context_for_hardware(candidate, metadata["size"], hardware.get("vram_mib"))
                               if runtime == "gpu" and hardware.get("vram_mib") else
                               min(16384 if available_bytes - metadata["size"] >= 16 * 2**30 else
@@ -918,6 +938,10 @@ class ModelManager:
                     if digest.hexdigest() != item["sha256"]:
                         os.unlink(path)  # A retry must fetch this file again, not skip its matching size.
                         raise ValueError("Downloaded file SHA256 does not match Hugging Face: " + item["path"])
+            if metadata.get("format") == "basalt":
+                with open(os.path.join(self.model_dir, stage_dir, candidate["file"]), "rb") as pack:
+                    if pack.read(12) != b"BASALTMF" + (2).to_bytes(4, "little"):
+                        raise ValueError("Expected a Basalt version 2 model pack")
             self._check_download(job_id, final=True)
             model_format = metadata.get("format", "gguf")
             if model_format == "gguf" and len(files) == 1 and "/" not in candidate["file"]:
@@ -943,14 +967,14 @@ class ModelManager:
             self._ensure_image(image)
             serving_config = self.serving_config(filename, alias, context_tokens, runtime=runtime,
                                                  model_format=model_format, hardware=hardware,
-                                                 engine="strata" if model_format == "strata-pack" else "llama_cpp",
+                                                 engine="basalt" if model_format == "basalt" else "strata" if model_format == "strata-pack" else "llama_cpp",
                                                  repo=candidate["repo"],
                                                  cpu_offload_gb=(plan or {}).get("offload_gb", 0),
                                                  hybrid_enabled=(plan or {}).get("hybrid_enabled", True))
             serving = docker_api("POST", "/containers/create?name=" + container, serving_config)["Id"]
             with self.connect() as db:
                 db.execute("INSERT INTO installed_models(candidate_id,repo,filename,revision,sha256,size,installed_at,alias,container,context_tokens,runtime,format,files_json,hybrid_enabled,cpu_offload_gb,engine) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                           (candidate["id"], candidate["repo"], filename, metadata["revision"], metadata["sha256"], metadata["size"], now(), alias, container, context_tokens, runtime, model_format, json.dumps(files), int((plan or {}).get("hybrid_enabled", True)), (plan or {}).get("offload_gb", 0), "strata" if model_format == "strata-pack" else "vllm" if model_format == "safetensors" else "llama_cpp"))
+                           (candidate["id"], candidate["repo"], filename, metadata["revision"], metadata["sha256"], metadata["size"], now(), alias, container, context_tokens, runtime, model_format, json.dumps(files), int((plan or {}).get("hybrid_enabled", True)), (plan or {}).get("offload_gb", 0), "basalt" if model_format == "basalt" else "strata" if model_format == "strata-pack" else "vllm" if model_format == "safetensors" else "llama_cpp"))
             MODELS["hf-" + candidate["id"]] = (alias, container)
             serving = None
             self._job(job_id, status="completed", stage="installed; ready to select", ended_at=now())
@@ -981,6 +1005,8 @@ class ModelManager:
         except RuntimeError as exc:
             if "Docker API 404" not in str(exc):
                 raise
+        if image == BASALT_IMAGE:
+            raise ValueError("Build Basalt under Find models → System first")
         name = "local-ai-image-pull-" + uuid.uuid4().hex[:12]
         helper = docker_api("POST", "/containers/create?name=" + name, {
             "Image": "docker:cli", "Cmd": ["docker", "pull", image],
@@ -1001,6 +1027,8 @@ class ModelManager:
 
     @staticmethod
     def runtime_image(model_format, runtime):
+        if model_format == "basalt":
+            return BASALT_IMAGE
         if model_format == "safetensors":
             return VLLM_CUDA_IMAGE if runtime == "gpu" else (
                 "vllm/vllm-openai-cpu:latest-arm64" if platform.machine() in ("aarch64", "arm64") else VLLM_CPU_IMAGE)
@@ -1043,6 +1071,26 @@ class ModelManager:
     def serving_config(self, filename, alias, context_tokens, image=None, parallel_slots=1,
                        runtime="gpu", model_format="gguf", hardware=None, cpu_offload_gb=0,
                        hybrid_enabled=True, engine="llama_cpp", repo=""):
+        if model_format == "basalt":
+            hardware = hardware or self.hardware()
+            if basalt_blocker(hardware) or runtime != "gpu" or not filename.endswith(".basalt"):
+                raise ValueError(basalt_blocker(hardware) or "Basalt requires a native GPU pack")
+            # Keep configuration private to each container so rollback restores its original settings.
+            config = {"version": 2, "models": [{"model": "/models/" + filename, "alias": alias,
+                      "gpu": 0, "kv": "int8", "max-context": context_tokens}], "server": {"port": 8080}}
+            return {"Image": image or BASALT_IMAGE, "Labels": {"local-ai.engine": "basalt", "local-ai.model-manager": "1"},
+                    "Env": ["CONTEXT=" + str(context_tokens), "PARALLEL=1", "BASALT_CONFIG=" + json.dumps(config),
+                            "API_KEY=" + self.api_key],
+                    "Healthcheck": {"Test": ["CMD", "python3", "-c",
+                        "import json,os,urllib.request as u; req=u.Request('http://127.0.0.1:8080/health', "
+                        "headers={'Authorization':'Bearer '+os.environ['API_KEY']}); "
+                        "exit(0 if json.load(u.urlopen(req,timeout=4)).get('loaded') else 1)"],
+                        "Interval": 10_000_000_000, "StartPeriod": 360_000_000_000, "Retries": 3},
+                    "Entrypoint": ["/bin/sh", "-ec"],
+                    "Cmd": ['echo "$BASALT_CONFIG" > /data/basalt_config.json && exec basalt serve --config /data/basalt_config.json --host 0.0.0.0 --api-key "$API_KEY"'],
+                    "HostConfig": {"Binds": [self.host_dir + ":/models:ro"], "NetworkMode": self.network,
+                                   "Tmpfs": {"/data": "rw,nosuid,nodev"}, "RestartPolicy": {"Name": "unless-stopped"},
+                                   "DeviceRequests": [{"Driver": "nvidia", "DeviceIDs": ["0"], "Capabilities": [["gpu"]]}]}}
         if engine == "strata":
             family = strata_family(repo, filename, model_format)
             if not family:

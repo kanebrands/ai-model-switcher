@@ -75,3 +75,13 @@ cd ~/ai_setup
 ```
 
 The script also has model-specific log commands; run `./ai-control.sh help` for the full list. `./ai-control.sh logs` follows the model chosen to start at installation; after a web switch, use the model-specific command. If a slot or context change fails, read its status on the switcher page before retrying. If an engine or Open WebUI update fails, inspect its status in the switcher and the corresponding service logs. Keep the installation's `.env`, results database, Open WebUI volume, and media files in regular backups; repository source alone does not restore user data.
+
+## GPU support and Basalt
+
+Installer presets target NVIDIA CUDA or CPU. On AMD and Intel, expose the GPU to Ubuntu and check for a render node under /dev/dri. Use **Find models → System → Rescan hardware**, then install GGUF under **Language** for llama.cpp Vulkan. RX 9070 series cards with PCI ID 1002:7550 can also use Strata gfx120x for supported models with /dev/kfd. Some Intel Arc devices have Strata SYCL mappings. CUDA media presets and NVIDIA telemetry remain NVIDIA-specific. Check the engine and GPU use after switching hardware.
+
+[Basalt](https://github.com/jesdga95/basalt) uses single version 2 .basalt packs. This integration targets Linux x86-64 with AVX2, NVIDIA GPU 0 with compute capability 12.0 and driver 580+. On **System**, check Basalt updates and build the release. Docker BuildKit needs GitHub access and disk space for CUDA compilation. The switcher runs basalt doctor before tagging the new image current. Existing models keep running until switched away and reactivated. Failed builds leave the current image in place.
+
+On **Language**, choose Basalt and leave the query empty or narrow by filename, model or publisher. Broad searches inspect up to 100 matching repositories. Use an exact repository ID for other packs. The switcher checks file metadata, hardware, disk, checksum and pack header. Only a successful load establishes runtime compatibility. Activate the installed model on the dashboard. Initial context is 8,192 tokens with one slot. Use Context tuning to test larger windows.
+
+Under **Coding harnesses**, OpenClaw uses Chat Completions, Codex CLI needs streaming Responses and Claude Code needs Anthropic Messages. Check the selected engine supports your client's protocol and tools.

@@ -95,7 +95,7 @@ class ContextTuner:
                 continue
             try:
                 inspect = docker_api("GET", "/containers/" + container + "/json")
-                if inspect["Config"].get("Labels", {}).get("local-ai.engine") == "strata":
+                if inspect["Config"].get("Labels", {}).get("local-ai.engine") in ("strata", "basalt"):
                     env = dict(item.split("=", 1) for item in inspect["Config"].get("Env", []) if "=" in item)
                     tokens, slots = int(env["CONTEXT"]), int(env["PARALLEL"])
                 else:
@@ -123,7 +123,7 @@ class ContextTuner:
         if not inspect["State"].get("Running"):
             return None
         engine = inspect["Config"].get("Labels", {}).get("local-ai.engine")
-        if engine == "strata":
+        if engine in ("strata", "basalt"):
             env = dict(item.split("=", 1) for item in inspect["Config"].get("Env", []) if "=" in item)
             tokens = int(env["CONTEXT"])
             slots = int(env.get("PARALLEL", 1))
@@ -194,13 +194,14 @@ class ContextTuner:
             try:
                 inspect = docker_api("GET", "/containers/" + current["container"] + "/json")
                 health = (inspect["State"].get("Health") or {}).get("Status")
-                if current.get("engine") == "strata":
+                if current.get("engine") in ("strata", "basalt"):
                     env = dict(item.split("=", 1) for item in inspect["Config"].get("Env", []) if "=" in item)
                     actual = int(env["CONTEXT"])
                 else:
                     _, actual = context_flag(inspect["Config"]["Cmd"])
                 if (inspect["State"].get("Running") and actual == tokens and
-                        (old_id is None or inspect["Id"] != old_id) and health != "unhealthy"):
+                        (old_id is None or inspect["Id"] != old_id) and health != "unhealthy" and
+                        (current.get("engine") != "basalt" or health == "healthy")):
                     request = urllib.request.Request("http://nginx:8080/v1/models",
                                                      headers={"Authorization": "Bearer " + self.api_key})
                     with urllib.request.urlopen(request, timeout=5) as response:

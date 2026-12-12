@@ -25,6 +25,45 @@ class CatalogRefreshTests(unittest.TestCase):
         self.env.stop()
         self.temp.cleanup()
 
+    def test_basalt_search_and_gpu_gate(self):
+        from engine_runtime import basalt_blocker, drm_name, strata_image
+        from model_views import selectable_engines, specific_search_section
+        amd = dict(gpu_provider="amd", gpu=drm_name("amd", "0x7550"), render_devices=["/dev/dri/renderD128"],
+                   vram_mib=16384, ram_gib=64, disk_free_gib=200)
+        self.assertIn("rocm-gfx120x", strata_image(amd))
+        hw = dict(amd, gpu_provider="nvidia", architecture="x86_64", compute_cap="12.0", avx2=True, driver_version="580.1")
+        self.assertFalse(basalt_blocker(hw))
+        self.assertTrue(basalt_blocker(dict(hw, compute_cap="8.6")))
+        repo = "jesdga/Qwen4-35B-A3B-Basalt"
+        files = [{"rfilename": name, "size": 10**10, "lfs": {"sha256": "a"*64}}
+                 for name in ["Qwen4-NVFP4.basalt", "Qwen4.gguf", "other.basalt", "../bad.basalt"]]
+        with self.discovery.connect() as db:
+            db.execute("INSERT INTO model_searches(id,started_at,query,status,engine) VALUES(?,?,?,?,?)",
+                       ("b", "2026", "nvfp4", "running", "basalt"))
+        with patch.object(self.manager, "hardware", return_value=amd), patch("catalog_discovery.fetch_json",
+                side_effect=[[{"id": repo}], {"sha": "b"*40, "siblings": files}]):
+            self.discovery._search("b", "nvfp4", "basalt")
+            search = self.discovery.latest_search()
+            self.assertEqual([x["file"] for x in search["items"]], ["Qwen4-NVFP4.basalt"])
+            item = self.discovery.candidate(search["items"][0]["id"])
+            self.assertEqual(selectable_engines(item, amd), ())
+            self.assertIn("disabled>Install", specific_search_section(search, [], [], "token", hardware=amd))
+            self.assertEqual(selectable_engines(item, hw), ("basalt",))
+            config = self.manager.serving_config(item["file"], "local-test", 8192, model_format="basalt",
+                                                 engine="basalt", hardware=hw)
+            env = dict(x.split("=", 1) for x in config["Env"])
+            self.assertEqual(json.loads(env["BASALT_CONFIG"])["models"][0]["alias"], "local-test")
+
+    def test_basalt_build_failure_reports_error_and_cleans_helper(self):
+        from engine_updates import BasaltUpdates
+        updater = BasaltUpdates()
+        updater.latest = "v0.7.3"
+        with patch("engine_updates.docker_api", side_effect=[{"Id":"helper"}, {}, {"State":{"Running":False,"ExitCode":1}}, b"", {}]) as docker:
+            updater._run("update")
+        self.assertIn("failed", updater.message)
+        self.assertEqual(docker.call_args.args, ("DELETE", "/containers/helper?force=1"))
+        self.assertFalse(updater.busy)
+
     def test_native_strata_pack_can_be_selected_from_search(self):
         repo = "strata-engine/Qwen4-35B-A3B-Strata"
         filename = "Qwen4-35B-A3B-Balanced.strata"

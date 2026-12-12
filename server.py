@@ -29,7 +29,7 @@ from engine_runtime import parse_prometheus, strata_image
 from media_catalog import MediaManager, MEDIA_BY_ID
 from catalog_discovery import CatalogDiscovery
 from civitai_catalog import CivitaiCatalog
-from engine_updates import EngineUpdates, StrataUpdates
+from engine_updates import BasaltUpdates, EngineUpdates, StrataUpdates
 from vllm_updates import VllmUpdates
 from context_tuning import ContextTuner, context_presets
 from webui_updates import WebUIUpdates
@@ -364,6 +364,8 @@ def switch(target, internal=False, engine=None):
         backup = None
         change_requested = False
         started_here = False
+        if engine is None and target.startswith("hf-") and active_engine(target) == "basalt":
+            engine = "basalt"
         if engine is not None and target.startswith("hf-"):
             row = next((item for item in MODEL_MANAGER.installed() if item["candidate_id"] == target[3:]), None)
             if not row or engine not in model_views.selectable_engines(row, MODEL_MANAGER.hardware()):
@@ -397,12 +399,18 @@ def switch(target, internal=False, engine=None):
             if not running(start_name):
                 docker("POST", f"/containers/{start_name}/start")
                 started_here = True
-            if change or (started_here and target.startswith("hf-") and active_engine(target) == "strata"):
+            if change or (started_here and target.startswith("hf-") and active_engine(target) in ("strata", "basalt")):
                 for _ in range(180):
                     state = workload_state(start_name)
                     if state.startswith(("exited", "dead")):
                         raise RuntimeError("Selected engine exited while loading the model")
                     try:
+                        if active_engine(target) == "basalt":
+                            health = urllib.request.Request("http://" + start_name + ":8080/health",
+                                headers={"Authorization": "Bearer " + MODEL_MANAGER.api_key})
+                            with urllib.request.urlopen(health, timeout=4) as response:
+                                if not json.load(response).get("loaded"):
+                                    raise ValueError("Basalt is loading")
                         request = urllib.request.Request("http://" + start_name + ":8080/v1/models",
                                                          headers={"Authorization": "Bearer " + MODEL_MANAGER.api_key})
                         with urllib.request.urlopen(request, timeout=4) as response:
@@ -450,6 +458,7 @@ MEDIA_MANAGER = MediaManager(BENCHMARKS.path)
 CIVITAI = CivitaiCatalog(BENCHMARKS.path, os.environ["MEDIA_MODEL_DIR"], "/app/data/civitai-token")
 DISCOVERY = CatalogDiscovery(BENCHMARKS.path, MODEL_MANAGER)
 ENGINE_UPDATES = EngineUpdates(BENCHMARKS.path, os.environ["BENCHMARK_API_KEY"])
+BASALT = BasaltUpdates()
 STRATA_UPDATES = StrataUpdates(BENCHMARKS.path, MODEL_MANAGER)
 VLLM_UPDATES = VllmUpdates(BENCHMARKS.path, MODEL_MANAGER)
 CONTEXT_TUNER = ContextTuner(BENCHMARKS.path, MODEL_MANAGER, os.environ["BENCHMARK_API_KEY"])
@@ -598,7 +607,7 @@ def workload_snapshot():
             with urllib.request.urlopen(request, timeout=3) as response:
                 item = next((item for item in json.load(response).get("data", [])
                              if isinstance(item, dict) and item.get("id") == api_id), None)
-                ready = bool(item)
+                ready = bool(item) and (active_engine(mode) != "basalt" or state == "healthy")
                 if item:
                     candidate = (item.get("meta") or {}).get("n_ctx_train")
                     if isinstance(candidate, int) and candidate > 0:
@@ -790,7 +799,7 @@ class Handler(BaseHTTPRequestHandler):
                               '<span><a href="/profiles">Choose a profile</a> to assign models for text, image, video, and audio tasks.</span></div>')
         selected_mode = snapshot.get("mode") if snapshot.get("mode") in model_labels else next(iter(model_labels), None)
         managed_by_mode = {"hf-" + item["candidate_id"]: item for item in managed}
-        engine_labels = {"llama_cpp": "llama.cpp", "strata": "Strata", "vllm": "vLLM"}
+        engine_labels = {"basalt": "Basalt", "llama_cpp": "llama.cpp", "strata": "Strata", "vllm": "vLLM"}
         def engine_choice(which):
             item = managed_by_mode.get(which)
             if item:
@@ -798,7 +807,7 @@ class Handler(BaseHTTPRequestHandler):
                 return choices, item.get("engine") or choices[0]
             current = active_engine(which)
             return (current,), current
-        available_engines = tuple(name for name in ("llama_cpp", "strata", "vllm")
+        available_engines = tuple(name for name in ("llama_cpp", "strata", "basalt", "vllm")
                                   if any(name in engine_choice(which)[0] for which in model_labels))
         selected_engine = engine_choice(selected_mode)[1] if selected_mode else (available_engines[0] if available_engines else "")
         model_options = "".join(
@@ -1134,7 +1143,7 @@ class Handler(BaseHTTPRequestHandler):
                     job_names.update({item["id"]: item["name"] for item in BY_ID.values()})
                     active = (any(job["status"] in ("queued", "running") for job in jobs + media) or
                               catalog["status"] == "running" or search["status"] == "running" or
-                              engine["checking"] or engine["busy"] or strata["checking"] or strata["busy"] or
+                              engine["checking"] or engine["busy"] or strata["checking"] or strata["busy"] or BASALT.busy or
                               vllm["checking"] or vllm["busy"])
                     lines = [f'Text {job_names.get(job["candidate_id"], "Hugging Face model")}: {job["status"]} · {job["stage"]}'
                              for job in jobs if job["status"] in ("queued", "running")][:5]
@@ -1146,6 +1155,8 @@ class Handler(BaseHTTPRequestHandler):
                         lines.append("Hugging Face search running")
                     if engine["checking"] or engine["busy"]:
                         lines.append("Engine check or update running")
+                    if BASALT.busy:
+                        lines.append(BASALT.message)
                     if strata["checking"] or strata["busy"]:
                         lines.append("Strata check or update running")
                     if vllm["checking"] or vllm["busy"]:
@@ -1251,11 +1262,15 @@ class Handler(BaseHTTPRequestHandler):
                     DISCOVERY.maybe_refresh(hardware)
                     ENGINE_UPDATES.check_async()
                 STRATA_UPDATES.check_async()
+                BASALT.start(hardware, "auto")
                 VLLM_UPDATES.check_async()
                 try:
                     images = docker("GET", "/images/json")
                     engine_images = {ref for image in images for ref in
                                      (image.get("RepoTags") or []) + (image.get("RepoDigests") or [])}
+                    for image in images:
+                        if "local-ai/basalt:current" in (image.get("RepoTags") or []):
+                            engine_images.add("basalt-version:" + (image.get("Labels") or {}).get("local-ai.basalt", ""))
                     try:
                         if MODEL_MANAGER.selected_strata_image(hardware) in engine_images:
                             engine_images.add("strata-selected")
@@ -1282,7 +1297,7 @@ class Handler(BaseHTTPRequestHandler):
                                                   media_search={role: MEDIA_MANAGER.latest_search(role) for role in ("image", "inpainting", "video")},
                                                   media_owned=MEDIA_MANAGER.owned(),
                                                   audio_search=AUDIO_SEARCH, audio_jobs=audio_install_jobs(),
-                                                  strata=STRATA_UPDATES.status(), vllm=VLLM_UPDATES.status(), engine_images=engine_images,
+                                                  basalt=BASALT.status(), strata=STRATA_UPDATES.status(), vllm=VLLM_UPDATES.status(), engine_images=engine_images,
                                                   search_page=search_page))
             except Exception as exc:
                 self.send_error(503, f"Recommendations unavailable: {type(exc).__name__}")
@@ -1304,7 +1319,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(model_id) != 1 or not 1 <= len(model_id[0]) <= 256:
                 self.send_error(400, "Invalid model")
                 return
-            if selected_engine and (len(selected_engine) != 1 or selected_engine[0] not in ("llama_cpp", "strata", "vllm", "comfyui", "unknown")):
+            if selected_engine and (len(selected_engine) != 1 or selected_engine[0] not in ("llama_cpp", "strata", "basalt", "vllm", "comfyui", "unknown")):
                 self.send_error(400, "Invalid engine")
                 return
             runs = BENCHMARKS.model_runs(model_id[0], selected_engine[0] if selected_engine else None)
@@ -1677,7 +1692,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in ("/switch", "/benchmark", "/context/tune", "/benchmarks/delete", "/profiles/apply", "/profiles/cancel", "/models/install", "/models/uninstall", "/models/rename",
                              "/models/media/install", "/models/media/search", "/models/media/uninstall", "/models/audio/search", "/models/audio/install", "/models/audio/uninstall", "/models/refresh", "/models/search", "/models/hardware/rescan", "/models/discovered/install", "/models/hybrid", "/models/hybrid/apply",
                              "/models/civitai/search", "/models/civitai/install", "/models/civitai/token", "/models/civitai/uninstall",
-                             "/models/engine/check", "/models/engine/update", "/models/strata/check", "/models/strata/update",
+                             "/models/engine/check", "/models/engine/update", "/models/basalt/check", "/models/basalt/update", "/models/strata/check", "/models/strata/update",
                              "/models/vllm/check", "/models/vllm/update", "/webui/update", "/webui/update/dismiss",
                              "/sharing/save", "/sharing/reset", "/sharing/client", "/sharing/revoke",
                              "/sharing/parallel"):
@@ -2076,7 +2091,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return
-        if self.path in ("/models/refresh", "/models/search", "/models/hardware/rescan", "/models/engine/check", "/models/engine/update", "/models/strata/check", "/models/strata/update", "/models/vllm/check", "/models/vllm/update", "/models/discovered/install"):
+        if self.path in ("/models/refresh", "/models/search", "/models/hardware/rescan", "/models/engine/check", "/models/engine/update", "/models/basalt/check", "/models/basalt/update", "/models/strata/check", "/models/strata/update", "/models/vllm/check", "/models/vllm/update", "/models/discovered/install"):
             try:
                 if self.path == "/models/refresh":
                     DISCOVERY.start_refresh(fields.get("search", [""])[0])
@@ -2096,6 +2111,8 @@ class Handler(BaseHTTPRequestHandler):
                     if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or STRATA_UPDATES.busy or VLLM_UPDATES.busy:
                         raise RuntimeError("Finish the active benchmark, download or context test first")
                     ENGINE_UPDATES.start_update()
+                elif self.path.startswith("/models/basalt/"):
+                    BASALT.start(MODEL_MANAGER.hardware(), self.path.split("/")[-1])
                 elif self.path == "/models/strata/check":
                     STRATA_UPDATES.check_async(force=True)
                 elif self.path == "/models/strata/update":
@@ -2148,7 +2165,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("Invalid model")
                     selected_engine = fields.get("engine", [])
                     if selected_engine and (len(selected_engine) != 1 or selected_engine[0] not in
-                                            ("llama_cpp", "strata", "vllm", "comfyui", "unknown")):
+                                            ("llama_cpp", "strata", "basalt", "vllm", "comfyui", "unknown")):
                         raise ValueError("Invalid engine")
                     deleted = BENCHMARKS.delete_model(model_id[0], selected_engine[0] if selected_engine else None)
                 else:
@@ -2329,7 +2346,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             choice = fields.get("engine", [])
-            if choice and (len(choice) != 1 or choice[0] not in ("llama_cpp", "strata", "vllm")):
+            if choice and (len(choice) != 1 or choice[0] not in ("llama_cpp", "strata", "basalt", "vllm")):
                 raise ValueError("Choose llama.cpp, Strata, or vLLM")
             switch(mode, engine=choice[0] if choice else None)
             self._page(f"Start requested for {mode}. Refresh status before opening the service.")

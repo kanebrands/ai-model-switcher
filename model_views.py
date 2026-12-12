@@ -6,7 +6,7 @@ from urllib.parse import quote
 from benchmark_views import shell
 from hybrid_memory import memory_plan
 from model_catalog import BY_ID, ModelManager, model_display_name, preferred_alias
-from engine_runtime import strata_family, strata_image
+from engine_runtime import BASALT_IMAGE, basalt_blocker, strata_family, strata_image
 
 MODEL_TABS = ("system", "language", "image", "inpainting", "video", "transcription", "speech")
 MODEL_TAB_LABELS = ("System", "Language", "Image", "Inpainting", "Video", "Transcription", "Speech")
@@ -50,9 +50,13 @@ def hugging_face_source(repo):
 def compatible_engines(item, hardware=None, engine_images=()):
     """Show compatible runtimes and whether their image is already present."""
     fmt = item.get("format", "gguf")
+    if fmt == "basalt":
+        return basalt_blocker(hardware or {}) or ("Basalt (installed)" if BASALT_IMAGE in engine_images else "Build Basalt on the System tab")
     if fmt == "strata-pack":
         if (hardware or {}).get("gpu_provider") == "intel":
             return "Strata native Qwen4 tiers unavailable on Intel Arc"
+        if not selectable_engines(item, hardware):
+            return "Strata unavailable on this hardware"
         names = ("Strata",)
     elif fmt == "safetensors":
         names = ("vLLM",)
@@ -88,6 +92,8 @@ def installed_model_identity(item, hardware=None, engine_images=()):
 def selectable_engines(item, hardware=None):
     """Engines actually selectable for this installed model and host."""
     model_format = item.get("format", "gguf")
+    if model_format == "basalt":
+        return () if basalt_blocker(hardware or {}) or not (item.get("filename") or item.get("file", "")).endswith(".basalt") else ("basalt",)
     if model_format == "strata-pack":
         if (hardware or {}).get("gpu_provider") == "intel":
             return ()
@@ -114,7 +120,9 @@ def selectable_engines(item, hardware=None):
 def activate_form(item, csrf, hardware=None):
     mode = "hf-" + item["candidate_id"]
     engine = item.get("engine") or ("vllm" if item.get("format") == "safetensors" else "llama_cpp")
-    choices = "".join(f'<option value="{name}"{" selected" if engine == name else ""}>{"llama.cpp" if name == "llama_cpp" else "Strata"}</option>'
+    if not selectable_engines(item, hardware):
+        return '<span class="note">Unavailable on this hardware</span>'
+    choices = "".join(f'<option value="{name}"{" selected" if engine == name else ""}>{"llama.cpp" if name == "llama_cpp" else name.title()}</option>'
                       for name in selectable_engines(item, hardware) if name != "vllm")
     selector = (f'<label>Engine <select name="engine">{choices}</select></label>' if choices else
                 f'<span class="note">Engine: {esc(engine)}</span>')
@@ -179,6 +187,11 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
         override = ('' if fit else
                     '<label class="note"><input type="checkbox" name="override_fit" value="1" required> '
                     'Try anyway; loading may fail or use swap and run slowly</label><br>')
+        if item.get("format") == "basalt":
+            reason = basalt_blocker(hardware or {}) or ("Build Basalt on System first" if BASALT_IMAGE not in engine_images else
+                     "GPU placement required" if item.get("runtime") != "gpu" else "")
+            if reason:
+                disabled, override, state = " disabled", "", reason
         action = (f'<form method="post" action="/models/discovered/install">'
                   f'<input type="hidden" name="token" value="{esc(csrf)}">'
                   f'<input type="hidden" name="candidate" value="{esc(item["id"])}">'
@@ -187,7 +200,7 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
         if item.get("quantization"):
             variant += " / " + item["quantization"].upper()
         file_label = item["file"] + (f' ({len(item["files"])} files)' if len(item.get("files", [])) > 1 else "")
-        runtime_label = ("Strata GPU" if item.get("format") == "strata-pack" else
+        runtime_label = ("Basalt GPU" if item.get("format") == "basalt" else "Strata GPU" if item.get("format") == "strata-pack" else
                          item.get("runtime", "gpu").upper())
         if item.get("hybrid_used"):
             runtime_label += f' + RAM (est. {item.get("ram_needed_gib", "?")} GiB)'
@@ -208,10 +221,10 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
     search_engine = search.get("engine") or "any"
     engine_options = ''.join(f'<option value="{value}"{" selected" if search_engine == value else ""}>{label}</option>'
                              for value, label in (("any", "Any engine"), ("llama_cpp", "llama.cpp"),
-                                                  ("strata", "Strata"), ("vllm", "vLLM")))
+                                                  ("strata", "Strata"), ("basalt", "Basalt"), ("vllm", "vLLM")))
     installed_rows = []
     for item in installed:
-        assistance = "Enabled" if item.get("hybrid_enabled", 1) else "Disabled"
+        assistance = "Managed by Basalt" if item.get("format") == "basalt" else "Enabled" if item.get("hybrid_enabled", 1) else "Disabled"
         if item.get("cpu_offload_gb"):
             assistance += f' · {item["cpu_offload_gb"]} GiB vLLM offload'
         plan = memory_plan(hardware or {}, item["size"], item.get("format", "gguf"), hybrid_enabled)
@@ -219,7 +232,7 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
                    plan["hybrid_enabled"] != bool(item.get("hybrid_enabled", 1)) or
                    plan["offload_gb"] != item.get("cpu_offload_gb", 0))
         apply_form = ""
-        if differs:
+        if differs and item.get("format") != "basalt":
             override = ('' if plan["fits"] else
                         '<label class="note"><input type="checkbox" name="override_fit" value="1" required> Try anyway</label> ')
             apply_form = (f'<details class="model-action-panel"><summary>Update memory setting</summary>'
@@ -235,7 +248,7 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
                               f'{uninstall_form(item, csrf, active_models)}</div></td></tr>')
     return (f'<section class="card" id="specific-search"><h2>Search Hugging Face models by name or engine</h2>'
             '<p>Search by model name, publisher, exact owner/repository ID, or a Hugging Face repository URL. '
-            'Choose Strata and leave the text box blank to browse its recognized model families, including Qwen4 native packs; enter Qwen or unsloth to refine that list. '
+            'Choose Basalt to browse .basalt files or filter by filename, model, or publisher. Choose Strata and leave the text box blank to browse its recognized model families, including Qwen4 native packs; enter Qwen or unsloth to refine that list. '
             'The engine filter shows candidates the switcher can stage on detected hardware, not a successful engine load test. '
             'Broad Strata searches inspect up to 120 popular GGUF repositories and show up to 200 verified variants; use a name or publisher to find others. '
             'Without an engine filter, search lists complete GGUF shard sets, single-file GGUF, verified Qwen4 Strata packs, and Safetensors repositories with standard tokenizer and configuration files. '
@@ -268,7 +281,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
           media_suggestions=(), media_jobs=(), comfy_url="", discovery=None, engine=None, search=None,
           hybrid_enabled=True, active_models=(), message="", media_query="", civitai=None,
           civitai_installed=(), civitai_jobs=(), civitai_token_set=False, media_search=None,
-          audio_search=None, audio_jobs=(), media_owned=(), strata=None, vllm=None, engine_images=(), search_page=1):
+          audio_search=None, audio_jobs=(), media_owned=(), strata=None, vllm=None, engine_images=(), search_page=1, basalt=None):
     selected_on = " selected" if prefer_ablit else ""
     selected_off = "" if prefer_ablit else " selected"
     hardware_line = (f'<h2>Detected hardware</h2><p>GPU: <strong>{esc(hardware["gpu"] or "unavailable")}</strong> · '
@@ -350,6 +363,22 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                    '<button type="submit">Check Strata updates</button></form>' + strata_action +
                    (f'<p>Latest Strata update: <strong>{esc(strata_job.get("status"))}</strong> · '
                     f'{esc(strata_job.get("stage"))} · {esc(strata_job.get("error"))}</p>' if strata_job else '') + '</div>')
+    basalt = basalt or {}
+    reason = basalt_blocker(hardware)
+    installed_tag = next((ref.split(":", 1)[1] for ref in engine_images if ref.startswith("basalt-version:")), "")
+    engine_box += '<div class="strata-updates"><h3>Basalt updates</h3>'
+    if reason:
+        engine_box += f'<p>{esc(reason)}. Browse native packs on the Language tab.</p>'
+    else:
+        engine_box += f'<p>Installed version · {esc(installed_tag or "Unavailable")} · {esc(basalt.get("message", ""))}</p>'
+        engine_box += '<p>Builds the official release locally. Allow time and disk space for CUDA compilation. Activate the model again after switching away.</p>'
+        if not basalt.get("busy"):
+            for action, title in (("check", "Check Basalt updates"), ("update", "Update Basalt" if installed_tag else "Build and install Basalt")):
+                if action == "update" and (not basalt.get("latest") or installed_tag == basalt["latest"]):
+                    continue
+                engine_box += (f'<form method="post" action="/models/basalt/{action}">'
+                               f'<input type="hidden" name="token" value="{esc(csrf)}"><button>{title}</button></form>')
+    engine_box += '</div>'
     vllm = vllm or {"checking": False, "busy": False, "update_available": None,
                     "error": None, "job": None, "variant": None}
     vllm_status = ("Checking Docker Hub…" if vllm.get("checking") else
@@ -462,7 +491,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                               f'<td>{esc(job["stage"])}</td><td>{esc(job["error"])}</td></tr>')
     refreshing = (refreshing or bool(media_installing) or discovery["status"] == "running"
                   or bool(engine.get("checking")) or bool(engine.get("busy")) or
-                  bool(strata.get("checking")) or bool(strata.get("busy")))
+                  bool(strata.get("checking")) or bool(strata.get("busy")) or bool(basalt.get("busy")))
     comfy_link = f'<a href="{esc(comfy_url)}">Open ComfyUI</a>' if comfy_url else "Open ComfyUI from the switcher"
     tab_buttons = ''.join(f'<button type="button" role="tab" id="button-{tab}" aria-controls="tab-{tab}" '
                           f'aria-selected="{str(tab == "system").lower()}" data-tab-target="{tab}">{label}</button>'

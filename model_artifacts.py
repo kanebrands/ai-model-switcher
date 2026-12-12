@@ -16,7 +16,7 @@ def file_record(row):
     digest = (row.get("lfs") or {}).get("sha256")
     if not isinstance(name, str) or not SAFE_PATH.fullmatch(name) or ".." in name.split("/"):
         return None
-    if not isinstance(size, int) or size <= 0 or size > 200_000_000_000:
+    if not isinstance(size, int) or size <= 0 or size > (2**40 if name.endswith(".basalt") else 200_000_000_000):
         return None
     if digest is not None and not re.fullmatch(r"[0-9a-f]{64}", digest):
         return None
@@ -27,6 +27,10 @@ def artifact_sets(siblings, config=None):
     """Return complete GGUF sets and one supported Safetensors snapshot."""
     files = {row["path"]: row for raw in siblings if (row := file_record(raw))}
     result = []
+    for name, row in files.items():
+        if name.endswith(".basalt") and row["sha256"] and "." not in name.split("/"):
+            result.append({"format": "basalt", "file": name, "files": [row],
+                           "size": row["size"], "sha256": row["sha256"]})
     # The native Qwen4 packs require a companion PLE table. Never offer the
     # table as a standalone language model or mix different pack tiers.
     ple_q4 = files.get("Qwen4-35B-A3B-PLE-Q4.gguf")

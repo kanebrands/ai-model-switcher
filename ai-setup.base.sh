@@ -93,7 +93,11 @@ elif (( NVIDIA_PCI )); then
   printf '\nNVIDIA driver installed. Reboot, then run this script again.\n'
   exit 0
 else
-  info 'No NVIDIA GPU detected; installing a CPU inference profile'
+  if compgen -G '/dev/dri/renderD*' >/dev/null; then
+    info 'Render device detected. Installer presets use CPU. For Vulkan acceleration install GGUF through Find models → Language.'
+  else
+    info 'No GPU render device detected. Installing a CPU inference profile.'
+  fi
 fi
 HOST_RAM_GIB=$(awk '/^MemTotal:/ {printf "%.1f", $2 / 1048576}' /proc/meminfo)
 [[ -n $HOST_RAM_GIB ]] || die 'Could not read host RAM from /proc/meminfo.'

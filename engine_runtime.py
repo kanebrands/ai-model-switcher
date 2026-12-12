@@ -81,3 +81,25 @@ def parse_prometheus(raw, engine):
         if math.isfinite(value):
             result[parts[0]] = {"label": names[parts[0]], "value": value}
     return result
+
+
+BASALT_IMAGE = "local-ai/basalt:current"
+
+
+def basalt_blocker(hw):
+    if hw.get("gpu_provider") != "nvidia" or hw.get("compute_cap") != "12.0":
+        return "Basalt requires NVIDIA Blackwell compute capability 12.0 on this Docker deployment"
+    if hw.get("architecture") not in ("x86_64", "amd64") or not hw.get("avx2"):
+        return "The Basalt container requires x86-64 with AVX2"
+    major = str(hw.get("driver_version")).split(".")[0]
+    if not major.isdecimal() or int(major) < 580:
+        return "Basalt requires NVIDIA driver 580 or newer"
+    return ""
+
+
+def drm_name(provider, device):
+    if provider == "amd" and device == "0x7550":
+        return "AMD Radeon RX 9070 series (gfx1201)"
+    if provider == "intel" and device in {"0x56a0", "0x56a1", "0x56a5", "0xe20b", "0xe20c"}:
+        return "Intel Arc " + device
+    return ("AMD" if provider == "amd" else "Intel") + " GPU (Vulkan)"

@@ -13,7 +13,7 @@ def esc(value):
 
 
 def engine_label(run):
-    return {"llama_cpp": "llama.cpp", "strata": "Strata", "vllm": "vLLM",
+    return {"llama_cpp": "llama.cpp", "strata": "Strata", "basalt": "Basalt", "vllm": "vLLM",
             "comfyui": "ComfyUI"}.get(run_engine(run), "Unknown")
 
 

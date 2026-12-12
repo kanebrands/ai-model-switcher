@@ -159,7 +159,8 @@ assert source.count(anchor_helper) == 1
 source = source.replace(anchor_helper, anchor_helper + '''
 # The switcher uses this small CLI container only after the operator chooses
 # to apply a llama.cpp engine update in the web interface.
-sudo docker pull docker:cli''', 1)
+sudo docker pull docker:cli
+if (( GPU_CUDA_READY )); then sudo docker pull ubuntu:24.04; fi''', 1)
 
 compose_end = "\nCOMPOSE\n"
 assert source.count(compose_end) == 1

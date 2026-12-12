@@ -20,7 +20,7 @@ MAX_RESULTS = 10
 SEARCH_RESULTS = 200
 STRATA_REPO_LIMIT = 120
 STRATA_SEARCH_TERMS = ("Qwen4-35B-A3B-Strata", "Qwen3.6-35B-A3B", "Qwen3.8-Flash-Next", "Inkling-2-Mini")
-SEARCH_ENGINES = ("any", "llama_cpp", "strata", "vllm")
+SEARCH_ENGINES = ("any", "basalt", "llama_cpp", "strata", "vllm")
 REPO_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}"
 MIN_ENGINE_BUILD = {"inkling-2-mini": 12600}
 
@@ -147,8 +147,8 @@ class CatalogDiscovery:
         if engine not in SEARCH_ENGINES:
             raise ValueError("Choose a supported engine filter")
         query = normalize_search(query) if query.strip() else ""
-        if not query and engine != "strata":
-            raise ValueError("Enter a model or repository, or choose Strata to browse compatible families")
+        if not query and engine not in ("strata", "basalt"):
+            raise ValueError("Enter a model or repository, or choose Strata or Basalt to browse compatible families")
         with self.lock:
             if self.busy:
                 raise RuntimeError("Another Hugging Face search is running")
@@ -168,6 +168,8 @@ class CatalogDiscovery:
                 strata_image(hardware)  # No Strata container is available for some GPUs and CPU-only hosts.
             if query and re.fullmatch(REPO_PATTERN, query):
                 repos = [{"id": query}]
+            elif engine == "basalt":
+                repos = fetch_json("https://huggingface.co/api/models?search=basalt&sort=downloads&direction=-1&limit=100")
             elif engine == "strata":
                 repos = []
                 seen = set()
@@ -227,16 +229,18 @@ class CatalogDiscovery:
                          }
                         for entry in artifacts
                         if ((engine == "any") or
+                            (engine == "basalt" and entry["format"] == "basalt" and
+                             all(word in (lower + " " + entry["file"].lower()) for word in query.lower().split())) or
                             (engine == "llama_cpp" and entry["format"].startswith("gguf")) or
                             (engine == "vllm" and entry["format"] == "safetensors") or
                             (engine == "strata" and entry["format"] in ("gguf", "strata-pack") and
                              strata_family(repo, entry["file"], entry["format"]))) ]
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-                batches = list(pool.map(inspect, repos[:STRATA_REPO_LIMIT if engine == "strata" else 20]))
+                batches = list(pool.map(inspect, repos[:STRATA_REPO_LIMIT if engine in ("strata", "basalt") else 20]))
             items = [item for batch in batches for item in batch]
             # Exact repository searches show all verified variants; broad searches
             # keep a couple of small variants per repository for useful diversity.
-            if not query or not re.fullmatch(REPO_PATTERN, query):
+            if engine != "basalt" and (not query or not re.fullmatch(REPO_PATTERN, query)):
                 counts = {}
                 limited = []
                 for item in items:
@@ -362,6 +366,7 @@ class CatalogDiscovery:
             return None
         if (not re.fullmatch(REPO_PATTERN, item["repo"]) or
                 not (SAFE_PATH.fullmatch(item["file"]) and item["file"].lower().endswith(".gguf") or
+                     item.get("format") == "basalt" and SAFE_PATH.fullmatch(item["file"]) and item["file"].endswith(".basalt") or
                      item.get("format") == "safetensors" and item["file"] == "config.json" or
                      item.get("format") == "strata-pack" and
                      item["repo"] == "strata-engine/Qwen4-35B-A3B-Strata" and

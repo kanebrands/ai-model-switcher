@@ -106,7 +106,11 @@ elif (( NVIDIA_PCI )); then
   printf '\nNVIDIA driver installed. Reboot, then run this script again.\n'
   exit 0
 else
-  info 'No NVIDIA GPU detected; installing a CPU inference profile'
+  if compgen -G '/dev/dri/renderD*' >/dev/null; then
+    info 'Render device detected. Installer presets use CPU. For Vulkan acceleration install GGUF through Find models → Language.'
+  else
+    info 'No GPU render device detected. Installing a CPU inference profile.'
+  fi
 fi
 HOST_RAM_GIB=$(awk '/^MemTotal:/ {printf "%.1f", $2 / 1048576}' /proc/meminfo)
 [[ -n $HOST_RAM_GIB ]] || die 'Could not read host RAM from /proc/meminfo.'
@@ -134,6 +138,7 @@ sudo systemctl enable --now docker
 # The switcher uses this small CLI container only after the operator chooses
 # to apply a llama.cpp engine update in the web interface.
 sudo docker pull docker:cli
+if (( GPU_CUDA_READY )); then sudo docker pull ubuntu:24.04; fi
 
 if (( GPU_CUDA_READY )); then
   info 'Installing NVIDIA Container Toolkit'
@@ -985,7 +990,7 @@ from engine_runtime import parse_prometheus, strata_image
 from media_catalog import MediaManager, MEDIA_BY_ID
 from catalog_discovery import CatalogDiscovery
 from civitai_catalog import CivitaiCatalog
-from engine_updates import EngineUpdates, StrataUpdates
+from engine_updates import BasaltUpdates, EngineUpdates, StrataUpdates
 from vllm_updates import VllmUpdates
 from context_tuning import ContextTuner, context_presets
 from webui_updates import WebUIUpdates
@@ -1320,6 +1325,8 @@ def switch(target, internal=False, engine=None):
         backup = None
         change_requested = False
         started_here = False
+        if engine is None and target.startswith("hf-") and active_engine(target) == "basalt":
+            engine = "basalt"
         if engine is not None and target.startswith("hf-"):
             row = next((item for item in MODEL_MANAGER.installed() if item["candidate_id"] == target[3:]), None)
             if not row or engine not in model_views.selectable_engines(row, MODEL_MANAGER.hardware()):
@@ -1353,12 +1360,18 @@ def switch(target, internal=False, engine=None):
             if not running(start_name):
                 docker("POST", f"/containers/{start_name}/start")
                 started_here = True
-            if change or (started_here and target.startswith("hf-") and active_engine(target) == "strata"):
+            if change or (started_here and target.startswith("hf-") and active_engine(target) in ("strata", "basalt")):
                 for _ in range(180):
                     state = workload_state(start_name)
                     if state.startswith(("exited", "dead")):
                         raise RuntimeError("Selected engine exited while loading the model")
                     try:
+                        if active_engine(target) == "basalt":
+                            health = urllib.request.Request("http://" + start_name + ":8080/health",
+                                headers={"Authorization": "Bearer " + MODEL_MANAGER.api_key})
+                            with urllib.request.urlopen(health, timeout=4) as response:
+                                if not json.load(response).get("loaded"):
+                                    raise ValueError("Basalt is loading")
                         request = urllib.request.Request("http://" + start_name + ":8080/v1/models",
                                                          headers={"Authorization": "Bearer " + MODEL_MANAGER.api_key})
                         with urllib.request.urlopen(request, timeout=4) as response:
@@ -1406,6 +1419,7 @@ MEDIA_MANAGER = MediaManager(BENCHMARKS.path)
 CIVITAI = CivitaiCatalog(BENCHMARKS.path, os.environ["MEDIA_MODEL_DIR"], "/app/data/civitai-token")
 DISCOVERY = CatalogDiscovery(BENCHMARKS.path, MODEL_MANAGER)
 ENGINE_UPDATES = EngineUpdates(BENCHMARKS.path, os.environ["BENCHMARK_API_KEY"])
+BASALT = BasaltUpdates()
 STRATA_UPDATES = StrataUpdates(BENCHMARKS.path, MODEL_MANAGER)
 VLLM_UPDATES = VllmUpdates(BENCHMARKS.path, MODEL_MANAGER)
 CONTEXT_TUNER = ContextTuner(BENCHMARKS.path, MODEL_MANAGER, os.environ["BENCHMARK_API_KEY"])
@@ -1554,7 +1568,7 @@ def workload_snapshot():
             with urllib.request.urlopen(request, timeout=3) as response:
                 item = next((item for item in json.load(response).get("data", [])
                              if isinstance(item, dict) and item.get("id") == api_id), None)
-                ready = bool(item)
+                ready = bool(item) and (active_engine(mode) != "basalt" or state == "healthy")
                 if item:
                     candidate = (item.get("meta") or {}).get("n_ctx_train")
                     if isinstance(candidate, int) and candidate > 0:
@@ -1746,7 +1760,7 @@ class Handler(BaseHTTPRequestHandler):
                               '<span><a href="/profiles">Choose a profile</a> to assign models for text, image, video, and audio tasks.</span></div>')
         selected_mode = snapshot.get("mode") if snapshot.get("mode") in model_labels else next(iter(model_labels), None)
         managed_by_mode = {"hf-" + item["candidate_id"]: item for item in managed}
-        engine_labels = {"llama_cpp": "llama.cpp", "strata": "Strata", "vllm": "vLLM"}
+        engine_labels = {"basalt": "Basalt", "llama_cpp": "llama.cpp", "strata": "Strata", "vllm": "vLLM"}
         def engine_choice(which):
             item = managed_by_mode.get(which)
             if item:
@@ -1754,7 +1768,7 @@ class Handler(BaseHTTPRequestHandler):
                 return choices, item.get("engine") or choices[0]
             current = active_engine(which)
             return (current,), current
-        available_engines = tuple(name for name in ("llama_cpp", "strata", "vllm")
+        available_engines = tuple(name for name in ("llama_cpp", "strata", "basalt", "vllm")
                                   if any(name in engine_choice(which)[0] for which in model_labels))
         selected_engine = engine_choice(selected_mode)[1] if selected_mode else (available_engines[0] if available_engines else "")
         model_options = "".join(
@@ -2090,7 +2104,7 @@ class Handler(BaseHTTPRequestHandler):
                     job_names.update({item["id"]: item["name"] for item in BY_ID.values()})
                     active = (any(job["status"] in ("queued", "running") for job in jobs + media) or
                               catalog["status"] == "running" or search["status"] == "running" or
-                              engine["checking"] or engine["busy"] or strata["checking"] or strata["busy"] or
+                              engine["checking"] or engine["busy"] or strata["checking"] or strata["busy"] or BASALT.busy or
                               vllm["checking"] or vllm["busy"])
                     lines = [f'Text {job_names.get(job["candidate_id"], "Hugging Face model")}: {job["status"]} · {job["stage"]}'
                              for job in jobs if job["status"] in ("queued", "running")][:5]
@@ -2102,6 +2116,8 @@ class Handler(BaseHTTPRequestHandler):
                         lines.append("Hugging Face search running")
                     if engine["checking"] or engine["busy"]:
                         lines.append("Engine check or update running")
+                    if BASALT.busy:
+                        lines.append(BASALT.message)
                     if strata["checking"] or strata["busy"]:
                         lines.append("Strata check or update running")
                     if vllm["checking"] or vllm["busy"]:
@@ -2207,11 +2223,15 @@ class Handler(BaseHTTPRequestHandler):
                     DISCOVERY.maybe_refresh(hardware)
                     ENGINE_UPDATES.check_async()
                 STRATA_UPDATES.check_async()
+                BASALT.start(hardware, "auto")
                 VLLM_UPDATES.check_async()
                 try:
                     images = docker("GET", "/images/json")
                     engine_images = {ref for image in images for ref in
                                      (image.get("RepoTags") or []) + (image.get("RepoDigests") or [])}
+                    for image in images:
+                        if "local-ai/basalt:current" in (image.get("RepoTags") or []):
+                            engine_images.add("basalt-version:" + (image.get("Labels") or {}).get("local-ai.basalt", ""))
                     try:
                         if MODEL_MANAGER.selected_strata_image(hardware) in engine_images:
                             engine_images.add("strata-selected")
@@ -2238,7 +2258,7 @@ class Handler(BaseHTTPRequestHandler):
                                                   media_search={role: MEDIA_MANAGER.latest_search(role) for role in ("image", "inpainting", "video")},
                                                   media_owned=MEDIA_MANAGER.owned(),
                                                   audio_search=AUDIO_SEARCH, audio_jobs=audio_install_jobs(),
-                                                  strata=STRATA_UPDATES.status(), vllm=VLLM_UPDATES.status(), engine_images=engine_images,
+                                                  basalt=BASALT.status(), strata=STRATA_UPDATES.status(), vllm=VLLM_UPDATES.status(), engine_images=engine_images,
                                                   search_page=search_page))
             except Exception as exc:
                 self.send_error(503, f"Recommendations unavailable: {type(exc).__name__}")
@@ -2260,7 +2280,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(model_id) != 1 or not 1 <= len(model_id[0]) <= 256:
                 self.send_error(400, "Invalid model")
                 return
-            if selected_engine and (len(selected_engine) != 1 or selected_engine[0] not in ("llama_cpp", "strata", "vllm", "comfyui", "unknown")):
+            if selected_engine and (len(selected_engine) != 1 or selected_engine[0] not in ("llama_cpp", "strata", "basalt", "vllm", "comfyui", "unknown")):
                 self.send_error(400, "Invalid engine")
                 return
             runs = BENCHMARKS.model_runs(model_id[0], selected_engine[0] if selected_engine else None)
@@ -2633,7 +2653,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in ("/switch", "/benchmark", "/context/tune", "/benchmarks/delete", "/profiles/apply", "/profiles/cancel", "/models/install", "/models/uninstall", "/models/rename",
                              "/models/media/install", "/models/media/search", "/models/media/uninstall", "/models/audio/search", "/models/audio/install", "/models/audio/uninstall", "/models/refresh", "/models/search", "/models/hardware/rescan", "/models/discovered/install", "/models/hybrid", "/models/hybrid/apply",
                              "/models/civitai/search", "/models/civitai/install", "/models/civitai/token", "/models/civitai/uninstall",
-                             "/models/engine/check", "/models/engine/update", "/models/strata/check", "/models/strata/update",
+                             "/models/engine/check", "/models/engine/update", "/models/basalt/check", "/models/basalt/update", "/models/strata/check", "/models/strata/update",
                              "/models/vllm/check", "/models/vllm/update", "/webui/update", "/webui/update/dismiss",
                              "/sharing/save", "/sharing/reset", "/sharing/client", "/sharing/revoke",
                              "/sharing/parallel"):
@@ -3032,7 +3052,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return
-        if self.path in ("/models/refresh", "/models/search", "/models/hardware/rescan", "/models/engine/check", "/models/engine/update", "/models/strata/check", "/models/strata/update", "/models/vllm/check", "/models/vllm/update", "/models/discovered/install"):
+        if self.path in ("/models/refresh", "/models/search", "/models/hardware/rescan", "/models/engine/check", "/models/engine/update", "/models/basalt/check", "/models/basalt/update", "/models/strata/check", "/models/strata/update", "/models/vllm/check", "/models/vllm/update", "/models/discovered/install"):
             try:
                 if self.path == "/models/refresh":
                     DISCOVERY.start_refresh(fields.get("search", [""])[0])
@@ -3052,6 +3072,8 @@ class Handler(BaseHTTPRequestHandler):
                     if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or STRATA_UPDATES.busy or VLLM_UPDATES.busy:
                         raise RuntimeError("Finish the active benchmark, download or context test first")
                     ENGINE_UPDATES.start_update()
+                elif self.path.startswith("/models/basalt/"):
+                    BASALT.start(MODEL_MANAGER.hardware(), self.path.split("/")[-1])
                 elif self.path == "/models/strata/check":
                     STRATA_UPDATES.check_async(force=True)
                 elif self.path == "/models/strata/update":
@@ -3104,7 +3126,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("Invalid model")
                     selected_engine = fields.get("engine", [])
                     if selected_engine and (len(selected_engine) != 1 or selected_engine[0] not in
-                                            ("llama_cpp", "strata", "vllm", "comfyui", "unknown")):
+                                            ("llama_cpp", "strata", "basalt", "vllm", "comfyui", "unknown")):
                         raise ValueError("Invalid engine")
                     deleted = BENCHMARKS.delete_model(model_id[0], selected_engine[0] if selected_engine else None)
                 else:
@@ -3285,7 +3307,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             choice = fields.get("engine", [])
-            if choice and (len(choice) != 1 or choice[0] not in ("llama_cpp", "strata", "vllm")):
+            if choice and (len(choice) != 1 or choice[0] not in ("llama_cpp", "strata", "basalt", "vllm")):
                 raise ValueError("Choose llama.cpp, Strata, or vLLM")
             switch(mode, engine=choice[0] if choice else None)
             self._page(f"Start requested for {mode}. Refresh status before opening the service.")
@@ -3548,7 +3570,7 @@ def hardware_snapshot(container):
         image = inspect.get("Config", {}).get("Image", "").lower()
         engine = "strata" if "strata" in image else "llama_cpp" if "llama.cpp" in image else \
                  "vllm" if "vllm" in image else "comfyui" if "comfyui" in image else "unknown"
-    if engine == "strata":
+    if engine in ("strata", "basalt"):
         config.update({key: environment[key] for key in ("CONTEXT", "PARALLEL", "FAMILY", "MODEL_PATH") if key in environment})
     return {
         "engine": engine,
@@ -3568,7 +3590,7 @@ def run_engine(run):
         system = json.loads(run.get("system_json") or "{}")
     except (TypeError, ValueError):
         return "unknown"
-    if system.get("engine") in ("strata", "llama_cpp", "vllm", "comfyui"):
+    if system.get("engine") in ("strata", "basalt", "llama_cpp", "vllm", "comfyui"):
         return system["engine"]
     image = str(system.get("container_image") or "").lower()
     return "strata" if "strata" in image else "llama_cpp" if "llama.cpp" in image else \
@@ -3823,7 +3845,7 @@ def esc(value):
 
 
 def engine_label(run):
-    return {"llama_cpp": "llama.cpp", "strata": "Strata", "vllm": "vLLM",
+    return {"llama_cpp": "llama.cpp", "strata": "Strata", "basalt": "Basalt", "vllm": "vLLM",
             "comfyui": "ComfyUI"}.get(run_engine(run), "Unknown")
 
 
@@ -4466,6 +4488,18 @@ from benchmark_views import esc, shell
 
 # These links point to project-maintained documentation, not third-party installers.
 HARNESSES = (
+    ("OpenClaw", "Personal assistant for messaging and automation",
+     "Connects multiple channels to one local assistant and supports scheduled work.",
+     "Requires a running gateway and careful permissions for connected channels and tools.",
+     "https://docs.openclaw.ai/start/getting-started", "https://docs.openclaw.ai/start/onboarding-overview"),
+    ("Claude Code", "Terminal coding with repository tools",
+     "Interactive edits, shell commands and project instructions.",
+     "Requires Anthropic Messages support or a translating gateway. Local model tool use varies.",
+     "https://code.claude.com/docs/en/setup", "https://code.claude.com/docs/en/llm-gateway"),
+    ("Codex CLI", "Repository edits, reviews and tests",
+     "A local provider profile keeps the usual cloud configuration available.",
+     "Requires streaming Responses with tool calls. Chat Completions alone is insufficient.",
+     "https://developers.openai.com/codex/cli/", "https://developers.openai.com/codex/config-reference/"),
     ("Hermes Agent", "Persistent assistant across terminal and messaging channels",
      "Memory, skills, automation, and multiple execution backends.",
      "More setup and permission decisions than a focused coding tool; small local models may struggle with long tool loops.",
@@ -4539,6 +4573,22 @@ def index(api_base_url="http://YOUR-SWITCHER-HOST:YOUR-API-PORT/v1", context_tok
     body = f'''<style>.harness-intro,.harness-config{{width:100%}}.harness-grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}}.harness-card{{margin:0;display:flex;flex-direction:column;justify-content:space-between}}.harness-card h2{{margin:.1rem 0 .3rem}}.harness-card h3{{font-size:.8rem;letter-spacing:.12em;text-transform:uppercase;color:#e9bc82;margin:1rem 0 .2rem}}.harness-card p{{margin:.2rem 0}}.harness-purpose{{color:#b8d0ca}}.harness-links{{display:flex;flex-wrap:wrap;gap:.65rem;margin-top:1.2rem}}.harness-links a{{padding:.5rem .75rem;border:1px solid #52706c;border-radius:.55rem;text-decoration:none;background:#203438}}.harness-config pre{{overflow-x:auto;font-size:.84rem}}@media(max-width:800px){{.harness-grid{{grid-template-columns:1fr}}}}</style>
 <section class="card harness-intro"><h2>Connect a harness to this server</h2><ol><li>Install the harness on the computer where it should edit files. These links do not install software on the switcher host.</li><li>Use the API base <code>{esc(api_base_url)}</code> and a dedicated key from <a href="/sharing">Client sharing</a>.</li><li>Use stable model ID <code>local-llm-api</code> so the harness follows the active language model without changing its configuration.</li><li>Choose an OpenAI-compatible <strong>Chat Completions</strong> provider where offered. Test a read, a file edit, and a tool call before allowing autonomous work.</li></ol><p class="note">Compatibility and speed depend on the active engine, model, context, and tool-call format. A successful chat response does not prove that agent tools work. On an untrusted network, put the API behind HTTPS before sending keys.</p></section>
 <section class="card harness-config" id="opencode-config"><h2>Use this API in OpenCode 2.x</h2><p>Save this JSON in <code>~/.config/opencode/opencode.json</code> on the computer running OpenCode, or merge it into that file if you already have a configuration. OpenCode’s <code>--server</code> option expects an OpenCode V2 server with <code>/api/info</code>; the AI Model Switcher provides an OpenAI-compatible <code>/v1</code> model API. Configure it as a model provider instead.</p><pre><code>{config}</code></pre><p>Save a dedicated API key from <a href="/sharing">Client sharing</a> in <code>~/.config/opencode/local-llm-api-key</code> and make that file readable only by your user. The <code>apiKey</code> setting sends the bearer token; a separate Authorization header is unnecessary. The example uses the active model’s current context as a starting value. If OpenCode runs outside this network, change <code>baseURL</code> to the address it can reach. If you switch to a model with a smaller context or different tool support, adjust <code>limit</code> and <code>capabilities</code> accordingly.</p><p class="note">See OpenCode’s {_link("https://opencode.ai/docs/config/", "config locations")} and {_link("https://opencode.ai/docs/models/", "OpenAI-compatible model setup")}.</p></section>
+<section class="card harness-config"><h2>Local provider setup</h2>
+<p>Use a dedicated client key. The commands below assume you have set <code>SWITCHER_API_KEY</code> in your terminal.</p>
+<details><summary>OpenClaw</summary><p>Run <code>openclaw onboard</code> on the gateway host. Choose Custom Provider → OpenAI-compatible (Chat Completions). Enter <code>{esc(api_base_url)}</code>, your key and model ID <code>local-llm-api</code>. Complete the connection test before linking channels.</p></details>
+<details><summary>Claude Code</summary><p>With a backend serving Anthropic Messages at <code>/v1/messages</code>, launch with the server root. For a Chat Completions-only model, use the root URL and credentials of an Anthropic-compatible translation gateway instead. Use a separate terminal without conflicting Anthropic credentials.</p>
+<pre><code>ANTHROPIC_BASE_URL={esc(api_base_url.removesuffix("/v1"))} ANTHROPIC_AUTH_TOKEN="$SWITCHER_API_KEY" claude --model local-llm-api</code></pre></details>
+<details><summary>Codex CLI</summary><p>For an engine supporting <code>/v1/responses</code>, merge these sections into <code>~/.codex/config.toml</code>. Start with <code>codex --profile switcher</code>. Use plain <code>codex</code> for your normal default.</p>
+<pre><code>[model_providers.switcher]
+name = "AI Model Switcher"
+base_url = "{esc(api_base_url)}"
+env_key = "SWITCHER_API_KEY"
+wire_api = "responses"
+
+[profiles.switcher]
+model_provider = "switcher"
+model = "local-llm-api"</code></pre></details>
+<p class="note">These clients use the selected local model. The switcher forwards requests without converting between API formats.</p></section>
 <h2>Choose a harness</h2><p class="note">The tradeoffs below are practical guidance based on each project's documented features; they are not benchmark results for the currently selected model.</p><div class="harness-grid">''' + rows + '</div>'
     return shell("Coding harnesses", body)
 HARNESS_VIEWS
@@ -4563,7 +4613,7 @@ import urllib.request
 import uuid
 from model_artifacts import artifact_sets, SAFE_PATH
 from hybrid_memory import memory_plan
-from engine_runtime import STRATA_VERSION, strata_family, strata_image
+from engine_runtime import BASALT_IMAGE, basalt_blocker, drm_name, STRATA_VERSION, strata_family, strata_image
 
 from benchmarks import MODELS, docker_api, docker_exec, docker_stream_text
 
@@ -4726,7 +4776,7 @@ def hub_metadata(candidate):
         info = json.load(response)
     if info.get("gated") or not re.fullmatch(r"[0-9a-f]{40}", info.get("sha", "")):
         raise ValueError("Repository is gated or missing a commit hash")
-    if candidate.get("format") in ("gguf", "gguf-sharded", "safetensors", "strata-pack"):
+    if candidate.get("format") in ("gguf", "gguf-sharded", "safetensors", "strata-pack", "basalt"):
         entry = next((item for item in artifact_sets(info.get("siblings", []), info.get("config"))
                       if item["format"] == candidate["format"] and item["file"] == candidate["file"]), None)
         if not entry:
@@ -4914,7 +4964,7 @@ class ModelManager:
                     raise ValueError("Stored model path is unsafe")
                 if model_format == "gguf" and "/" not in filename and filename.endswith(".gguf"):
                     relative = filename
-                elif (model_format in ("gguf-sharded", "safetensors") or model_format == "gguf") and filename.startswith("hf-" + candidate_id + "/"):
+                elif (model_format in ("gguf-sharded", "safetensors", "basalt") or model_format == "gguf") and filename.startswith("hf-" + candidate_id + "/"):
                     relative = "hf-" + candidate_id
                 elif model_format in ("safetensors", "strata-pack") and filename == "hf-" + candidate_id:
                     relative = filename
@@ -5054,7 +5104,7 @@ class ModelManager:
         info = docker_api("GET", "/info")
         ram = info["MemTotal"]
         gpu_name, vram_mib, gpu_uuid, driver_version = None, None, None, None
-        query = ["nvidia-smi", "--query-gpu=name,memory.total,uuid,driver_version", "--format=csv,noheader,nounits"]
+        query = ["nvidia-smi", "--query-gpu=name,memory.total,uuid,driver_version,compute_cap", "--format=csv,noheader,nounits"]
         output = None
         for _, container in MODELS.values():
             if os.environ.get("AI_GPU_COMPATIBLE") == "0":
@@ -5064,7 +5114,9 @@ class ModelManager:
                 if not state.get("Running"):
                     continue
                 output = docker_exec(container, query)
-                break
+                if output and len(output.splitlines()[0].split(",")) >= 4:
+                    break
+                output = None
             except (RuntimeError, ValueError, IndexError, KeyError):
                 continue
         if not output and os.environ.get("AI_GPU_COMPATIBLE") != "0":
@@ -5072,8 +5124,13 @@ class ModelManager:
             # after a GPU replacement, before any model container is running.
             container_id = None
             try:
+                try:
+                    docker_api("GET", "/images/ubuntu:24.04/json")
+                    probe_image = "ubuntu:24.04"
+                except RuntimeError:
+                    probe_image = GGUF_IMAGE
                 container_id = docker_api("POST", "/containers/create?name=local-ai-hardware-" + uuid.uuid4().hex[:12], {
-                    "Image": GGUF_IMAGE, "Entrypoint": ["nvidia-smi"], "Cmd": query[1:],
+                    "Image": probe_image, "Entrypoint": ["nvidia-smi"], "Cmd": query[1:],
                     "HostConfig": {"NetworkMode": "none", "Memory": 256 * 2**20,
                                    "DeviceRequests": [{"Driver": "nvidia", "Count": 1, "Capabilities": [["gpu"]]}]}})["Id"]
                 docker_api("POST", f"/containers/{container_id}/start")
@@ -5092,12 +5149,14 @@ class ModelManager:
                         docker_api("DELETE", f"/containers/{container_id}?force=1")
                     except RuntimeError:
                         pass
+        compute_cap = None
         if output:
             try:
                 values = [part.strip() for part in output.splitlines()[0].split(",")]
                 gpu_name, vram, gpu_uuid = values[:3]
                 driver_version = values[3] if len(values) > 3 else None
                 vram_mib = int(vram)
+                compute_cap = values[4] if len(values) > 4 else None
             except (ValueError, IndexError):
                 gpu_name, vram_mib, gpu_uuid, driver_version = None, None, None, None
         provider = "nvidia" if gpu_name else None
@@ -5115,16 +5174,23 @@ class ModelManager:
                 render_devices.append("/dev/dri/" + entry)
                 if not provider:
                     provider = "amd" if vendor == "0x1002" else "intel"
-                    gpu_name = ("AMD" if provider == "amd" else "Intel") + " GPU (Vulkan)"
+                    try:
+                        with open(f"{drm_root}/{entry}/device/device", encoding="ascii") as stream:
+                            device_id = stream.read().strip().lower()
+                    except OSError:
+                        device_id = ""
+                    gpu_name = drm_name(provider, device_id)
                     try:
                         with open(f"{drm_root}/{entry}/device/mem_info_vram_total", encoding="ascii") as stream:
                             vram_mib = int(stream.read().strip()) // 2**20
                     except (OSError, ValueError):
                         pass
+        avx2 = False
         cpu_model = None
         try:
             with open("/proc/cpuinfo", encoding="utf-8") as stream:
                 cpu_model = next((line.split(":", 1)[1].strip() for line in stream if line.startswith("model name")), None)
+                avx2 = "avx2" in stream.read().split()
         except OSError:
             pass
         signature = {"gpu": gpu_name, "gpu_uuid": gpu_uuid, "driver_version": driver_version, "gpu_provider": provider,
@@ -5137,7 +5203,7 @@ class ModelManager:
             db.execute("INSERT INTO hardware_state(id,fingerprint,changed_at) VALUES(1,?,?) "
                        "ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,changed_at=excluded.changed_at",
                        (fingerprint, changed_at))
-        return {"gpu": gpu_name, "gpu_uuid": gpu_uuid, "driver_version": driver_version, "gpu_provider": provider,
+        return {"compute_cap": compute_cap, "architecture": info.get("Architecture"), "avx2": avx2, "gpu": gpu_name, "gpu_uuid": gpu_uuid, "driver_version": driver_version, "gpu_provider": provider,
                 "render_devices": render_devices, "vram_mib": vram_mib,
                 "cpu_model": cpu_model, "cpu_threads": info.get("NCPU"),
                 "ram_gib": round(ram / 2**30, 1), "fingerprint": fingerprint,
@@ -5255,6 +5321,10 @@ class ModelManager:
             model_format = metadata.get("format", "gguf")
             plan = self.plan(hardware, metadata["size"], model_format)
             runtime = plan["runtime"]
+            if model_format == "basalt":
+                if basalt_blocker(hardware) or runtime != "gpu":
+                    raise ValueError(basalt_blocker(hardware) or "Basalt requires GPU placement")
+                self._ensure_image(BASALT_IMAGE)
             if model_format == "strata-pack":
                 if (candidate["repo"] != "strata-engine/Qwen4-35B-A3B-Strata" or
                         not re.fullmatch(r"Qwen4-35B-A3B-(?:Compact|Balanced|Ultra)\.strata", candidate["file"])):
@@ -5282,7 +5352,7 @@ class ModelManager:
                 raise ValueError("Estimated model memory exceeds the available GPU/RAM budget; select Try anyway to override")
             if metadata["size"] * 1.2 + self.reserved_bytes > hardware["disk_free_gib"] * 2**30:
                 raise ValueError("Insufficient model storage")
-            context_tokens = (32768 if model_format == "strata-pack" else
+            context_tokens = (8192 if model_format == "basalt" else 32768 if model_format == "strata-pack" else
                               context_for_hardware(candidate, metadata["size"], hardware.get("vram_mib"))
                               if runtime == "gpu" and hardware.get("vram_mib") else
                               min(16384 if available_bytes - metadata["size"] >= 16 * 2**30 else
@@ -5464,6 +5534,10 @@ class ModelManager:
                     if digest.hexdigest() != item["sha256"]:
                         os.unlink(path)  # A retry must fetch this file again, not skip its matching size.
                         raise ValueError("Downloaded file SHA256 does not match Hugging Face: " + item["path"])
+            if metadata.get("format") == "basalt":
+                with open(os.path.join(self.model_dir, stage_dir, candidate["file"]), "rb") as pack:
+                    if pack.read(12) != b"BASALTMF" + (2).to_bytes(4, "little"):
+                        raise ValueError("Expected a Basalt version 2 model pack")
             self._check_download(job_id, final=True)
             model_format = metadata.get("format", "gguf")
             if model_format == "gguf" and len(files) == 1 and "/" not in candidate["file"]:
@@ -5489,14 +5563,14 @@ class ModelManager:
             self._ensure_image(image)
             serving_config = self.serving_config(filename, alias, context_tokens, runtime=runtime,
                                                  model_format=model_format, hardware=hardware,
-                                                 engine="strata" if model_format == "strata-pack" else "llama_cpp",
+                                                 engine="basalt" if model_format == "basalt" else "strata" if model_format == "strata-pack" else "llama_cpp",
                                                  repo=candidate["repo"],
                                                  cpu_offload_gb=(plan or {}).get("offload_gb", 0),
                                                  hybrid_enabled=(plan or {}).get("hybrid_enabled", True))
             serving = docker_api("POST", "/containers/create?name=" + container, serving_config)["Id"]
             with self.connect() as db:
                 db.execute("INSERT INTO installed_models(candidate_id,repo,filename,revision,sha256,size,installed_at,alias,container,context_tokens,runtime,format,files_json,hybrid_enabled,cpu_offload_gb,engine) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                           (candidate["id"], candidate["repo"], filename, metadata["revision"], metadata["sha256"], metadata["size"], now(), alias, container, context_tokens, runtime, model_format, json.dumps(files), int((plan or {}).get("hybrid_enabled", True)), (plan or {}).get("offload_gb", 0), "strata" if model_format == "strata-pack" else "vllm" if model_format == "safetensors" else "llama_cpp"))
+                           (candidate["id"], candidate["repo"], filename, metadata["revision"], metadata["sha256"], metadata["size"], now(), alias, container, context_tokens, runtime, model_format, json.dumps(files), int((plan or {}).get("hybrid_enabled", True)), (plan or {}).get("offload_gb", 0), "basalt" if model_format == "basalt" else "strata" if model_format == "strata-pack" else "vllm" if model_format == "safetensors" else "llama_cpp"))
             MODELS["hf-" + candidate["id"]] = (alias, container)
             serving = None
             self._job(job_id, status="completed", stage="installed; ready to select", ended_at=now())
@@ -5527,6 +5601,8 @@ class ModelManager:
         except RuntimeError as exc:
             if "Docker API 404" not in str(exc):
                 raise
+        if image == BASALT_IMAGE:
+            raise ValueError("Build Basalt under Find models → System first")
         name = "local-ai-image-pull-" + uuid.uuid4().hex[:12]
         helper = docker_api("POST", "/containers/create?name=" + name, {
             "Image": "docker:cli", "Cmd": ["docker", "pull", image],
@@ -5547,6 +5623,8 @@ class ModelManager:
 
     @staticmethod
     def runtime_image(model_format, runtime):
+        if model_format == "basalt":
+            return BASALT_IMAGE
         if model_format == "safetensors":
             return VLLM_CUDA_IMAGE if runtime == "gpu" else (
                 "vllm/vllm-openai-cpu:latest-arm64" if platform.machine() in ("aarch64", "arm64") else VLLM_CPU_IMAGE)
@@ -5589,6 +5667,26 @@ class ModelManager:
     def serving_config(self, filename, alias, context_tokens, image=None, parallel_slots=1,
                        runtime="gpu", model_format="gguf", hardware=None, cpu_offload_gb=0,
                        hybrid_enabled=True, engine="llama_cpp", repo=""):
+        if model_format == "basalt":
+            hardware = hardware or self.hardware()
+            if basalt_blocker(hardware) or runtime != "gpu" or not filename.endswith(".basalt"):
+                raise ValueError(basalt_blocker(hardware) or "Basalt requires a native GPU pack")
+            # Keep configuration private to each container so rollback restores its original settings.
+            config = {"version": 2, "models": [{"model": "/models/" + filename, "alias": alias,
+                      "gpu": 0, "kv": "int8", "max-context": context_tokens}], "server": {"port": 8080}}
+            return {"Image": image or BASALT_IMAGE, "Labels": {"local-ai.engine": "basalt", "local-ai.model-manager": "1"},
+                    "Env": ["CONTEXT=" + str(context_tokens), "PARALLEL=1", "BASALT_CONFIG=" + json.dumps(config),
+                            "API_KEY=" + self.api_key],
+                    "Healthcheck": {"Test": ["CMD", "python3", "-c",
+                        "import json,os,urllib.request as u; req=u.Request('http://127.0.0.1:8080/health', "
+                        "headers={'Authorization':'Bearer '+os.environ['API_KEY']}); "
+                        "exit(0 if json.load(u.urlopen(req,timeout=4)).get('loaded') else 1)"],
+                        "Interval": 10_000_000_000, "StartPeriod": 360_000_000_000, "Retries": 3},
+                    "Entrypoint": ["/bin/sh", "-ec"],
+                    "Cmd": ['echo "$BASALT_CONFIG" > /data/basalt_config.json && exec basalt serve --config /data/basalt_config.json --host 0.0.0.0 --api-key "$API_KEY"'],
+                    "HostConfig": {"Binds": [self.host_dir + ":/models:ro"], "NetworkMode": self.network,
+                                   "Tmpfs": {"/data": "rw,nosuid,nodev"}, "RestartPolicy": {"Name": "unless-stopped"},
+                                   "DeviceRequests": [{"Driver": "nvidia", "DeviceIDs": ["0"], "Capabilities": [["gpu"]]}]}}
         if engine == "strata":
             family = strata_family(repo, filename, model_format)
             if not family:
@@ -5832,6 +5930,28 @@ def parse_prometheus(raw, engine):
         if math.isfinite(value):
             result[parts[0]] = {"label": names[parts[0]], "value": value}
     return result
+
+
+BASALT_IMAGE = "local-ai/basalt:current"
+
+
+def basalt_blocker(hw):
+    if hw.get("gpu_provider") != "nvidia" or hw.get("compute_cap") != "12.0":
+        return "Basalt requires NVIDIA Blackwell compute capability 12.0 on this Docker deployment"
+    if hw.get("architecture") not in ("x86_64", "amd64") or not hw.get("avx2"):
+        return "The Basalt container requires x86-64 with AVX2"
+    major = str(hw.get("driver_version")).split(".")[0]
+    if not major.isdecimal() or int(major) < 580:
+        return "Basalt requires NVIDIA driver 580 or newer"
+    return ""
+
+
+def drm_name(provider, device):
+    if provider == "amd" and device == "0x7550":
+        return "AMD Radeon RX 9070 series (gfx1201)"
+    if provider == "intel" and device in {"0x56a0", "0x56a1", "0x56a5", "0xe20b", "0xe20c"}:
+        return "Intel Arc " + device
+    return ("AMD" if provider == "amd" else "Intel") + " GPU (Vulkan)"
 ENGINE_RUNTIME
 
 cat > "$INSTALL_DIR/gpu_control/engine_metrics.js" <<'ENGINE_METRICS_JS'
@@ -5958,7 +6078,7 @@ def file_record(row):
     digest = (row.get("lfs") or {}).get("sha256")
     if not isinstance(name, str) or not SAFE_PATH.fullmatch(name) or ".." in name.split("/"):
         return None
-    if not isinstance(size, int) or size <= 0 or size > 200_000_000_000:
+    if not isinstance(size, int) or size <= 0 or size > (2**40 if name.endswith(".basalt") else 200_000_000_000):
         return None
     if digest is not None and not re.fullmatch(r"[0-9a-f]{64}", digest):
         return None
@@ -5969,6 +6089,10 @@ def artifact_sets(siblings, config=None):
     """Return complete GGUF sets and one supported Safetensors snapshot."""
     files = {row["path"]: row for raw in siblings if (row := file_record(raw))}
     result = []
+    for name, row in files.items():
+        if name.endswith(".basalt") and row["sha256"] and "." not in name.split("/"):
+            result.append({"format": "basalt", "file": name, "files": [row],
+                           "size": row["size"], "sha256": row["sha256"]})
     # The native Qwen4 packs require a companion PLE table. Never offer the
     # table as a standalone language model or mix different pack tiers.
     ple_q4 = files.get("Qwen4-35B-A3B-PLE-Q4.gguf")
@@ -6032,7 +6156,7 @@ from urllib.parse import quote
 from benchmark_views import shell
 from hybrid_memory import memory_plan
 from model_catalog import BY_ID, ModelManager, model_display_name, preferred_alias
-from engine_runtime import strata_family, strata_image
+from engine_runtime import BASALT_IMAGE, basalt_blocker, strata_family, strata_image
 
 MODEL_TABS = ("system", "language", "image", "inpainting", "video", "transcription", "speech")
 MODEL_TAB_LABELS = ("System", "Language", "Image", "Inpainting", "Video", "Transcription", "Speech")
@@ -6076,9 +6200,13 @@ def hugging_face_source(repo):
 def compatible_engines(item, hardware=None, engine_images=()):
     """Show compatible runtimes and whether their image is already present."""
     fmt = item.get("format", "gguf")
+    if fmt == "basalt":
+        return basalt_blocker(hardware or {}) or ("Basalt (installed)" if BASALT_IMAGE in engine_images else "Build Basalt on the System tab")
     if fmt == "strata-pack":
         if (hardware or {}).get("gpu_provider") == "intel":
             return "Strata native Qwen4 tiers unavailable on Intel Arc"
+        if not selectable_engines(item, hardware):
+            return "Strata unavailable on this hardware"
         names = ("Strata",)
     elif fmt == "safetensors":
         names = ("vLLM",)
@@ -6114,6 +6242,8 @@ def installed_model_identity(item, hardware=None, engine_images=()):
 def selectable_engines(item, hardware=None):
     """Engines actually selectable for this installed model and host."""
     model_format = item.get("format", "gguf")
+    if model_format == "basalt":
+        return () if basalt_blocker(hardware or {}) or not (item.get("filename") or item.get("file", "")).endswith(".basalt") else ("basalt",)
     if model_format == "strata-pack":
         if (hardware or {}).get("gpu_provider") == "intel":
             return ()
@@ -6140,7 +6270,9 @@ def selectable_engines(item, hardware=None):
 def activate_form(item, csrf, hardware=None):
     mode = "hf-" + item["candidate_id"]
     engine = item.get("engine") or ("vllm" if item.get("format") == "safetensors" else "llama_cpp")
-    choices = "".join(f'<option value="{name}"{" selected" if engine == name else ""}>{"llama.cpp" if name == "llama_cpp" else "Strata"}</option>'
+    if not selectable_engines(item, hardware):
+        return '<span class="note">Unavailable on this hardware</span>'
+    choices = "".join(f'<option value="{name}"{" selected" if engine == name else ""}>{"llama.cpp" if name == "llama_cpp" else name.title()}</option>'
                       for name in selectable_engines(item, hardware) if name != "vllm")
     selector = (f'<label>Engine <select name="engine">{choices}</select></label>' if choices else
                 f'<span class="note">Engine: {esc(engine)}</span>')
@@ -6205,6 +6337,11 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
         override = ('' if fit else
                     '<label class="note"><input type="checkbox" name="override_fit" value="1" required> '
                     'Try anyway; loading may fail or use swap and run slowly</label><br>')
+        if item.get("format") == "basalt":
+            reason = basalt_blocker(hardware or {}) or ("Build Basalt on System first" if BASALT_IMAGE not in engine_images else
+                     "GPU placement required" if item.get("runtime") != "gpu" else "")
+            if reason:
+                disabled, override, state = " disabled", "", reason
         action = (f'<form method="post" action="/models/discovered/install">'
                   f'<input type="hidden" name="token" value="{esc(csrf)}">'
                   f'<input type="hidden" name="candidate" value="{esc(item["id"])}">'
@@ -6213,7 +6350,7 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
         if item.get("quantization"):
             variant += " / " + item["quantization"].upper()
         file_label = item["file"] + (f' ({len(item["files"])} files)' if len(item.get("files", [])) > 1 else "")
-        runtime_label = ("Strata GPU" if item.get("format") == "strata-pack" else
+        runtime_label = ("Basalt GPU" if item.get("format") == "basalt" else "Strata GPU" if item.get("format") == "strata-pack" else
                          item.get("runtime", "gpu").upper())
         if item.get("hybrid_used"):
             runtime_label += f' + RAM (est. {item.get("ram_needed_gib", "?")} GiB)'
@@ -6234,10 +6371,10 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
     search_engine = search.get("engine") or "any"
     engine_options = ''.join(f'<option value="{value}"{" selected" if search_engine == value else ""}>{label}</option>'
                              for value, label in (("any", "Any engine"), ("llama_cpp", "llama.cpp"),
-                                                  ("strata", "Strata"), ("vllm", "vLLM")))
+                                                  ("strata", "Strata"), ("basalt", "Basalt"), ("vllm", "vLLM")))
     installed_rows = []
     for item in installed:
-        assistance = "Enabled" if item.get("hybrid_enabled", 1) else "Disabled"
+        assistance = "Managed by Basalt" if item.get("format") == "basalt" else "Enabled" if item.get("hybrid_enabled", 1) else "Disabled"
         if item.get("cpu_offload_gb"):
             assistance += f' · {item["cpu_offload_gb"]} GiB vLLM offload'
         plan = memory_plan(hardware or {}, item["size"], item.get("format", "gguf"), hybrid_enabled)
@@ -6245,7 +6382,7 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
                    plan["hybrid_enabled"] != bool(item.get("hybrid_enabled", 1)) or
                    plan["offload_gb"] != item.get("cpu_offload_gb", 0))
         apply_form = ""
-        if differs:
+        if differs and item.get("format") != "basalt":
             override = ('' if plan["fits"] else
                         '<label class="note"><input type="checkbox" name="override_fit" value="1" required> Try anyway</label> ')
             apply_form = (f'<details class="model-action-panel"><summary>Update memory setting</summary>'
@@ -6261,7 +6398,7 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
                               f'{uninstall_form(item, csrf, active_models)}</div></td></tr>')
     return (f'<section class="card" id="specific-search"><h2>Search Hugging Face models by name or engine</h2>'
             '<p>Search by model name, publisher, exact owner/repository ID, or a Hugging Face repository URL. '
-            'Choose Strata and leave the text box blank to browse its recognized model families, including Qwen4 native packs; enter Qwen or unsloth to refine that list. '
+            'Choose Basalt to browse .basalt files or filter by filename, model, or publisher. Choose Strata and leave the text box blank to browse its recognized model families, including Qwen4 native packs; enter Qwen or unsloth to refine that list. '
             'The engine filter shows candidates the switcher can stage on detected hardware, not a successful engine load test. '
             'Broad Strata searches inspect up to 120 popular GGUF repositories and show up to 200 verified variants; use a name or publisher to find others. '
             'Without an engine filter, search lists complete GGUF shard sets, single-file GGUF, verified Qwen4 Strata packs, and Safetensors repositories with standard tokenizer and configuration files. '
@@ -6294,7 +6431,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
           media_suggestions=(), media_jobs=(), comfy_url="", discovery=None, engine=None, search=None,
           hybrid_enabled=True, active_models=(), message="", media_query="", civitai=None,
           civitai_installed=(), civitai_jobs=(), civitai_token_set=False, media_search=None,
-          audio_search=None, audio_jobs=(), media_owned=(), strata=None, vllm=None, engine_images=(), search_page=1):
+          audio_search=None, audio_jobs=(), media_owned=(), strata=None, vllm=None, engine_images=(), search_page=1, basalt=None):
     selected_on = " selected" if prefer_ablit else ""
     selected_off = "" if prefer_ablit else " selected"
     hardware_line = (f'<h2>Detected hardware</h2><p>GPU: <strong>{esc(hardware["gpu"] or "unavailable")}</strong> · '
@@ -6376,6 +6513,22 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                    '<button type="submit">Check Strata updates</button></form>' + strata_action +
                    (f'<p>Latest Strata update: <strong>{esc(strata_job.get("status"))}</strong> · '
                     f'{esc(strata_job.get("stage"))} · {esc(strata_job.get("error"))}</p>' if strata_job else '') + '</div>')
+    basalt = basalt or {}
+    reason = basalt_blocker(hardware)
+    installed_tag = next((ref.split(":", 1)[1] for ref in engine_images if ref.startswith("basalt-version:")), "")
+    engine_box += '<div class="strata-updates"><h3>Basalt updates</h3>'
+    if reason:
+        engine_box += f'<p>{esc(reason)}. Browse native packs on the Language tab.</p>'
+    else:
+        engine_box += f'<p>Installed version · {esc(installed_tag or "Unavailable")} · {esc(basalt.get("message", ""))}</p>'
+        engine_box += '<p>Builds the official release locally. Allow time and disk space for CUDA compilation. Activate the model again after switching away.</p>'
+        if not basalt.get("busy"):
+            for action, title in (("check", "Check Basalt updates"), ("update", "Update Basalt" if installed_tag else "Build and install Basalt")):
+                if action == "update" and (not basalt.get("latest") or installed_tag == basalt["latest"]):
+                    continue
+                engine_box += (f'<form method="post" action="/models/basalt/{action}">'
+                               f'<input type="hidden" name="token" value="{esc(csrf)}"><button>{title}</button></form>')
+    engine_box += '</div>'
     vllm = vllm or {"checking": False, "busy": False, "update_available": None,
                     "error": None, "job": None, "variant": None}
     vllm_status = ("Checking Docker Hub…" if vllm.get("checking") else
@@ -6488,7 +6641,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                               f'<td>{esc(job["stage"])}</td><td>{esc(job["error"])}</td></tr>')
     refreshing = (refreshing or bool(media_installing) or discovery["status"] == "running"
                   or bool(engine.get("checking")) or bool(engine.get("busy")) or
-                  bool(strata.get("checking")) or bool(strata.get("busy")))
+                  bool(strata.get("checking")) or bool(strata.get("busy")) or bool(basalt.get("busy")))
     comfy_link = f'<a href="{esc(comfy_url)}">Open ComfyUI</a>' if comfy_url else "Open ComfyUI from the switcher"
     tab_buttons = ''.join(f'<button type="button" role="tab" id="button-{tab}" aria-controls="tab-{tab}" '
                           f'aria-selected="{str(tab == "system").lower()}" data-tab-target="{tab}">{label}</button>'
@@ -6735,7 +6888,7 @@ MAX_RESULTS = 10
 SEARCH_RESULTS = 200
 STRATA_REPO_LIMIT = 120
 STRATA_SEARCH_TERMS = ("Qwen4-35B-A3B-Strata", "Qwen3.6-35B-A3B", "Qwen3.8-Flash-Next", "Inkling-2-Mini")
-SEARCH_ENGINES = ("any", "llama_cpp", "strata", "vllm")
+SEARCH_ENGINES = ("any", "basalt", "llama_cpp", "strata", "vllm")
 REPO_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}"
 MIN_ENGINE_BUILD = {"inkling-2-mini": 12600}
 
@@ -6862,8 +7015,8 @@ class CatalogDiscovery:
         if engine not in SEARCH_ENGINES:
             raise ValueError("Choose a supported engine filter")
         query = normalize_search(query) if query.strip() else ""
-        if not query and engine != "strata":
-            raise ValueError("Enter a model or repository, or choose Strata to browse compatible families")
+        if not query and engine not in ("strata", "basalt"):
+            raise ValueError("Enter a model or repository, or choose Strata or Basalt to browse compatible families")
         with self.lock:
             if self.busy:
                 raise RuntimeError("Another Hugging Face search is running")
@@ -6883,6 +7036,8 @@ class CatalogDiscovery:
                 strata_image(hardware)  # No Strata container is available for some GPUs and CPU-only hosts.
             if query and re.fullmatch(REPO_PATTERN, query):
                 repos = [{"id": query}]
+            elif engine == "basalt":
+                repos = fetch_json("https://huggingface.co/api/models?search=basalt&sort=downloads&direction=-1&limit=100")
             elif engine == "strata":
                 repos = []
                 seen = set()
@@ -6942,16 +7097,18 @@ class CatalogDiscovery:
                          }
                         for entry in artifacts
                         if ((engine == "any") or
+                            (engine == "basalt" and entry["format"] == "basalt" and
+                             all(word in (lower + " " + entry["file"].lower()) for word in query.lower().split())) or
                             (engine == "llama_cpp" and entry["format"].startswith("gguf")) or
                             (engine == "vllm" and entry["format"] == "safetensors") or
                             (engine == "strata" and entry["format"] in ("gguf", "strata-pack") and
                              strata_family(repo, entry["file"], entry["format"]))) ]
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-                batches = list(pool.map(inspect, repos[:STRATA_REPO_LIMIT if engine == "strata" else 20]))
+                batches = list(pool.map(inspect, repos[:STRATA_REPO_LIMIT if engine in ("strata", "basalt") else 20]))
             items = [item for batch in batches for item in batch]
             # Exact repository searches show all verified variants; broad searches
             # keep a couple of small variants per repository for useful diversity.
-            if not query or not re.fullmatch(REPO_PATTERN, query):
+            if engine != "basalt" and (not query or not re.fullmatch(REPO_PATTERN, query)):
                 counts = {}
                 limited = []
                 for item in items:
@@ -7077,6 +7234,7 @@ class CatalogDiscovery:
             return None
         if (not re.fullmatch(REPO_PATTERN, item["repo"]) or
                 not (SAFE_PATH.fullmatch(item["file"]) and item["file"].lower().endswith(".gguf") or
+                     item.get("format") == "basalt" and SAFE_PATH.fullmatch(item["file"]) and item["file"].endswith(".basalt") or
                      item.get("format") == "safetensors" and item["file"] == "config.json" or
                      item.get("format") == "strata-pack" and
                      item["repo"] == "strata-engine/Qwen4-35B-A3B-Strata" and
@@ -7567,6 +7725,78 @@ class StrataUpdates:
                 self.busy = False
                 self.check["checked_at"] = None
             self.check_async(force=True)
+
+
+class BasaltUpdates:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.busy = False
+        self.checked = 0
+        self.latest = ""
+        self.message = "Check for a Basalt release."
+
+    def status(self):
+        return dict(busy=self.busy, message=self.message, latest=self.latest)
+
+    def start(self, hardware, action):
+        from engine_runtime import basalt_blocker
+        reason = basalt_blocker(hardware)
+        if reason:
+            if action == "auto":
+                return
+            raise ValueError(reason)
+        with self.lock:
+            if action == "auto" and (self.busy or time.monotonic() < self.checked):
+                return
+            if self.busy:
+                raise RuntimeError("Basalt operation already running")
+            if action == "update" and not self.latest:
+                raise ValueError("Check Basalt releases first")
+            self.busy = True
+            self.message = "Building and testing Basalt…" if action == "update" else "Checking releases…"
+            threading.Thread(target=self._run, args=(action,), daemon=True).start()
+
+    def _run(self, action):
+        try:
+            if action != "update":
+                with urllib.request.urlopen("https://api.github.com/repos/jesdga95/basalt/releases/latest", timeout=15) as response:
+                    tag = json.load(response)["tag_name"]
+                if not re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+", tag):
+                    raise ValueError("Unexpected Basalt release tag")
+                self.latest = tag
+                self.message = "Latest release " + tag
+            else:
+                self._build(self.latest)
+                self.message = "Built and checked " + self.latest + ". Switch away and back to load the update."
+        except Exception as exc:
+            self.message = "Basalt operation failed. " + str(exc)[:350]
+        finally:
+            self.checked = time.monotonic() + 21600
+            self.busy = False
+
+    def _build(self, tag):
+        from engine_runtime import BASALT_IMAGE
+        helper = docker_api("POST", "/containers/create?name=local-ai-basalt-build-" + uuid.uuid4().hex[:12], {
+            "Image": HELPER_IMAGE, "Entrypoint": ["sh", "-ec"],
+            "Cmd": ['docker build --label local-ai.basalt="$1" -t "$2" "https://github.com/jesdga95/basalt.git#$1" && '
+                    'docker run --rm --network none --gpus device=0 --entrypoint basalt "$2" doctor && '
+                    'docker tag "$2" "$3"', "build", tag, "local-ai/basalt:" + tag, BASALT_IMAGE],
+            "HostConfig": {"Binds": ["/var/run/docker.sock:/var/run/docker.sock"], "NetworkMode": "bridge",
+                           "LogConfig": {"Type": "json-file", "Config": {"max-size": "2m"}}}})["Id"]
+        path = "/containers/" + helper
+        try:
+            docker_api("POST", path + "/start")
+            for _ in range(1800):
+                state = docker_api("GET", path + "/json")["State"]
+                if not state["Running"]:
+                    if state["ExitCode"]:
+                        logs = docker_api("GET", path + "/logs?stdout=1&stderr=1&tail=5")
+                        raise RuntimeError(docker_stream_text(logs)[-300:] or "Build or GPU check failed")
+                    return
+                time.sleep(3)
+            raise TimeoutError("Build exceeded 90 minutes")
+        finally:
+            docker_api("DELETE", path + "?force=1")
 ENGINE_UPDATES
 
 cat > "$INSTALL_DIR/gpu_control/vllm_updates.py" <<'VLLM_UPDATES'
@@ -9329,7 +9559,7 @@ class ParallelTuner:
         inspect = docker_api("GET", "/containers/" + container + "/json")
         if not inspect["State"].get("Running"):
             return None
-        if inspect["Config"].get("Labels", {}).get("local-ai.engine") == "strata":
+        if inspect["Config"].get("Labels", {}).get("local-ai.engine") in ("strata", "basalt"):
             return None
         return {"mode": mode, "container": container, "slots": slot_count(inspect["Config"]["Cmd"]),
                 "alias": MODELS[mode][0]}
@@ -9681,7 +9911,7 @@ class ContextTuner:
                 continue
             try:
                 inspect = docker_api("GET", "/containers/" + container + "/json")
-                if inspect["Config"].get("Labels", {}).get("local-ai.engine") == "strata":
+                if inspect["Config"].get("Labels", {}).get("local-ai.engine") in ("strata", "basalt"):
                     env = dict(item.split("=", 1) for item in inspect["Config"].get("Env", []) if "=" in item)
                     tokens, slots = int(env["CONTEXT"]), int(env["PARALLEL"])
                 else:
@@ -9709,7 +9939,7 @@ class ContextTuner:
         if not inspect["State"].get("Running"):
             return None
         engine = inspect["Config"].get("Labels", {}).get("local-ai.engine")
-        if engine == "strata":
+        if engine in ("strata", "basalt"):
             env = dict(item.split("=", 1) for item in inspect["Config"].get("Env", []) if "=" in item)
             tokens = int(env["CONTEXT"])
             slots = int(env.get("PARALLEL", 1))
@@ -9780,13 +10010,14 @@ class ContextTuner:
             try:
                 inspect = docker_api("GET", "/containers/" + current["container"] + "/json")
                 health = (inspect["State"].get("Health") or {}).get("Status")
-                if current.get("engine") == "strata":
+                if current.get("engine") in ("strata", "basalt"):
                     env = dict(item.split("=", 1) for item in inspect["Config"].get("Env", []) if "=" in item)
                     actual = int(env["CONTEXT"])
                 else:
                     _, actual = context_flag(inspect["Config"]["Cmd"])
                 if (inspect["State"].get("Running") and actual == tokens and
-                        (old_id is None or inspect["Id"] != old_id) and health != "unhealthy"):
+                        (old_id is None or inspect["Id"] != old_id) and health != "unhealthy" and
+                        (current.get("engine") != "basalt" or health == "healthy")):
                     request = urllib.request.Request("http://nginx:8080/v1/models",
                                                      headers={"Authorization": "Bearer " + self.api_key})
                     with urllib.request.urlopen(request, timeout=5) as response:

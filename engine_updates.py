@@ -478,3 +478,75 @@ class StrataUpdates:
                 self.busy = False
                 self.check["checked_at"] = None
             self.check_async(force=True)
+
+
+class BasaltUpdates:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.busy = False
+        self.checked = 0
+        self.latest = ""
+        self.message = "Check for a Basalt release."
+
+    def status(self):
+        return dict(busy=self.busy, message=self.message, latest=self.latest)
+
+    def start(self, hardware, action):
+        from engine_runtime import basalt_blocker
+        reason = basalt_blocker(hardware)
+        if reason:
+            if action == "auto":
+                return
+            raise ValueError(reason)
+        with self.lock:
+            if action == "auto" and (self.busy or time.monotonic() < self.checked):
+                return
+            if self.busy:
+                raise RuntimeError("Basalt operation already running")
+            if action == "update" and not self.latest:
+                raise ValueError("Check Basalt releases first")
+            self.busy = True
+            self.message = "Building and testing Basalt…" if action == "update" else "Checking releases…"
+            threading.Thread(target=self._run, args=(action,), daemon=True).start()
+
+    def _run(self, action):
+        try:
+            if action != "update":
+                with urllib.request.urlopen("https://api.github.com/repos/jesdga95/basalt/releases/latest", timeout=15) as response:
+                    tag = json.load(response)["tag_name"]
+                if not re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+", tag):
+                    raise ValueError("Unexpected Basalt release tag")
+                self.latest = tag
+                self.message = "Latest release " + tag
+            else:
+                self._build(self.latest)
+                self.message = "Built and checked " + self.latest + ". Switch away and back to load the update."
+        except Exception as exc:
+            self.message = "Basalt operation failed. " + str(exc)[:350]
+        finally:
+            self.checked = time.monotonic() + 21600
+            self.busy = False
+
+    def _build(self, tag):
+        from engine_runtime import BASALT_IMAGE
+        helper = docker_api("POST", "/containers/create?name=local-ai-basalt-build-" + uuid.uuid4().hex[:12], {
+            "Image": HELPER_IMAGE, "Entrypoint": ["sh", "-ec"],
+            "Cmd": ['docker build --label local-ai.basalt="$1" -t "$2" "https://github.com/jesdga95/basalt.git#$1" && '
+                    'docker run --rm --network none --gpus device=0 --entrypoint basalt "$2" doctor && '
+                    'docker tag "$2" "$3"', "build", tag, "local-ai/basalt:" + tag, BASALT_IMAGE],
+            "HostConfig": {"Binds": ["/var/run/docker.sock:/var/run/docker.sock"], "NetworkMode": "bridge",
+                           "LogConfig": {"Type": "json-file", "Config": {"max-size": "2m"}}}})["Id"]
+        path = "/containers/" + helper
+        try:
+            docker_api("POST", path + "/start")
+            for _ in range(1800):
+                state = docker_api("GET", path + "/json")["State"]
+                if not state["Running"]:
+                    if state["ExitCode"]:
+                        logs = docker_api("GET", path + "/logs?stdout=1&stderr=1&tail=5")
+                        raise RuntimeError(docker_stream_text(logs)[-300:] or "Build or GPU check failed")
+                    return
+                time.sleep(3)
+            raise TimeoutError("Build exceeded 90 minutes")
+        finally:
+            docker_api("DELETE", path + "?force=1")
