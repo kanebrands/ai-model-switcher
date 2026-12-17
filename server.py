@@ -56,7 +56,7 @@ def search_audio_models(role, query):
         raise ValueError("Enter a 2–100 character transcription or speech search")
     query = query.strip()
     matching = [(model, repo) for model, repo in AUDIO_MODELS[role]
-                if query.lower() in (model + " " + repo).lower()]
+                if all(term in (model + " " + repo).lower() for term in query.lower().removeprefix("https://huggingface.co/").strip("/").split())]
     items = []
     for model, repo in matching:
         url = "https://huggingface.co/api/models/" + urllib.parse.quote(repo, safe="/")
@@ -1193,7 +1193,7 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, KeyError):
                 self.send_error(400, "Invalid operation status request")
                 return
-            data = json.dumps({"active": bool(active), "message": " | ".join(lines) or "Operation finished"}).encode()
+            data = json.dumps({"active": bool(active), "searchRunning": scope == "models" and DISCOVERY.busy, "message": " | ".join(lines) or "Operation finished"}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
@@ -1775,7 +1775,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(502, "Civitai request failed: " + str(exc)[:140])
                 return
             self.send_response(303)
-            self.send_header("Location", "/models?tab=" + (role if role in ("image", "inpainting", "video") else "system"))
+            self.send_header("Location", "/models?tab=" + (role if role in ("image", "inpainting", "video") else "system") +
+                             ("#civitai-results-" + role if self.path == "/models/civitai/search" else ""))
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -2144,7 +2145,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(409, str(exc))
                 return
             self.send_response(303)
-            self.send_header("Location", "/models?tab=language" if self.path == "/models/search" else "/models")
+            self.send_header("Location", "/models?tab=language#specific-search" if self.path == "/models/search" else
+                             "/models?tab=language#catalog-results" if self.path == "/models/refresh" else "/models")
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -2274,7 +2276,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(502, f"Hugging Face search failed: {exc}")
                 return
             self.send_response(303)
-            self.send_header("Location", f"/models?tab={role}")
+            self.send_header("Location", f"/models?tab={role}#hf-{role}")
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()

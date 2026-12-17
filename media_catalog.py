@@ -71,7 +71,7 @@ MEDIA_CATALOG = (
          file("comfyanonymous/flux_text_encoders", "t5xxl_fp16.safetensors", "text_encoders/t5xxl_fp16.safetensors"))},
 )
 MEDIA_BY_ID = {item["id"]: item for item in MEDIA_CATALOG}
-ALLOWED_FOLDERS = {"checkpoints", "diffusion_models", "text_encoders", "vae"}
+ALLOWED_FOLDERS = {"checkpoints", "diffusion_models", "text_encoders", "vae", "loras"}
 
 # Rough RTX 3090 planning ranges, not measured on this host. Image: one 1024x1024
 # output; video: 30 seconds at 24 fps assembled from short model-native clips.
@@ -130,6 +130,8 @@ class MediaManager:
             db.execute("UPDATE media_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running','cancel_requested','finalizing')", (utc_now(),))
             db.execute("""CREATE TABLE IF NOT EXISTS media_searches
                 (id TEXT PRIMARY KEY, role TEXT, query TEXT, created_at TEXT, items_json TEXT)""")
+            if "notes" not in {r[1] for r in db.execute("PRAGMA table_info(media_searches)")}:
+                db.execute("ALTER TABLE media_searches ADD COLUMN notes TEXT DEFAULT '[]'")
             db.execute("""CREATE TABLE IF NOT EXISTS media_owned
                 (candidate_id TEXT PRIMARY KEY, role TEXT NOT NULL, name TEXT NOT NULL,
                  repo TEXT NOT NULL, destination TEXT NOT NULL, sha256 TEXT NOT NULL,
@@ -180,7 +182,7 @@ class MediaManager:
     def latest_search(self, role):
         with self.connect() as db:
             row = db.execute("SELECT * FROM media_searches WHERE role=? ORDER BY rowid DESC LIMIT 1", (role,)).fetchone()
-        return {"query": row["query"], "items": json.loads(row["items_json"])} if row else {"query": "", "items": []}
+        return {"query": row["query"], "items": json.loads(row["items_json"]), "notes": json.loads(row["notes"] or "[]")} if row else {"query": "", "items": []}
 
     def searched_candidate(self, ident):
         with self.connect() as db:
@@ -188,73 +190,138 @@ class MediaManager:
         return next((item for row in rows for item in json.loads(row[0]) if item["id"] == ident), None)
 
     def search(self, role, query):
-        if role not in ("image", "inpainting", "video") or not isinstance(query, str) or not 2 <= len(query.strip()) <= 100:
-            raise ValueError("Enter a 2–100 character image, inpainting, or video model search")
-        query = query.strip()
-        exact = bool(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", query))
-        if exact:
+        if role not in ("image", "inpainting", "video") or not isinstance(query, str) or not 2 <= len(query.strip()) <= 200:
+            raise ValueError("Enter a model name or a Hugging Face repository")
+        query = query.strip().removeprefix("https://huggingface.co/").strip("/")
+        repo_pattern = r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*"
+        if re.fullmatch(repo_pattern, query):
             repos = [query]
         else:
+            if "/" in query or len(query) < 2:
+                raise ValueError("Use a model name or owner/repository")
             url = "https://huggingface.co/api/models?" + urllib.parse.urlencode(
-                {"search": query, "sort": "downloads", "direction": "-1", "limit": 18})
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "local-ai-model-switcher/2"}), timeout=20) as response:
+                {"search": query, "sort": "downloads", "direction": "-1", "limit": 24})
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "local-ai-model-switcher/2"}), timeout=15) as response:
                 found = json.load(response)
-            repos = [item.get("id") for item in found if isinstance(item, dict)]
+            if not isinstance(found, list):
+                raise ValueError("Unexpected Hugging Face search response")
+            repos = [row["id"] for row in found if isinstance(row, dict) and
+                     isinstance(row.get("id"), str) and re.fullmatch(repo_pattern, row["id"])]
+            # Known bundles are often buried under adapters in broad searches.
+            terms = re.sub("[^a-z0-9]", "", query.lower())
+            for item in MEDIA_CATALOG:
+                repo = item["files"][0][0]
+                if (item["kind"].lower() == role and terms and terms in
+                        re.sub("[^a-z0-9]", "", (repo + " " + item["name"]).lower()) and repo not in repos):
+                    repos.insert(0, repo)
+
         def inspect(repo):
-            if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
-                return None
             try:
                 info = self._repo(repo)
-            except (OSError, ValueError, KeyError):
-                return None
-            if info.get("gated"):
-                return None
-            names = [row.get("rfilename", "") for row in info.get("siblings", [])]
-            lower = repo.lower()
-            files = ()
-            profile_role = role
-            if role in ("image", "inpainting"):
-                if role == "image" and "flux" in lower:
-                    source = next((name for name in names if re.fullmatch(r"[A-Za-z0-9_.-]+\.gguf", name, re.I) and
-                                   "ablit" in (lower + name.lower())), None)
-                    if source:
-                        files = (file(repo, source, "diffusion_models/" + source),
-                                 file("comfyanonymous/flux_text_encoders", "clip_l.safetensors", "text_encoders/clip_l.safetensors"),
-                                 file("comfyanonymous/flux_text_encoders", "t5xxl_fp16.safetensors", "text_encoders/t5xxl_fp16.safetensors"),
-                                 file("camenduru/FLUX.1-dev", "ae.safetensors", "vae/ae.safetensors"))
-                        profile_role = "manual"
-                if not files:
-                    wanted = "inpaint" if role == "inpainting" else "xl"
-                    source = next((name for name in names if re.fullmatch(r"[A-Za-z0-9_.-]+\.safetensors", name, re.I) and
-                                   wanted in (lower + name.lower()) and (role == "inpainting" or "inpaint" not in name.lower())), None)
-                    if source:
-                        files = (file(repo, source, "checkpoints/" + source),)
-            else:
-                source = next((name for name in names if re.fullmatch(r"(?:split_files/diffusion_models/)?wan2\.1_t2v_[A-Za-z0-9_.-]+\.safetensors", name, re.I)), None)
-                if source:
-                    files = (file(repo, source, "diffusion_models/" + source.rsplit("/", 1)[-1]),
-                             file("Comfy-Org/Wan-2.1", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors"),
-                             file("Comfy-Org/Wan-2.1", "split_files/vae/wan_2.1_vae.safetensors", "vae/wan_2.1_vae.safetensors"))
-            if not files:
-                return None
-            candidate = {"id": "media-hf-" + hashlib.sha256((repo + files[0][1]).encode()).hexdigest()[:16],
-                         "name": repo.rsplit("/", 1)[-1], "kind": role.title(), "role": role,
-                         "use": "Hugging Face search result; workflow compatibility unmeasured",
-                         "vram": 0, "ram": 0, "priority": 0, "ablit": "ablit" in lower or "uncensor" in lower,
-                         "profile_role": profile_role, "workflow": "https://github.com/city96/ComfyUI-GGUF" if profile_role == "manual" else "https://docs.comfy.org/",
-                         "files": files, "repo": repo}
-            try:
-                manifests = self.metadata(candidate)
-            except (OSError, ValueError, KeyError):
-                return None
-            candidate["total_gb"] = round(sum(item["size"] for item in manifests) / 1e9, 1)
-            return candidate
+            except (OSError, ValueError, KeyError) as exc:
+                return [], str(exc)[:160]
+            candidates = []
+            rejected = []
+            probes = 0
+            for files, profile in self._media_files(role, repo, info):
+                source = files[0][1]
+                candidate = {"id": "media-hf-" + hashlib.sha256((repo + source).encode()).hexdigest()[:16],
+                             "name": repo.split("/")[1], "kind": role.title(), "role": role,
+                             "use": "Hugging Face search result", "vram": 0, "ram": 0, "priority": 0,
+                             "ablit": "ablit" in repo.lower(), "profile_role": profile,
+                             "workflow": "https://docs.comfy.org/", "files": files, "repo": repo}
+                try:
+                    manifests = self.metadata(candidate)
+                except (OSError, ValueError, KeyError) as exc:
+                    rejected.append(str(exc)[:160])
+                    continue
+                primary = manifests[0]
+                if (len(files) == 1 and source.lower().endswith(".safetensors")
+                        and not files[0][2].startswith("loras/") and primary["size"] < 1_000_000_000):
+                    if probes >= 2:
+                        continue
+                    probes += 1
+                    if not self._adapter_header(primary):
+                        rejected.append("Small weight file could not be identified as a standalone model or LoRA.")
+                        continue
+                    candidate["files"] = (file(repo, source, "loras/" + source.split("/")[-1]),)
+                    candidate["profile_role"] = "manual"
+                candidate["total_gb"] = round(sum(item["size"] for item in manifests) / 1e9, 1)
+                candidates.append(candidate)
+                if len(candidates) >= (12 if "/" in query else 4):
+                    break
+            return candidates, "" if candidates else (rejected or ["No supported file for this tab. Check the model type, adapters or split weights."])[0]
+
+        items, notes = [], []
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-            items = [item for item in pool.map(inspect, repos[:18]) if item]
+            for repo, (matches, reason) in zip(repos, pool.map(inspect, repos)):
+                items.extend(matches)
+                if reason:
+                    notes.append([repo, reason])
         with self.connect() as db:
-            db.execute("INSERT INTO media_searches VALUES(?,?,?,?,?)",
-                       (str(uuid.uuid4()), role, query, utc_now(), json.dumps(items)))
+            db.execute("INSERT INTO media_searches(id,role,query,created_at,items_json,notes) VALUES(?,?,?,?,?,?)",
+                       (str(uuid.uuid4()), role, query, utc_now(), json.dumps(items), json.dumps(notes)))
         return items
+
+    @staticmethod
+    def _adapter_header(item):
+        """Check a bounded prefix for LoRA tensor keys in untagged small weights."""
+        url = f'https://huggingface.co/{item["repo"]}/resolve/{item["revision"]}/{item["source"]}'
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"Range": "bytes=0-8191"}), timeout=4) as response:
+                header = response.read(8192)
+        except OSError:
+            return False
+        return bool(re.search(rb'"[^"]*lora[_.][^"]*":\s*\{', header[8:], re.I))
+
+    @staticmethod
+    def _media_files(role, repo, info):
+        """Preserve known companion sets. Offer other standalone media weights for manual workflows."""
+        pipeline = info.get("pipeline_tag") or ""
+        if pipeline and pipeline not in ("image-to-image", "text-to-image", "inpainting", "image-to-video",
+                                         "text-to-video", "video-to-video", "unconditional-image-generation", "any-to-any"):
+            return
+        if info.get("gated") or info.get("private"):
+            return
+        curated = {m["files"][0][1] for m in MEDIA_CATALOG if m["files"][0][0] == repo}
+        for row in sorted(info.get("siblings", []), key=lambda r: r.get("rfilename") not in curated):
+            source = row.get("rfilename", "")
+            if not re.fullmatch(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:safetensors|gguf)", source, re.I):
+                continue
+            name = source.split("/")[-1]
+            text = (repo + "/" + source).lower()
+            if (re.search(r"lycoris|controlnet|adapter|embedding|(?:text|audio|vision|image)[_-]?encoder|wav2vec|(?:^|[/_.-])(?:vae|clip|t5|umt5|ae|mmproj)(?:[/_.-]|$)", text)
+                    or re.search(r"-\d{5}-of-\d{5}|^(?:model|diffusion_pytorch_model|pytorch_model)[.]", name, re.I)
+                    or any(part in source.lower().split("/") for part in ("transformer", "unet", "safety_checker"))):
+                continue
+            known = next((m for m in MEDIA_CATALOG if m["files"][0][:2] == (repo, source)), None)
+            if known:
+                if known["kind"].lower() == role:
+                    yield known["files"], known.get("profile_role", role if role != "video" or known["id"] == "wan21-1b" else "manual")
+                continue
+            video = "video" in pipeline or re.search(r"wan[._ -]?2|ltx|hunyuanvideo|video|[it]2v|cogvideo|mochi", text)
+            inpaint = "inpaint" in text or "inpaint" in pipeline or "inpainting" in (info.get("tags") or [])
+            if (role == "video") != bool(video) or (not video and (role == "inpainting") != inpaint):
+                continue
+            if (name.lower().endswith(".safetensors") and
+                    ("lora" in (info.get("tags") or []) or re.search(r"(?:^|[/_.-])loras?(?:[/_.-]|$)", text))):
+                if pipeline or video or inpaint or re.search(r"image|sdxl|flux|stable.diffusion|krea|aio", text):
+                    yield (file(repo, source, "loras/" + name),), "manual"
+                continue
+            if not video and not inpaint and not (pipeline or re.search(r"sdxl|xl|stable.diffusion|sd[._-]?[123]|flux|krea|image|aio|diffusion|checkpoint|pixart|chroma", text)):
+                continue
+            if re.fullmatch(r"wan2\.1_t2v_[A-Za-z0-9_.-]+\.safetensors", name, re.I):
+                yield (file(repo, source, "diffusion_models/" + name), *MEDIA_BY_ID["wan21-1b"]["files"][1:]), role
+                continue
+            if role == "image" and "flux" in text and "ablit" in text and name.lower().endswith(".gguf"):
+                yield (file(repo, source, "diffusion_models/" + name), *MEDIA_BY_ID["flux1-dev-ablit-q4"]["files"][1:]), "manual"
+                continue
+            diffusion = (name.lower().endswith(".gguf") or "diffusion_models/" in source.lower() or
+                         ("checkpoints/" not in source.lower() and "aio" not in text and
+                          (video or "flux" in text or "z-image" in text)))
+            folder = "diffusion_models" if diffusion else "checkpoints"
+            profile = role if not diffusion and ("xl" in text or inpaint) else "manual"
+            yield (file(repo, source, folder + "/" + name),), profile
 
     def _job(self, job_id, **values):
         with self.connect() as db:

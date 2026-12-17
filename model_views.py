@@ -33,7 +33,7 @@ html[data-recent-tab=transcription] .recent-install-table tr[data-type=transcrip
 html[data-recent-tab=speech] .recent-install-table tr[data-type=speech]{display:table-row}
 @media(max-width:740px){.model-tab-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.model-tab-list button{width:100%}}
 </style>'''
-TAB_SCRIPT = '<script src="/assets/operation_poll.js?v=model-tabs-1" defer></script>'
+TAB_SCRIPT = '<script src="/assets/operation_poll.js?v=model-tabs-2" defer></script>'
 
 
 def esc(value):
@@ -264,9 +264,9 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
             f'maxlength="200" value="{esc(search.get("query") or "")}" placeholder="Qwen, unsloth, or owner/model-GGUF"> '
             f'<label for="search-engine">Compatible engine</label> <select id="search-engine" name="engine">{engine_options}</select> '
             '<button type="submit">Search Hugging Face</button></form>'
-            f'<p role="status">Search: {status}</p>'
+            f'<p data-search-state="{esc(search["status"])}" role="status">Search: {status}</p>'
             '<div class="scroll"><table><thead><tr><th>Repository</th><th>Variant</th><th>Size</th><th>Runtime</th><th>Fit/status</th><th>Action</th></tr></thead>'
-            f'<tbody>{"".join(rows) if rows else "<tr><td colspan=6>No search results yet.</td></tr>"}</tbody></table></div>{pager}'
+            f'<tbody>{"".join(rows) if rows else "<tr><td colspan=6>No model files to show.</td></tr>"}</tbody></table></div>{pager}'
             '<h3>Installed Hugging Face models</h3><p class="note">Use Apply saved preference to update an installed model. '
             'A running model is restarted and checked; failure restores its previous container. '
             'A stopped model is staged with the new setting and checked when activated. '
@@ -541,13 +541,13 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                       ' <button type="submit">Update recommendations</button></form>'
                       '<div class="scroll"><table><thead><tr><th>#</th><th>Model</th><th>Suitable for</th><th>Abliterated</th><th>Download</th><th>Estimated speed</th><th>Context on this hardware</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
                       (''.join(rows) if rows else '<tr><td colspan="9">No suitable reviewed candidates found.</td></tr>') + '</tbody></table></div>'
-                      '<h2 id="discovered-models">Recent Hugging Face discoveries</h2>'
+                      '<section id="catalog-results"><h2 id="discovered-models">Recent Hugging Face discoveries</h2><p>Search recent GGUF releases from bartowski, unsloth and mradermacher. For other publishers use the main language search.</p>'
                       f'<form method="post" action="/models/refresh"><input type="hidden" name="token" value="{esc(csrf)}">'
                       f'<label for="model-search">Search models</label> <input id="model-search" name="search" maxlength="64" value="{esc(discovery.get("query") or "")}" placeholder="Blank for newest"> '
                       '<button type="submit">Refresh Hugging Face catalog</button></form>'
-                      f'<p>Catalog refresh: {discovery_status}</p>'
+                      f'<p data-search-state="{esc(discovery["status"])}">Catalog refresh: {discovery_status}</p>'
                       '<div class="scroll"><table class="results-table"><thead><tr><th>#</th><th>Model</th><th>Published UTC</th><th>GGUF file</th><th>Size</th><th>Source type</th><th>Abliterated</th><th>Engine status</th><th>Action</th></tr></thead><tbody>' +
-                      (''.join(discovery_rows) if discovery_rows else '<tr><td colspan="9">No verified GGUF discoveries in this refresh.</td></tr>') + '</tbody></table></div>'
+                      (''.join(discovery_rows) if discovery_rows else '<tr><td colspan="9">No verified GGUF discoveries in this refresh.</td></tr>') + '</tbody></table></div></section>'
                       '<h2 id="installed-models">Installed from the switcher</h2><div class="scroll"><table class="installed-models-table"><tr><th>Model</th><th>Context</th><th>Installed UTC</th><th>Action</th></tr>' +
                       (''.join(installed_rows) if installed_rows else '<tr><td colspan="4">None yet.</td></tr>') + '</table></div>')
     media_panels = {}
@@ -561,11 +561,25 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
         installed_items = [item for item in role_items if item.get('installed')]
         hf_search = media_search.get(tab) or {'query': '', 'items': []}
         hf_results = []
+        notes = hf_search.get("notes", [])
+        hf_feedback = ""
+        if hf_search.get("query"):
+            hf_feedback = f'<p role="status">{len(hf_search["items"])} download options with checksum metadata for “{esc(hf_search["query"])}”.</p>'
+            if notes:
+                reasons = "".join(f'<li>{esc(repo)} · {hugging_face_source(repo)} · {esc(reason)}</li>' for repo, reason in notes)
+                hf_feedback += f'<details><summary>{len(notes)} repositories without an installable {tab} file</summary><ul>{reasons}</ul></details>'
+            elif not hf_search["items"]:
+                hf_feedback += '<p>No matching repositories. Check the spelling or paste a Hugging Face repository URL.</p>'
         for item in hf_search.get('items', []):
             installed_here = all((Path('/app/media_models') / destination).is_file() for _, _, destination in item['files'])
             state = 'Installed' if installed_here else media_installing.get(item['id'], 'Available')
-            hf_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}<small class="note model-meta">Compatible engine: ComfyUI</small></td>'
-                              f'<td>{esc(item["total_gb"])} GB</td><td>{"Manual ComfyUI workflow" if item.get("profile_role") == "manual" else "Candidate for Task profiles; load test required"}</td>'
+            usage = "Candidate for Task profiles. Load test required."
+            if item["files"][0][2].startswith("loras/"):
+                usage = "LoRA adapter · requires a compatible base model in ComfyUI"
+            elif item.get("profile_role") == "manual":
+                usage = "Manual ComfyUI workflow"
+            hf_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}<small class="note model-meta">{esc(item["files"][0][1])}</small><small class="note model-meta">Compatible engine: ComfyUI</small></td>'
+                              f'<td>{esc(item["total_gb"])} GB</td><td>{usage}</td>'
                               f'<td>{esc(state)}</td><td><form method="post" action="/models/media/install">'
                               f'<input type="hidden" name="token" value="{esc(csrf)}"><input type="hidden" name="candidate" value="{esc(item["id"])}">'
                               f'<button type="submit"{" disabled" if state != "Available" else ""}>{"Download and install" if state == "Available" else esc(state)}</button></form></td></tr>')
@@ -589,6 +603,8 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
             for item in installed_items if item['id'] not in owned_ids)
         civitai_search = civitai.get(tab) or {'query': '', 'items': []}
         civitai_results = []
+        civitai_empty = ("No verified checkpoints matched this tab. Try a different model name." if civitai_search.get("query")
+                         else "Search Civitai to see verified checkpoint files.")
         for item in civitai_search.get('items', []):
             state = ('Installed' if item['id'] in civitai_installed_ids else
                      civitai_running.get(item['id'], 'Available'))
@@ -617,7 +633,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                                           f'<td>{select_link} {delete}</td></tr>')
         civitai_block = ''
         if tab in ('image', 'inpainting', 'video'):
-            civitai_block = (f'<h3>Search Civitai {tab} checkpoints</h3>'
+            civitai_block = (f'<h3 id="civitai-results-{tab}">Search Civitai {tab} checkpoints</h3>'
                              '<p class="note">Results require a published SafeTensor or GGUF file and a SHA256 checksum. '
                              'A checkpoint may need other ComfyUI files or a manual workflow. SDXL image and inpainting checkpoints can be selected in Task profiles after installation, but should be test rendered; '
                              'other architectures remain manual. Installing a video checkpoint alone does not enable a video profile.</p>'
@@ -634,21 +650,22 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                              f'<form method="post" action="/models/civitai/token"><input type="hidden" name="token" value="{esc(csrf)}">'
                              f'<input type="hidden" name="role" value="{tab}"><button name="remove" value="1" type="submit">Remove saved key</button></form></details>'
                              '<div class="scroll"><table><thead><tr><th>Model</th><th>Base</th><th>File</th><th>Size</th><th>Profile fit</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
-                             (''.join(civitai_results) if civitai_results else '<tr><td colspan="7">Search Civitai to see verified checkpoint files.</td></tr>') + '</tbody></table></div>'
+                             (''.join(civitai_results) if civitai_results else f'<tr><td colspan="7">{civitai_empty}</td></tr>') + '</tbody></table></div>'
                              '<h3>Installed from Civitai</h3><div class="scroll"><table><thead><tr><th>Model</th><th>File</th><th>Installed UTC</th><th>Action</th></tr></thead><tbody>' +
                              (''.join(civitai_installed_rows) if civitai_installed_rows else '<tr><td colspan="4">None yet.</td></tr>') + '</tbody></table></div>')
-        media_panels[tab] = (f'<h2>{kind} models</h2><p class="note">Verified Hugging Face bundles for {kind.lower()} work. '
+        media_panels[tab] = (f'<h2>{kind} models</h2><p class="note">Search by repository, publisher or model name. Showing up to four options per repository. Paste owner/repository for up to twelve. Files are checked for size and checksum metadata. '
                              'Install verifies file sizes and SHA256. Some model families require a manual ComfyUI workflow; '
                              'their row says so, and they are not automatically selectable in Task profiles. ' +
                              ('The full Diffusers FLUX.1-dev Abliterated V2 repository is not a ComfyUI checkpoint; '
                               'search for anlord/Flux-12B-abliterated-V2-GGUF to install its validated GGUF conversion and companion files.'
                               if tab == 'image' else '') + '</p>'
-                             f'<form method="post" action="/models/media/search"><input type="hidden" name="token" value="{esc(csrf)}">'
+                             f'<form id="hf-{tab}" method="post" action="/models/media/search"><input type="hidden" name="token" value="{esc(csrf)}">'
                              f'<input type="hidden" name="role" value="{tab}"><label for="search-{tab}">Search Hugging Face</label> '
-                             f'<input id="search-{tab}" name="query" type="text" maxlength="100" value="{esc(hf_search.get("query", ""))}" placeholder="Model or owner/repository"> '
+                             f'<input id="search-{tab}" name="query" type="text" required minlength="2" maxlength="200" value="{esc(hf_search.get("query", ""))}" placeholder="Model or owner/repository"> '
                              '<button type="submit">Search Hugging Face</button></form>'
+                             f'{hf_feedback}'
                              '<div class="scroll"><table><thead><tr><th>Model</th><th>Bundle size</th><th>Profile support</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
-                             (''.join(hf_results) if hf_results else '<tr><td colspan="5">Search for verified Hugging Face model bundles.</td></tr>') + '</tbody></table></div>'
+                             (''.join(hf_results) if hf_results or hf_feedback else '<tr><td colspan="5">Search for verified Hugging Face model bundles.</td></tr>') + '</tbody></table></div>'
                              '<div class="scroll"><table class="results-table"><thead><tr><th>#</th><th>Type</th><th>Model</th><th>Suitable for</th><th>Abliterated</th><th>VRAM</th><th>Files</th><th>Text → image</th><th>Image edit</th><th>30s 720p video</th><th>30s 1080p video</th><th>Status</th><th>Workflow</th><th>Action</th></tr></thead><tbody>' +
                              (''.join(media_rows.get(kind, [])) if media_rows.get(kind) else '<tr><td colspan="14">No verified bundle fits this hardware.</td></tr>') + '</tbody></table></div>'
                              '<h3>Installed from the switcher</h3><div class="scroll"><table><thead><tr><th>Model</th><th>How to use</th><th>Action</th></tr></thead><tbody>' +
@@ -685,6 +702,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                     f'<small class="note model-meta">Compatible engine: {"faster-whisper CPU worker" if role == "transcription" else "Piper CPU worker"}</small></td>'
                     f'<td>{hugging_face_source(repo)}</td><td>{esc(status)}</td><td>{action}</td></tr>')
         known = {item['model'] for item in found.get('items', [])}
+        audio_empty = "No supported models matched. See supported models below." if found.get("query") else "Search the supported models below."
         search_rows = ''.join(row(item['model'], item['repo'], True) for item in found.get('items', []))
         all_rows = ''.join(row(model, repo, model in known) for model, repo in supported.items())
         return (f'<h2>{esc(label)} models</h2><p>These are the Hugging Face models supported by the installed CPU audio worker. '
@@ -696,7 +714,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                 f'value="{esc(found.get("query", ""))}" placeholder="Model name or repository"> '
                 '<button type="submit">Search Hugging Face</button></form>'
                 '<div class="scroll"><table><thead><tr><th>Model</th><th>Source</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
-                (search_rows if search_rows else '<tr><td colspan="4">No supported models matched this search.</td></tr>') +
+                (search_rows if search_rows else f'<tr><td colspan="4">{audio_empty}</td></tr>') +
                 '</tbody></table></div><h3>Supported models and installed state</h3>'
                 '<div class="scroll"><table><thead><tr><th>Model</th><th>Source</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
                 all_rows + '</tbody></table></div>')

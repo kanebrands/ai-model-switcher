@@ -1017,7 +1017,7 @@ def search_audio_models(role, query):
         raise ValueError("Enter a 2–100 character transcription or speech search")
     query = query.strip()
     matching = [(model, repo) for model, repo in AUDIO_MODELS[role]
-                if query.lower() in (model + " " + repo).lower()]
+                if all(term in (model + " " + repo).lower() for term in query.lower().removeprefix("https://huggingface.co/").strip("/").split())]
     items = []
     for model, repo in matching:
         url = "https://huggingface.co/api/models/" + urllib.parse.quote(repo, safe="/")
@@ -2154,7 +2154,7 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, KeyError):
                 self.send_error(400, "Invalid operation status request")
                 return
-            data = json.dumps({"active": bool(active), "message": " | ".join(lines) or "Operation finished"}).encode()
+            data = json.dumps({"active": bool(active), "searchRunning": scope == "models" and DISCOVERY.busy, "message": " | ".join(lines) or "Operation finished"}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
@@ -2736,7 +2736,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(502, "Civitai request failed: " + str(exc)[:140])
                 return
             self.send_response(303)
-            self.send_header("Location", "/models?tab=" + (role if role in ("image", "inpainting", "video") else "system"))
+            self.send_header("Location", "/models?tab=" + (role if role in ("image", "inpainting", "video") else "system") +
+                             ("#civitai-results-" + role if self.path == "/models/civitai/search" else ""))
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -3105,7 +3106,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(409, str(exc))
                 return
             self.send_response(303)
-            self.send_header("Location", "/models?tab=language" if self.path == "/models/search" else "/models")
+            self.send_header("Location", "/models?tab=language#specific-search" if self.path == "/models/search" else
+                             "/models?tab=language#catalog-results" if self.path == "/models/refresh" else "/models")
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -3235,7 +3237,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(502, f"Hugging Face search failed: {exc}")
                 return
             self.send_response(303)
-            self.send_header("Location", f"/models?tab={role}")
+            self.send_header("Location", f"/models?tab={role}#hf-{role}")
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -4476,6 +4478,45 @@ cat > "$INSTALL_DIR/gpu_control/operation_poll.js" <<'OPERATION_POLL'
     setTimeout(refresh, 5000);
   }
   refresh();
+})();
+
+// A language search finishes separately from downloads. Replace only its result area.
+(() => {
+  if (!document.getElementById('tab-language') || document.documentElement.dataset.searchBound) return;
+  document.documentElement.dataset.searchBound = 'true';
+  document.addEventListener('submit', event => {
+    const form = event.target;
+    if (!form.matches('form[action$="/search"], form[action="/models/refresh"]')) return;
+    const button = form.querySelector('button[type="submit"]');
+    if (button) button.textContent = 'Searching…';
+  });
+  for (const id of ['specific-search', 'catalog-results']) {
+    const area = document.getElementById(id);
+    const status = area?.querySelector('[data-search-state="running"]');
+    if (!status) continue;
+    async function update() {
+      try {
+        const response = await fetch('/operations/status?scope=models', {cache: 'no-store'});
+        if (!response.ok) throw new Error();
+        const state = await response.json();
+        if (state.searchRunning) return setTimeout(update, 2000);
+        const page = await fetch(location.href, {cache: 'no-store'});
+        if (!page.ok) throw new Error();
+        const next = new DOMParser().parseFromString(await page.text(), 'text/html').getElementById(id);
+        if (!next) throw new Error();
+        if (next.querySelector('[data-search-state="running"]')) return setTimeout(update, 2500);
+        const table = area.querySelector('[data-search-state]');
+        table.replaceWith(next.querySelector('[data-search-state]'));
+        area.querySelector('.scroll').replaceWith(next.querySelector('.scroll'));
+        area.querySelector('nav[aria-label="Search result pages"]')?.remove();
+        const pager = next.querySelector('nav[aria-label="Search result pages"]');
+        if (pager) area.querySelector('.scroll').after(pager);
+      } catch {
+        status.textContent = 'Could not refresh results. Reload to retry.';
+      }
+    }
+    setTimeout(update, 1500);
+  }
 })();
 OPERATION_POLL
 
@@ -6183,7 +6224,7 @@ html[data-recent-tab=transcription] .recent-install-table tr[data-type=transcrip
 html[data-recent-tab=speech] .recent-install-table tr[data-type=speech]{display:table-row}
 @media(max-width:740px){.model-tab-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.model-tab-list button{width:100%}}
 </style>'''
-TAB_SCRIPT = '<script src="/assets/operation_poll.js?v=model-tabs-1" defer></script>'
+TAB_SCRIPT = '<script src="/assets/operation_poll.js?v=model-tabs-2" defer></script>'
 
 
 def esc(value):
@@ -6414,9 +6455,9 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
             f'maxlength="200" value="{esc(search.get("query") or "")}" placeholder="Qwen, unsloth, or owner/model-GGUF"> '
             f'<label for="search-engine">Compatible engine</label> <select id="search-engine" name="engine">{engine_options}</select> '
             '<button type="submit">Search Hugging Face</button></form>'
-            f'<p role="status">Search: {status}</p>'
+            f'<p data-search-state="{esc(search["status"])}" role="status">Search: {status}</p>'
             '<div class="scroll"><table><thead><tr><th>Repository</th><th>Variant</th><th>Size</th><th>Runtime</th><th>Fit/status</th><th>Action</th></tr></thead>'
-            f'<tbody>{"".join(rows) if rows else "<tr><td colspan=6>No search results yet.</td></tr>"}</tbody></table></div>{pager}'
+            f'<tbody>{"".join(rows) if rows else "<tr><td colspan=6>No model files to show.</td></tr>"}</tbody></table></div>{pager}'
             '<h3>Installed Hugging Face models</h3><p class="note">Use Apply saved preference to update an installed model. '
             'A running model is restarted and checked; failure restores its previous container. '
             'A stopped model is staged with the new setting and checked when activated. '
@@ -6691,13 +6732,13 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                       ' <button type="submit">Update recommendations</button></form>'
                       '<div class="scroll"><table><thead><tr><th>#</th><th>Model</th><th>Suitable for</th><th>Abliterated</th><th>Download</th><th>Estimated speed</th><th>Context on this hardware</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
                       (''.join(rows) if rows else '<tr><td colspan="9">No suitable reviewed candidates found.</td></tr>') + '</tbody></table></div>'
-                      '<h2 id="discovered-models">Recent Hugging Face discoveries</h2>'
+                      '<section id="catalog-results"><h2 id="discovered-models">Recent Hugging Face discoveries</h2><p>Search recent GGUF releases from bartowski, unsloth and mradermacher. For other publishers use the main language search.</p>'
                       f'<form method="post" action="/models/refresh"><input type="hidden" name="token" value="{esc(csrf)}">'
                       f'<label for="model-search">Search models</label> <input id="model-search" name="search" maxlength="64" value="{esc(discovery.get("query") or "")}" placeholder="Blank for newest"> '
                       '<button type="submit">Refresh Hugging Face catalog</button></form>'
-                      f'<p>Catalog refresh: {discovery_status}</p>'
+                      f'<p data-search-state="{esc(discovery["status"])}">Catalog refresh: {discovery_status}</p>'
                       '<div class="scroll"><table class="results-table"><thead><tr><th>#</th><th>Model</th><th>Published UTC</th><th>GGUF file</th><th>Size</th><th>Source type</th><th>Abliterated</th><th>Engine status</th><th>Action</th></tr></thead><tbody>' +
-                      (''.join(discovery_rows) if discovery_rows else '<tr><td colspan="9">No verified GGUF discoveries in this refresh.</td></tr>') + '</tbody></table></div>'
+                      (''.join(discovery_rows) if discovery_rows else '<tr><td colspan="9">No verified GGUF discoveries in this refresh.</td></tr>') + '</tbody></table></div></section>'
                       '<h2 id="installed-models">Installed from the switcher</h2><div class="scroll"><table class="installed-models-table"><tr><th>Model</th><th>Context</th><th>Installed UTC</th><th>Action</th></tr>' +
                       (''.join(installed_rows) if installed_rows else '<tr><td colspan="4">None yet.</td></tr>') + '</table></div>')
     media_panels = {}
@@ -6711,11 +6752,25 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
         installed_items = [item for item in role_items if item.get('installed')]
         hf_search = media_search.get(tab) or {'query': '', 'items': []}
         hf_results = []
+        notes = hf_search.get("notes", [])
+        hf_feedback = ""
+        if hf_search.get("query"):
+            hf_feedback = f'<p role="status">{len(hf_search["items"])} download options with checksum metadata for “{esc(hf_search["query"])}”.</p>'
+            if notes:
+                reasons = "".join(f'<li>{esc(repo)} · {hugging_face_source(repo)} · {esc(reason)}</li>' for repo, reason in notes)
+                hf_feedback += f'<details><summary>{len(notes)} repositories without an installable {tab} file</summary><ul>{reasons}</ul></details>'
+            elif not hf_search["items"]:
+                hf_feedback += '<p>No matching repositories. Check the spelling or paste a Hugging Face repository URL.</p>'
         for item in hf_search.get('items', []):
             installed_here = all((Path('/app/media_models') / destination).is_file() for _, _, destination in item['files'])
             state = 'Installed' if installed_here else media_installing.get(item['id'], 'Available')
-            hf_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}<small class="note model-meta">Compatible engine: ComfyUI</small></td>'
-                              f'<td>{esc(item["total_gb"])} GB</td><td>{"Manual ComfyUI workflow" if item.get("profile_role") == "manual" else "Candidate for Task profiles; load test required"}</td>'
+            usage = "Candidate for Task profiles. Load test required."
+            if item["files"][0][2].startswith("loras/"):
+                usage = "LoRA adapter · requires a compatible base model in ComfyUI"
+            elif item.get("profile_role") == "manual":
+                usage = "Manual ComfyUI workflow"
+            hf_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}<small class="note model-meta">{esc(item["files"][0][1])}</small><small class="note model-meta">Compatible engine: ComfyUI</small></td>'
+                              f'<td>{esc(item["total_gb"])} GB</td><td>{usage}</td>'
                               f'<td>{esc(state)}</td><td><form method="post" action="/models/media/install">'
                               f'<input type="hidden" name="token" value="{esc(csrf)}"><input type="hidden" name="candidate" value="{esc(item["id"])}">'
                               f'<button type="submit"{" disabled" if state != "Available" else ""}>{"Download and install" if state == "Available" else esc(state)}</button></form></td></tr>')
@@ -6739,6 +6794,8 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
             for item in installed_items if item['id'] not in owned_ids)
         civitai_search = civitai.get(tab) or {'query': '', 'items': []}
         civitai_results = []
+        civitai_empty = ("No verified checkpoints matched this tab. Try a different model name." if civitai_search.get("query")
+                         else "Search Civitai to see verified checkpoint files.")
         for item in civitai_search.get('items', []):
             state = ('Installed' if item['id'] in civitai_installed_ids else
                      civitai_running.get(item['id'], 'Available'))
@@ -6767,7 +6824,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                                           f'<td>{select_link} {delete}</td></tr>')
         civitai_block = ''
         if tab in ('image', 'inpainting', 'video'):
-            civitai_block = (f'<h3>Search Civitai {tab} checkpoints</h3>'
+            civitai_block = (f'<h3 id="civitai-results-{tab}">Search Civitai {tab} checkpoints</h3>'
                              '<p class="note">Results require a published SafeTensor or GGUF file and a SHA256 checksum. '
                              'A checkpoint may need other ComfyUI files or a manual workflow. SDXL image and inpainting checkpoints can be selected in Task profiles after installation, but should be test rendered; '
                              'other architectures remain manual. Installing a video checkpoint alone does not enable a video profile.</p>'
@@ -6784,21 +6841,22 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                              f'<form method="post" action="/models/civitai/token"><input type="hidden" name="token" value="{esc(csrf)}">'
                              f'<input type="hidden" name="role" value="{tab}"><button name="remove" value="1" type="submit">Remove saved key</button></form></details>'
                              '<div class="scroll"><table><thead><tr><th>Model</th><th>Base</th><th>File</th><th>Size</th><th>Profile fit</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
-                             (''.join(civitai_results) if civitai_results else '<tr><td colspan="7">Search Civitai to see verified checkpoint files.</td></tr>') + '</tbody></table></div>'
+                             (''.join(civitai_results) if civitai_results else f'<tr><td colspan="7">{civitai_empty}</td></tr>') + '</tbody></table></div>'
                              '<h3>Installed from Civitai</h3><div class="scroll"><table><thead><tr><th>Model</th><th>File</th><th>Installed UTC</th><th>Action</th></tr></thead><tbody>' +
                              (''.join(civitai_installed_rows) if civitai_installed_rows else '<tr><td colspan="4">None yet.</td></tr>') + '</tbody></table></div>')
-        media_panels[tab] = (f'<h2>{kind} models</h2><p class="note">Verified Hugging Face bundles for {kind.lower()} work. '
+        media_panels[tab] = (f'<h2>{kind} models</h2><p class="note">Search by repository, publisher or model name. Showing up to four options per repository. Paste owner/repository for up to twelve. Files are checked for size and checksum metadata. '
                              'Install verifies file sizes and SHA256. Some model families require a manual ComfyUI workflow; '
                              'their row says so, and they are not automatically selectable in Task profiles. ' +
                              ('The full Diffusers FLUX.1-dev Abliterated V2 repository is not a ComfyUI checkpoint; '
                               'search for anlord/Flux-12B-abliterated-V2-GGUF to install its validated GGUF conversion and companion files.'
                               if tab == 'image' else '') + '</p>'
-                             f'<form method="post" action="/models/media/search"><input type="hidden" name="token" value="{esc(csrf)}">'
+                             f'<form id="hf-{tab}" method="post" action="/models/media/search"><input type="hidden" name="token" value="{esc(csrf)}">'
                              f'<input type="hidden" name="role" value="{tab}"><label for="search-{tab}">Search Hugging Face</label> '
-                             f'<input id="search-{tab}" name="query" type="text" maxlength="100" value="{esc(hf_search.get("query", ""))}" placeholder="Model or owner/repository"> '
+                             f'<input id="search-{tab}" name="query" type="text" required minlength="2" maxlength="200" value="{esc(hf_search.get("query", ""))}" placeholder="Model or owner/repository"> '
                              '<button type="submit">Search Hugging Face</button></form>'
+                             f'{hf_feedback}'
                              '<div class="scroll"><table><thead><tr><th>Model</th><th>Bundle size</th><th>Profile support</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
-                             (''.join(hf_results) if hf_results else '<tr><td colspan="5">Search for verified Hugging Face model bundles.</td></tr>') + '</tbody></table></div>'
+                             (''.join(hf_results) if hf_results or hf_feedback else '<tr><td colspan="5">Search for verified Hugging Face model bundles.</td></tr>') + '</tbody></table></div>'
                              '<div class="scroll"><table class="results-table"><thead><tr><th>#</th><th>Type</th><th>Model</th><th>Suitable for</th><th>Abliterated</th><th>VRAM</th><th>Files</th><th>Text → image</th><th>Image edit</th><th>30s 720p video</th><th>30s 1080p video</th><th>Status</th><th>Workflow</th><th>Action</th></tr></thead><tbody>' +
                              (''.join(media_rows.get(kind, [])) if media_rows.get(kind) else '<tr><td colspan="14">No verified bundle fits this hardware.</td></tr>') + '</tbody></table></div>'
                              '<h3>Installed from the switcher</h3><div class="scroll"><table><thead><tr><th>Model</th><th>How to use</th><th>Action</th></tr></thead><tbody>' +
@@ -6835,6 +6893,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                     f'<small class="note model-meta">Compatible engine: {"faster-whisper CPU worker" if role == "transcription" else "Piper CPU worker"}</small></td>'
                     f'<td>{hugging_face_source(repo)}</td><td>{esc(status)}</td><td>{action}</td></tr>')
         known = {item['model'] for item in found.get('items', [])}
+        audio_empty = "No supported models matched. See supported models below." if found.get("query") else "Search the supported models below."
         search_rows = ''.join(row(item['model'], item['repo'], True) for item in found.get('items', []))
         all_rows = ''.join(row(model, repo, model in known) for model, repo in supported.items())
         return (f'<h2>{esc(label)} models</h2><p>These are the Hugging Face models supported by the installed CPU audio worker. '
@@ -6846,7 +6905,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                 f'value="{esc(found.get("query", ""))}" placeholder="Model name or repository"> '
                 '<button type="submit">Search Hugging Face</button></form>'
                 '<div class="scroll"><table><thead><tr><th>Model</th><th>Source</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
-                (search_rows if search_rows else '<tr><td colspan="4">No supported models matched this search.</td></tr>') +
+                (search_rows if search_rows else f'<tr><td colspan="4">{audio_empty}</td></tr>') +
                 '</tbody></table></div><h3>Supported models and installed state</h3>'
                 '<div class="scroll"><table><thead><tr><th>Model</th><th>Source</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
                 all_rows + '</tbody></table></div>')
@@ -10171,7 +10230,7 @@ MEDIA_CATALOG = (
          file("comfyanonymous/flux_text_encoders", "t5xxl_fp16.safetensors", "text_encoders/t5xxl_fp16.safetensors"))},
 )
 MEDIA_BY_ID = {item["id"]: item for item in MEDIA_CATALOG}
-ALLOWED_FOLDERS = {"checkpoints", "diffusion_models", "text_encoders", "vae"}
+ALLOWED_FOLDERS = {"checkpoints", "diffusion_models", "text_encoders", "vae", "loras"}
 
 # Rough RTX 3090 planning ranges, not measured on this host. Image: one 1024x1024
 # output; video: 30 seconds at 24 fps assembled from short model-native clips.
@@ -10230,6 +10289,8 @@ class MediaManager:
             db.execute("UPDATE media_jobs SET status='interrupted', stage='controller restarted', ended_at=? WHERE status IN ('queued','running','cancel_requested','finalizing')", (utc_now(),))
             db.execute("""CREATE TABLE IF NOT EXISTS media_searches
                 (id TEXT PRIMARY KEY, role TEXT, query TEXT, created_at TEXT, items_json TEXT)""")
+            if "notes" not in {r[1] for r in db.execute("PRAGMA table_info(media_searches)")}:
+                db.execute("ALTER TABLE media_searches ADD COLUMN notes TEXT DEFAULT '[]'")
             db.execute("""CREATE TABLE IF NOT EXISTS media_owned
                 (candidate_id TEXT PRIMARY KEY, role TEXT NOT NULL, name TEXT NOT NULL,
                  repo TEXT NOT NULL, destination TEXT NOT NULL, sha256 TEXT NOT NULL,
@@ -10280,7 +10341,7 @@ class MediaManager:
     def latest_search(self, role):
         with self.connect() as db:
             row = db.execute("SELECT * FROM media_searches WHERE role=? ORDER BY rowid DESC LIMIT 1", (role,)).fetchone()
-        return {"query": row["query"], "items": json.loads(row["items_json"])} if row else {"query": "", "items": []}
+        return {"query": row["query"], "items": json.loads(row["items_json"]), "notes": json.loads(row["notes"] or "[]")} if row else {"query": "", "items": []}
 
     def searched_candidate(self, ident):
         with self.connect() as db:
@@ -10288,73 +10349,138 @@ class MediaManager:
         return next((item for row in rows for item in json.loads(row[0]) if item["id"] == ident), None)
 
     def search(self, role, query):
-        if role not in ("image", "inpainting", "video") or not isinstance(query, str) or not 2 <= len(query.strip()) <= 100:
-            raise ValueError("Enter a 2–100 character image, inpainting, or video model search")
-        query = query.strip()
-        exact = bool(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", query))
-        if exact:
+        if role not in ("image", "inpainting", "video") or not isinstance(query, str) or not 2 <= len(query.strip()) <= 200:
+            raise ValueError("Enter a model name or a Hugging Face repository")
+        query = query.strip().removeprefix("https://huggingface.co/").strip("/")
+        repo_pattern = r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*"
+        if re.fullmatch(repo_pattern, query):
             repos = [query]
         else:
+            if "/" in query or len(query) < 2:
+                raise ValueError("Use a model name or owner/repository")
             url = "https://huggingface.co/api/models?" + urllib.parse.urlencode(
-                {"search": query, "sort": "downloads", "direction": "-1", "limit": 18})
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "local-ai-model-switcher/2"}), timeout=20) as response:
+                {"search": query, "sort": "downloads", "direction": "-1", "limit": 24})
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "local-ai-model-switcher/2"}), timeout=15) as response:
                 found = json.load(response)
-            repos = [item.get("id") for item in found if isinstance(item, dict)]
+            if not isinstance(found, list):
+                raise ValueError("Unexpected Hugging Face search response")
+            repos = [row["id"] for row in found if isinstance(row, dict) and
+                     isinstance(row.get("id"), str) and re.fullmatch(repo_pattern, row["id"])]
+            # Known bundles are often buried under adapters in broad searches.
+            terms = re.sub("[^a-z0-9]", "", query.lower())
+            for item in MEDIA_CATALOG:
+                repo = item["files"][0][0]
+                if (item["kind"].lower() == role and terms and terms in
+                        re.sub("[^a-z0-9]", "", (repo + " " + item["name"]).lower()) and repo not in repos):
+                    repos.insert(0, repo)
+
         def inspect(repo):
-            if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
-                return None
             try:
                 info = self._repo(repo)
-            except (OSError, ValueError, KeyError):
-                return None
-            if info.get("gated"):
-                return None
-            names = [row.get("rfilename", "") for row in info.get("siblings", [])]
-            lower = repo.lower()
-            files = ()
-            profile_role = role
-            if role in ("image", "inpainting"):
-                if role == "image" and "flux" in lower:
-                    source = next((name for name in names if re.fullmatch(r"[A-Za-z0-9_.-]+\.gguf", name, re.I) and
-                                   "ablit" in (lower + name.lower())), None)
-                    if source:
-                        files = (file(repo, source, "diffusion_models/" + source),
-                                 file("comfyanonymous/flux_text_encoders", "clip_l.safetensors", "text_encoders/clip_l.safetensors"),
-                                 file("comfyanonymous/flux_text_encoders", "t5xxl_fp16.safetensors", "text_encoders/t5xxl_fp16.safetensors"),
-                                 file("camenduru/FLUX.1-dev", "ae.safetensors", "vae/ae.safetensors"))
-                        profile_role = "manual"
-                if not files:
-                    wanted = "inpaint" if role == "inpainting" else "xl"
-                    source = next((name for name in names if re.fullmatch(r"[A-Za-z0-9_.-]+\.safetensors", name, re.I) and
-                                   wanted in (lower + name.lower()) and (role == "inpainting" or "inpaint" not in name.lower())), None)
-                    if source:
-                        files = (file(repo, source, "checkpoints/" + source),)
-            else:
-                source = next((name for name in names if re.fullmatch(r"(?:split_files/diffusion_models/)?wan2\.1_t2v_[A-Za-z0-9_.-]+\.safetensors", name, re.I)), None)
-                if source:
-                    files = (file(repo, source, "diffusion_models/" + source.rsplit("/", 1)[-1]),
-                             file("Comfy-Org/Wan-2.1", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors"),
-                             file("Comfy-Org/Wan-2.1", "split_files/vae/wan_2.1_vae.safetensors", "vae/wan_2.1_vae.safetensors"))
-            if not files:
-                return None
-            candidate = {"id": "media-hf-" + hashlib.sha256((repo + files[0][1]).encode()).hexdigest()[:16],
-                         "name": repo.rsplit("/", 1)[-1], "kind": role.title(), "role": role,
-                         "use": "Hugging Face search result; workflow compatibility unmeasured",
-                         "vram": 0, "ram": 0, "priority": 0, "ablit": "ablit" in lower or "uncensor" in lower,
-                         "profile_role": profile_role, "workflow": "https://github.com/city96/ComfyUI-GGUF" if profile_role == "manual" else "https://docs.comfy.org/",
-                         "files": files, "repo": repo}
-            try:
-                manifests = self.metadata(candidate)
-            except (OSError, ValueError, KeyError):
-                return None
-            candidate["total_gb"] = round(sum(item["size"] for item in manifests) / 1e9, 1)
-            return candidate
+            except (OSError, ValueError, KeyError) as exc:
+                return [], str(exc)[:160]
+            candidates = []
+            rejected = []
+            probes = 0
+            for files, profile in self._media_files(role, repo, info):
+                source = files[0][1]
+                candidate = {"id": "media-hf-" + hashlib.sha256((repo + source).encode()).hexdigest()[:16],
+                             "name": repo.split("/")[1], "kind": role.title(), "role": role,
+                             "use": "Hugging Face search result", "vram": 0, "ram": 0, "priority": 0,
+                             "ablit": "ablit" in repo.lower(), "profile_role": profile,
+                             "workflow": "https://docs.comfy.org/", "files": files, "repo": repo}
+                try:
+                    manifests = self.metadata(candidate)
+                except (OSError, ValueError, KeyError) as exc:
+                    rejected.append(str(exc)[:160])
+                    continue
+                primary = manifests[0]
+                if (len(files) == 1 and source.lower().endswith(".safetensors")
+                        and not files[0][2].startswith("loras/") and primary["size"] < 1_000_000_000):
+                    if probes >= 2:
+                        continue
+                    probes += 1
+                    if not self._adapter_header(primary):
+                        rejected.append("Small weight file could not be identified as a standalone model or LoRA.")
+                        continue
+                    candidate["files"] = (file(repo, source, "loras/" + source.split("/")[-1]),)
+                    candidate["profile_role"] = "manual"
+                candidate["total_gb"] = round(sum(item["size"] for item in manifests) / 1e9, 1)
+                candidates.append(candidate)
+                if len(candidates) >= (12 if "/" in query else 4):
+                    break
+            return candidates, "" if candidates else (rejected or ["No supported file for this tab. Check the model type, adapters or split weights."])[0]
+
+        items, notes = [], []
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-            items = [item for item in pool.map(inspect, repos[:18]) if item]
+            for repo, (matches, reason) in zip(repos, pool.map(inspect, repos)):
+                items.extend(matches)
+                if reason:
+                    notes.append([repo, reason])
         with self.connect() as db:
-            db.execute("INSERT INTO media_searches VALUES(?,?,?,?,?)",
-                       (str(uuid.uuid4()), role, query, utc_now(), json.dumps(items)))
+            db.execute("INSERT INTO media_searches(id,role,query,created_at,items_json,notes) VALUES(?,?,?,?,?,?)",
+                       (str(uuid.uuid4()), role, query, utc_now(), json.dumps(items), json.dumps(notes)))
         return items
+
+    @staticmethod
+    def _adapter_header(item):
+        """Check a bounded prefix for LoRA tensor keys in untagged small weights."""
+        url = f'https://huggingface.co/{item["repo"]}/resolve/{item["revision"]}/{item["source"]}'
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"Range": "bytes=0-8191"}), timeout=4) as response:
+                header = response.read(8192)
+        except OSError:
+            return False
+        return bool(re.search(rb'"[^"]*lora[_.][^"]*":\s*\{', header[8:], re.I))
+
+    @staticmethod
+    def _media_files(role, repo, info):
+        """Preserve known companion sets. Offer other standalone media weights for manual workflows."""
+        pipeline = info.get("pipeline_tag") or ""
+        if pipeline and pipeline not in ("image-to-image", "text-to-image", "inpainting", "image-to-video",
+                                         "text-to-video", "video-to-video", "unconditional-image-generation", "any-to-any"):
+            return
+        if info.get("gated") or info.get("private"):
+            return
+        curated = {m["files"][0][1] for m in MEDIA_CATALOG if m["files"][0][0] == repo}
+        for row in sorted(info.get("siblings", []), key=lambda r: r.get("rfilename") not in curated):
+            source = row.get("rfilename", "")
+            if not re.fullmatch(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:safetensors|gguf)", source, re.I):
+                continue
+            name = source.split("/")[-1]
+            text = (repo + "/" + source).lower()
+            if (re.search(r"lycoris|controlnet|adapter|embedding|(?:text|audio|vision|image)[_-]?encoder|wav2vec|(?:^|[/_.-])(?:vae|clip|t5|umt5|ae|mmproj)(?:[/_.-]|$)", text)
+                    or re.search(r"-\d{5}-of-\d{5}|^(?:model|diffusion_pytorch_model|pytorch_model)[.]", name, re.I)
+                    or any(part in source.lower().split("/") for part in ("transformer", "unet", "safety_checker"))):
+                continue
+            known = next((m for m in MEDIA_CATALOG if m["files"][0][:2] == (repo, source)), None)
+            if known:
+                if known["kind"].lower() == role:
+                    yield known["files"], known.get("profile_role", role if role != "video" or known["id"] == "wan21-1b" else "manual")
+                continue
+            video = "video" in pipeline or re.search(r"wan[._ -]?2|ltx|hunyuanvideo|video|[it]2v|cogvideo|mochi", text)
+            inpaint = "inpaint" in text or "inpaint" in pipeline or "inpainting" in (info.get("tags") or [])
+            if (role == "video") != bool(video) or (not video and (role == "inpainting") != inpaint):
+                continue
+            if (name.lower().endswith(".safetensors") and
+                    ("lora" in (info.get("tags") or []) or re.search(r"(?:^|[/_.-])loras?(?:[/_.-]|$)", text))):
+                if pipeline or video or inpaint or re.search(r"image|sdxl|flux|stable.diffusion|krea|aio", text):
+                    yield (file(repo, source, "loras/" + name),), "manual"
+                continue
+            if not video and not inpaint and not (pipeline or re.search(r"sdxl|xl|stable.diffusion|sd[._-]?[123]|flux|krea|image|aio|diffusion|checkpoint|pixart|chroma", text)):
+                continue
+            if re.fullmatch(r"wan2\.1_t2v_[A-Za-z0-9_.-]+\.safetensors", name, re.I):
+                yield (file(repo, source, "diffusion_models/" + name), *MEDIA_BY_ID["wan21-1b"]["files"][1:]), role
+                continue
+            if role == "image" and "flux" in text and "ablit" in text and name.lower().endswith(".gguf"):
+                yield (file(repo, source, "diffusion_models/" + name), *MEDIA_BY_ID["flux1-dev-ablit-q4"]["files"][1:]), "manual"
+                continue
+            diffusion = (name.lower().endswith(".gguf") or "diffusion_models/" in source.lower() or
+                         ("checkpoints/" not in source.lower() and "aio" not in text and
+                          (video or "flux" in text or "z-image" in text)))
+            folder = "diffusion_models" if diffusion else "checkpoints"
+            profile = role if not diffusion and ("xl" in text or inpaint) else "manual"
+            yield (file(repo, source, folder + "/" + name),), profile
 
     def _job(self, job_id, **values):
         with self.connect() as db:

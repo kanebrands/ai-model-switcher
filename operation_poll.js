@@ -295,3 +295,42 @@
   }
   refresh();
 })();
+
+// A language search finishes separately from downloads. Replace only its result area.
+(() => {
+  if (!document.getElementById('tab-language') || document.documentElement.dataset.searchBound) return;
+  document.documentElement.dataset.searchBound = 'true';
+  document.addEventListener('submit', event => {
+    const form = event.target;
+    if (!form.matches('form[action$="/search"], form[action="/models/refresh"]')) return;
+    const button = form.querySelector('button[type="submit"]');
+    if (button) button.textContent = 'Searching…';
+  });
+  for (const id of ['specific-search', 'catalog-results']) {
+    const area = document.getElementById(id);
+    const status = area?.querySelector('[data-search-state="running"]');
+    if (!status) continue;
+    async function update() {
+      try {
+        const response = await fetch('/operations/status?scope=models', {cache: 'no-store'});
+        if (!response.ok) throw new Error();
+        const state = await response.json();
+        if (state.searchRunning) return setTimeout(update, 2000);
+        const page = await fetch(location.href, {cache: 'no-store'});
+        if (!page.ok) throw new Error();
+        const next = new DOMParser().parseFromString(await page.text(), 'text/html').getElementById(id);
+        if (!next) throw new Error();
+        if (next.querySelector('[data-search-state="running"]')) return setTimeout(update, 2500);
+        const table = area.querySelector('[data-search-state]');
+        table.replaceWith(next.querySelector('[data-search-state]'));
+        area.querySelector('.scroll').replaceWith(next.querySelector('.scroll'));
+        area.querySelector('nav[aria-label="Search result pages"]')?.remove();
+        const pager = next.querySelector('nav[aria-label="Search result pages"]');
+        if (pager) area.querySelector('.scroll').after(pager);
+      } catch {
+        status.textContent = 'Could not refresh results. Reload to retry.';
+      }
+    }
+    setTimeout(update, 1500);
+  }
+})();

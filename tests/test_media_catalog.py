@@ -22,6 +22,51 @@ class MediaCatalogTests(unittest.TestCase):
         self.env.stop()
         self.temp.cleanup()
 
+    def test_search_finds_non_xl_and_video_variants_and_explains_exclusions(self):
+        def repo(name):
+            names = {"image": ["example_AIO.safetensors", "example_lora.safetensors"],
+                     "video": ["split_files/diffusion_models/wan2.2_i2v_high_noise.safetensors",
+                               "split_files/audio_encoders/wav2vec2_large_english_fp16.safetensors", "wan2.2-Q4.gguf", "wan2.2-00001-of-00002.gguf"],
+                     "inpainting": ["checkpoints/paint-inpainting.safetensors"],
+                     "other": ["model.safetensors"]}
+            return {"sha": "a"*40, "siblings": [{"rfilename": path, "size": 2_500_000_000,
+                    "lfs": {"sha256": "b"*64}} for path in names[name.split("/")[-1]]]}
+        with patch.object(self.manager, "_repo", side_effect=repo):
+            for role, count in (("image", 2), ("video", 2), ("inpainting", 1)):
+                items = self.manager.search(role, "https://huggingface.co/example/" + role)
+                self.assertEqual(len(items), count)
+                for item in items:
+                    self.assertTrue(safe_destination(item["files"][0][2]))
+                    self.assertEqual(self.manager.searched_candidate(item["id"])["role"], role)
+            self.assertFalse(self.manager.search("video", "example/other"))
+        searches = {role: self.manager.latest_search(role) for role in ("image", "video")}
+        page = index(self.hardware, [], [], [], "test", media_search=searches)
+        self.assertIn("example_AIO.safetensors", page)
+        self.assertIn("No supported file for this tab", page)
+        self.assertIn("example/other", page)
+
+    def test_small_untagged_lora_is_not_a_checkpoint(self):
+        info = {"sha": "a"*40, "siblings": [{"rfilename": "sample_AIO.safetensors",
+                "size": 300_000_000, "lfs": {"sha256": "b"*64}}]}
+        with patch.object(self.manager, "_repo", return_value=info), patch("urllib.request.urlopen") as fetch:
+            response = fetch.return_value.__enter__.return_value
+            response.read.return_value = b'12345678{"layer.lora_down.weight":{"dtype":"F16"}}'
+            item, = self.manager.search("image", "example/image")
+            response.read.assert_called_once_with(8192)
+            self.assertEqual(item["files"][0][2], "loras/sample_AIO.safetensors")
+            self.assertEqual(item["profile_role"], "manual")
+            response.read.return_value = b"unknown"
+            self.assertFalse(self.manager.search("image", "example/image"))
+
+    def test_search_keeps_wan_companions_and_filters_unverified_files(self):
+        rows = [{"rfilename": "wan2.1_t2v_1.3B_fp16.safetensors"}, {"rfilename": "clip.safetensors"}]
+        groups = list(self.manager._media_files("video", "owner/Wan2.1", {"siblings": rows}))
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(len(groups[0][0]), 3)
+        with patch.object(self.manager, "_repo", return_value={"sha": "a"*40, "siblings": rows}):
+            self.assertFalse(self.manager.search("video", "owner/Wan2.1"))
+        self.assertIn("Missing verified metadata", self.manager.latest_search("video")["notes"][0][1])
+
     def test_ten_curated_image_video_bundles_and_safe_paths(self):
         self.assertEqual(len(MEDIA_CATALOG), 13)
         self.assertEqual(sum(item["kind"] == "Image" for item in MEDIA_CATALOG), 9)
