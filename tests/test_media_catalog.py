@@ -1,3 +1,4 @@
+import json
 import hashlib
 import os
 import tempfile
@@ -126,6 +127,7 @@ class MediaCatalogTests(unittest.TestCase):
         def docker(method, path, body=None):
             if path.startswith("/containers/create"):
                 self.assertIn("/models/.media_downloads/test-job/test--repo", body["Cmd"])
+                self.assertEqual(json.loads(body["Cmd"][-1]), [{"path": item["source"], "size": len(data)}])
                 return {"Id": "download"}
             if path == "/containers/download/start":
                 stage = os.path.join(self.temp.name, ".media_downloads/test-job/test--repo/weights.safetensors")

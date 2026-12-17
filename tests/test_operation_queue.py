@@ -31,7 +31,7 @@ class OperationQueueTests(unittest.TestCase):
     def test_operation_page_polls_without_meta_reload(self):
         page = shell("Hugging Face model recommendations", "<p>Work in progress</p>", refresh=True)
         self.assertIn('data-operation-monitor="/operations/status?scope=models"', page)
-        self.assertIn('src="/assets/operation_poll.js"', page)
+        self.assertIn('src="/assets/operation_poll.js?', page)
         self.assertNotIn('http-equiv="refresh"', page)
 
     def test_text_install_requests_are_queued_in_order(self):

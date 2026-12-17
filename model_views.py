@@ -33,7 +33,7 @@ html[data-recent-tab=transcription] .recent-install-table tr[data-type=transcrip
 html[data-recent-tab=speech] .recent-install-table tr[data-type=speech]{display:table-row}
 @media(max-width:740px){.model-tab-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.model-tab-list button{width:100%}}
 </style>'''
-TAB_SCRIPT = '<script src="/assets/operation_poll.js?v=model-tabs-2" defer></script>'
+TAB_SCRIPT = '<script src="/assets/operation_poll.js?v=model-tabs-3" defer></script>'
 
 
 def esc(value):
@@ -160,10 +160,25 @@ def rename_form(item, csrf, installed, active_models=()):
             '<button type="submit">Save API ID</button></form></details>')
 
 
+ACTIVE_INSTALL = {"queued", "running", "cancel_requested", "finalizing"}
+
+
+def download_status(jobs, candidate, state):
+    job = next((j for j in jobs if j["candidate_id"] == candidate), None)
+    if not job or state == "Installed":
+        return esc(state)
+    if job["status"] in ACTIVE_INSTALL:
+        return (f'<span role="status" data-download="{esc(job.get("id"))}">'
+                f'{esc(job["status"])} · {esc(job.get("stage", ""))}</span>')
+    if job["status"] in ("failed", "interrupted", "cancelled"):
+        return f'{esc(state)}<small class="note model-meta">Last attempt {esc(job["status"])} · {esc(job.get("error") or job.get("stage"))}</small>'
+    return esc(state)
+
+
 def specific_search_section(search, installed, jobs, csrf, engine=None, hardware=None, hybrid_enabled=True,
                             active_models=(), engine_images=(), search_page=1):
     search = search or {"status": "not searched", "items": [], "query": "", "engine": "any", "error": None}
-    installing = {job["candidate_id"]: job["status"] for job in jobs if job["status"] in ("queued", "running")}
+    installing = {job["candidate_id"]: job["status"] for job in jobs if job["status"] in ACTIVE_INSTALL}
     installed_files = {(item["repo"], item["sha256"]) for item in installed}
     installed_ids = {item["candidate_id"] for item in installed}
     engine_build = (engine or {}).get("local_build") or 0
@@ -206,7 +221,7 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
             runtime_label += f' + RAM (est. {item.get("ram_needed_gib", "?")} GiB)'
         rows.append(f'<tr><td><a href="https://huggingface.co/{esc(item["repo"])}" target="_blank" rel="noopener noreferrer">'
                     f'{esc(item["repo"])}</a><small class="note model-meta">Compatible engines: {esc(compatible_engines(item, hardware, engine_images))}</small></td><td>{esc(variant)}<br>{esc(file_label)}</td><td>{esc(item["size_gb"])} GB</td>'
-                    f'<td>{esc(runtime_label)}</td><td>{esc(state)}</td><td>{action}</td></tr>')
+                    f'<td>{esc(runtime_label)}</td><td>{download_status(jobs, item["id"], state)}</td><td>{action}</td></tr>')
     status = esc(search["status"])
     if search.get("error"):
         status += ': ' + esc(search["error"])
@@ -403,7 +418,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                    (f'<p>Latest vLLM update: <strong>{esc(vllm_job.get("status"))}</strong> · '
                     f'{esc(vllm_job.get("stage"))} · {esc(vllm_job.get("error"))}</p>' if vllm_job else '') + '</div>')
     rows = []
-    installing = {job["candidate_id"]: job["status"] for job in jobs if job["status"] in ("queued", "running")}
+    installing = {job["candidate_id"]: job["status"] for job in jobs if job["status"] in ACTIVE_INSTALL}
     for number, item in enumerate(suggestions, 1):
         source = "https://huggingface.co/" + item["repo"]
         estimate = item["estimated_tps"] + " tokens/s" if item["estimated_tps"] else "No comparable run"
@@ -420,7 +435,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
         rows.append(f'<tr><td>{number}</td><td><strong>{esc(item["name"])}</strong><br><a href="{esc(source)}" target="_blank" rel="noopener noreferrer">Hugging Face source</a>'
                     f'<small class="note model-meta">Compatible engines: {esc(compatible_engines(item, hardware, engine_images))}</small></td>'
                     f'<td>{esc(item["features"])}</td><td>{"Yes" if item["ablit"] else "No"}</td><td>{download}</td>'
-                    f'<td>{esc(estimate)}</td><td>{esc(context)}</td><td><strong>{esc(state)}</strong></td><td>{form}</td></tr>')
+                    f'<td>{esc(estimate)}</td><td>{esc(context)}</td><td><strong>{download_status(jobs, item["id"], state)}</strong></td><td>{form}</td></tr>')
     installed_rows = []
     for item in installed:
         mode = "hf-" + item["candidate_id"]
@@ -437,11 +452,11 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                       for item in (discovery or {}).get("items", []) + (search or {}).get("items", [])})
     job_names.update({item["id"]: item["name"] for item in BY_ID.values()})
     for job in jobs:
-        job_rows.append(f'<tr><td>{esc(job_names.get(job["candidate_id"], "Hugging Face model"))}</td><td>{esc(job["status"])}</td>'
+        job_rows.append(f'<tr data-job-row="{esc(job.get("id"))}"><td>{esc(job_names.get(job["candidate_id"], "Hugging Face model"))}</td><td>{esc(job["status"])}</td>'
                         f'<td>{esc(job["stage"])}</td><td>{esc(job["error"])}</td></tr>')
-    refreshing = any(job["status"] in ("queued", "running") for job in jobs)
+    refreshing = any(job["status"] in ACTIVE_INSTALL for group in (jobs, civitai_jobs, audio_jobs) for job in group)
     discovery_rows = []
-    installing.update({job["candidate_id"]: job["status"] for job in jobs if job["status"] in ("queued", "running")})
+    installing.update({job["candidate_id"]: job["status"] for job in jobs if job["status"] in ACTIVE_INSTALL})
     installed_ids = {item["candidate_id"] for item in installed}
     for number, item in enumerate(discovery.get("items", []), 1):
         installed_here = item["id"] in installed_ids
@@ -460,12 +475,12 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                               f'<small class="note model-meta">Compatible engines: {esc(compatible_engines(item, hardware, engine_images))}</small></td>'
                               f'<td>{esc(item["created_at"])}</td><td>{esc(item["file"])}</td><td>{esc(item["size_gb"])} GB</td>'
                               f'<td>{esc(item["pipeline"])}</td><td>{"Yes" if item["ablit"] else "No"}</td>'
-                              f'<td>{esc(state)}</td><td>{form}</td></tr>')
+                              f'<td>{download_status(jobs, item["id"], state)}</td><td>{form}</td></tr>')
     discovery_status = (f'{esc(discovery["status"])} · Search: {esc(discovery.get("query") or "newest")} · '
                         f'Checked UTC: {esc(discovery.get("ended_at") or discovery.get("started_at"))}')
     if discovery.get("error"):
         discovery_status += " · " + esc(discovery["error"])
-    media_installing = {job["candidate_id"]: job["status"] for job in media_jobs if job["status"] in ("queued", "running")}
+    media_installing = {job["candidate_id"]: job["status"] for job in media_jobs if job["status"] in ACTIVE_INSTALL}
     media_rows = {"Image": [], "Inpainting": [], "Video": []}
     for number, item in enumerate(media_suggestions, 1):
         if media_query and media_query.lower() not in (item['name'] + ' ' + ' '.join(repo for repo, _, _ in item['files'])).lower():
@@ -475,7 +490,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
         disabled = " disabled" if state != "Available" else ""
         label = state if disabled else "Download and install"
         repo = item["files"][0][0]
-        form = (f'<form method="post" action="/models/media/install"><input type="hidden" name="token" value="{esc(csrf)}">'
+        form = (f'<form id="install-{esc(item["id"])}" method="post" action="/models/media/install"><input type="hidden" name="role" value="{esc(item["kind"].lower())}"><input type="hidden" name="token" value="{esc(csrf)}">'
                 f'<input type="hidden" name="candidate" value="{esc(item["id"])}"><button type="submit"{disabled}>{esc(label)}</button></form>')
         estimates = item.get("estimates", ("Uncalibrated",) * 4)
         media_rows.setdefault(item["kind"], []).append(f'<tr><td>{number}</td><td>{esc(item["kind"])}</td>'
@@ -483,11 +498,11 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                           f'<td>{esc(item["use"])}</td><td>{"Prompt encoder only" if item.get("ablit") else "No"}</td><td>{esc(item["vram"])} GiB</td>'
                           f'<td>{esc(item["total_gb"])} GB total<br>{esc(item["download_gb"])} GB needed · {esc(item["files_count"])} files</td>'
                           f'<td>{esc(estimates[0])}</td><td>{esc(estimates[1])}</td><td>{esc(estimates[2])}</td><td>{esc(estimates[3])}</td>'
-                          f'<td><strong>{esc(state)}</strong></td>'
+                          f'<td><strong>{download_status(media_jobs, item["id"], state)}</strong></td>'
                           f'<td><a href="{esc(item["workflow"])}" target="_blank" rel="noopener noreferrer">Workflow guide</a></td><td>{form}</td></tr>')
     media_job_rows = []
     for job in media_jobs:
-        media_job_rows.append(f'<tr><td>{esc(job["candidate_id"])}</td><td>{esc(job["status"])}</td>'
+        media_job_rows.append(f'<tr data-job-row="{esc(job.get("id"))}"><td>{esc(job["candidate_id"])}</td><td>{esc(job["status"])}</td>'
                               f'<td>{esc(job["stage"])}</td><td>{esc(job["error"])}</td></tr>')
     refreshing = (refreshing or bool(media_installing) or discovery["status"] == "running"
                   or bool(engine.get("checking")) or bool(engine.get("busy")) or
@@ -532,7 +547,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                     '<div class="scroll"><table class="recent-install-table"><thead><tr><th>Type</th><th>Model</th><th>Installed</th><th>Status</th></tr></thead><tbody>' +
                     (''.join(recent_rows) if recent_rows else '<tr><td colspan="4">No switcher-managed models installed yet.</td></tr>') + '</tbody></table></div></section>' +
                     '<section class="card"><h2>Recent installation jobs</h2><div class="scroll"><table><tr><th>Model</th><th>Status</th><th>Stage</th><th>Error</th></tr>' +
-                    (''.join(job_rows + media_job_rows + [f'<tr><td>{esc(job["candidate_id"])}</td><td>{esc(job["status"])}</td><td>{esc(job["stage"])}</td><td>{esc(job["error"])}</td></tr>' for job in civitai_jobs])
+                    (''.join(job_rows + media_job_rows + [f'<tr data-job-row="{esc(job.get("id"))}"><td>{esc(job["candidate_id"])}</td><td>{esc(job["status"])}</td><td>{esc(job["stage"])}</td><td>{esc(job["error"])}</td></tr>' for job in civitai_jobs])
                      if job_rows or media_job_rows or civitai_jobs else '<tr><td colspan="4">No download jobs yet.</td></tr>') + '</table></div></section>')
     language_panel = (search_section + '<h2 id="text-models">Recommended language models</h2>'
                       '<p class="note">Top reviewed GGUF choices for this hardware. Engine compatibility is inferred from file type, model family, hardware, and locally installed images; a successful load confirms it. Downloading does not activate a model; use its installed row to activate it.</p>'
@@ -580,7 +595,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                 usage = "Manual ComfyUI workflow"
             hf_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}<small class="note model-meta">{esc(item["files"][0][1])}</small><small class="note model-meta">Compatible engine: ComfyUI</small></td>'
                               f'<td>{esc(item["total_gb"])} GB</td><td>{usage}</td>'
-                              f'<td>{esc(state)}</td><td><form method="post" action="/models/media/install">'
+                              f'<td>{download_status(media_jobs, item["id"], state)}</td><td><form id="install-{esc(item["id"])}" method="post" action="/models/media/install"><input type="hidden" name="role" value="{tab}">'
                               f'<input type="hidden" name="token" value="{esc(csrf)}"><input type="hidden" name="candidate" value="{esc(item["id"])}">'
                               f'<button type="submit"{" disabled" if state != "Available" else ""}>{"Download and install" if state == "Available" else esc(state)}</button></form></td></tr>')
         owned_in_role = [item for item in media_owned if item['role'] == tab]
@@ -617,7 +632,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
             civitai_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br><a href="{esc(item["source_url"])}" target="_blank" rel="noopener noreferrer">Civitai source</a><small class="note model-meta">Compatible engine: ComfyUI</small></td>'
                                    f'<td>{esc(item["base_model"])}</td><td>{esc(item["file"])}</td><td>{esc(item["size_gb"])} GB</td>'
                                    f'<td>{esc(profile_fit)}</td>'
-                                   f'<td>{esc(state)}</td><td>{button}</td></tr>')
+                                   f'<td>{download_status(civitai_jobs, item["id"], state)}</td><td>{button}</td></tr>')
         civitai_installed_rows = []
         for item in civitai_installed:
             if item['role'] != tab:
@@ -678,20 +693,22 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
             try:
                 request = json.loads(job['request_json'])
                 if request.get('role') == role and request.get('model') in supported:
-                    active_downloads.setdefault(request['model'], job['status'])
+                    active_downloads.setdefault(request['model'], dict(job, candidate_id=request['model']))
             except (ValueError, TypeError, KeyError):
                 pass
         def installed(model):
             return (any((audio_root / 'asr-models').glob('models--Systran--faster-whisper-' + model + '/snapshots/*/model.bin'))
                     if role == 'transcription' else (audio_root / 'piper-voices' / (model + '.onnx')).is_file())
-        def row(model, repo, searched=False):
+        def row(model, repo):
             ready = installed(model)
-            status = 'Installed' if ready else active_downloads.get(model, 'Not installed')
+            job = active_downloads.get(model, {})
+            busy = job.get("status") in ACTIVE_INSTALL
+            status = 'Installed' if ready else job['status'] if busy else 'Not installed'
             action = ('<a href="/profiles">Select in Task profiles</a>' if ready else
                       f'<form method="post" action="/models/audio/install"><input type="hidden" name="token" value="{esc(csrf)}">'
                       f'<input type="hidden" name="role" value="{role}"><input type="hidden" name="model" value="{esc(model)}">'
-                      f'<button type="submit"{" disabled" if status in ("queued", "running") or not searched else ""}>'
-                      f'{"Download and install" if searched and status == "Not installed" else esc(status)}</button></form>')
+                      f'<button type="submit"{" disabled" if busy else ""}>'
+                      f'{esc(status) if busy else "Download and install"}</button></form>')
             if ready:
                 action += (f' <details class="model-action-panel danger"><summary>Uninstall</summary>'
                            f'<form method="post" action="/models/audio/uninstall"><input type="hidden" name="token" value="{esc(csrf)}">'
@@ -700,13 +717,12 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                            '<button type="submit">Uninstall</button></form></details>')
             return (f'<tr><td>{esc("Whisper " if role == "transcription" else "Piper ")}{esc(model)}'
                     f'<small class="note model-meta">Compatible engine: {"faster-whisper CPU worker" if role == "transcription" else "Piper CPU worker"}</small></td>'
-                    f'<td>{hugging_face_source(repo)}</td><td>{esc(status)}</td><td>{action}</td></tr>')
-        known = {item['model'] for item in found.get('items', [])}
+                    f'<td>{hugging_face_source(repo)}</td><td>{download_status(active_downloads.values(), model, status)}</td><td>{action}</td></tr>')
         audio_empty = "No supported models matched. See supported models below." if found.get("query") else "Search the supported models below."
-        search_rows = ''.join(row(item['model'], item['repo'], True) for item in found.get('items', []))
-        all_rows = ''.join(row(model, repo, model in known) for model, repo in supported.items())
+        search_rows = ''.join(row(item['model'], item['repo']) for item in found.get('items', []))
+        all_rows = ''.join(row(model, repo) for model, repo in supported.items())
         return (f'<h2>{esc(label)} models</h2><p>These are the Hugging Face models supported by the installed CPU audio worker. '
-                'Search verifies availability before downloading. Select the model in Task profiles after installation. '
+                'Search checks Hub availability. You can also install directly from the supported list. Select the model in Task profiles after installation. '
                 'Audio task endpoints do not use text-model API IDs.</p>'
                 f'<form method="post" action="/models/audio/search"><input type="hidden" name="token" value="{esc(csrf)}">'
                 f'<input type="hidden" name="role" value="{role}"><label for="audio-search-{role}">Search Hugging Face</label> '

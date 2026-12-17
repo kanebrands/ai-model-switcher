@@ -151,7 +151,7 @@ class MediaManager:
 
     def jobs(self):
         with self.connect() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM media_jobs ORDER BY started_at DESC, rowid DESC LIMIT 10")]
+            return [dict(row) for row in db.execute("SELECT * FROM media_jobs WHERE status IN ('queued','running','cancel_requested','finalizing') OR rowid IN (SELECT rowid FROM media_jobs ORDER BY rowid DESC LIMIT 10) ORDER BY rowid DESC")]
 
     def owned(self):
         with self.connect() as db:
@@ -475,6 +475,30 @@ class MediaManager:
         if digest.hexdigest() != item["sha256"]:
             raise ValueError("SHA256 does not match Hugging Face: " + item["destination"])
 
+    def _retry_transfer(self, job_id, stage, item, source_url):
+        """Replace a corrupt staged transfer once, then check the stored bytes again."""
+        os.unlink(stage)
+        self._check_download(job_id)
+        self._job(job_id, stage="Checksum mismatch. Retrying " + item["source"])
+        url = source_url + "/" + urllib.parse.quote(item["source"], safe="/")
+        received = 0
+        update = 0
+        with urllib.request.urlopen(url, timeout=90) as response, open(stage, "xb") as output:
+            while chunk := response.read(4 * 2**20):
+                received += len(chunk)
+                if received > item["size"]:
+                    raise ValueError("Retry exceeded expected file size")
+                if time.monotonic() >= update:
+                    self._check_download(job_id)
+                    self._job(job_id, stage=f"Retrying {item['source']} · {received/item['size']:.1%}")
+                    update = time.monotonic() + 2
+                output.write(chunk)
+            output.flush()
+            os.fsync(output.fileno())
+        self._check_download(job_id)
+        self._job(job_id, stage="Verifying retry · " + item["source"])
+        self._verify(stage, item)
+
     def _install(self, job_id, files, reserve=0):
         created = []
         stages = []
@@ -500,7 +524,7 @@ class MediaManager:
                               "/resolve/" + item["revision"])
                 config = {"Image": DOWNLOAD_IMAGE,
                           "Cmd": ["python", "-c", DOWNLOAD_SCRIPT, source_url,
-                                  "/models/" + staged_root, json.dumps([{"path": item["source"]}])],
+                                  "/models/" + staged_root, json.dumps([{"path": item["source"], "size": item["size"]}])],
                           "HostConfig": {"Binds": [self.host_path + ":/models"], "NetworkMode": "bridge", "Memory": 8 * 2**30}}
                 container = None
                 try:
@@ -515,6 +539,12 @@ class MediaManager:
                                 raw = docker_api("GET", f"/containers/{container}/logs?stdout=1&stderr=1&tail=15")
                                 raise RuntimeError("Download failed: " + docker_stream_text(raw)[-400:])
                             break
+                        try:
+                            received = os.path.getsize(stage)
+                        except FileNotFoundError:
+                            received = 0
+                        self._job(job_id, stage=f"Downloading {number}/{len(files)} · {received/item['size']:.1%} "
+                                  f"({received/1e6:.1f} of {item['size']/1e6:.1f} MB) · {os.path.basename(destination)}")
                         time.sleep(5)
                     else:
                         raise TimeoutError("Download exceeded two hours")
@@ -526,7 +556,10 @@ class MediaManager:
                             pass
                 self._job(job_id, stage=f"verifying {number}/{len(files)}: {os.path.basename(destination)}")
                 self._check_download(job_id)
-                self._verify(stage, item)
+                try:
+                    self._verify(stage, item)
+                except ValueError:
+                    self._retry_transfer(job_id, stage, item, source_url)
                 os.makedirs(os.path.dirname(destination), exist_ok=True)
                 destination = self._destination(item)
                 if os.path.exists(destination):

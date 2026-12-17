@@ -1131,7 +1131,11 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if scope == "models":
                     jobs = MODEL_MANAGER.jobs()
-                    media = MEDIA_MANAGER.jobs()
+                    media = MEDIA_MANAGER.jobs() + CIVITAI.jobs()
+                    for audio in audio_install_jobs():
+                        request = json.loads(audio["request_json"])
+                        media.append(dict(audio, candidate_id=request["model"], started_at=audio["created_at"]))
+                    media.sort(key=lambda job: job["started_at"], reverse=True)
                     catalog = DISCOVERY.latest()
                     search = DISCOVERY.latest_search()
                     engine = ENGINE_UPDATES.status()
@@ -1141,14 +1145,14 @@ class Handler(BaseHTTPRequestHandler):
                     job_names.update({item["id"]: item.get("name") or model_display_name(item)
                                       for item in catalog["items"] + search["items"]})
                     job_names.update({item["id"]: item["name"] for item in BY_ID.values()})
-                    active = (any(job["status"] in ("queued", "running") for job in jobs + media) or
+                    active = (any(job["status"] in ("queued", "running", "finalizing", "cancel_requested") for job in jobs + media) or
                               catalog["status"] == "running" or search["status"] == "running" or
                               engine["checking"] or engine["busy"] or strata["checking"] or strata["busy"] or BASALT.busy or
                               vllm["checking"] or vllm["busy"])
                     lines = [f'Text {job_names.get(job["candidate_id"], "Hugging Face model")}: {job["status"]} · {job["stage"]}'
                              for job in jobs if job["status"] in ("queued", "running")][:5]
                     lines += [f'Media {job["candidate_id"]}: {job["status"]} · {job["stage"]}'
-                              for job in media if job["status"] in ("queued", "running")][:5]
+                              for job in media if job["status"] in ("queued", "running", "finalizing", "cancel_requested")][:5]
                     if catalog["status"] == "running":
                         lines.append("Catalog refresh running")
                     if search["status"] == "running":
@@ -1162,7 +1166,7 @@ class Handler(BaseHTTPRequestHandler):
                     if vllm["checking"] or vllm["busy"]:
                         lines.append("vLLM check or update running")
                     if not lines:
-                        latest = jobs[0] if jobs else media[0] if media else None
+                        latest = max(jobs + media, key=lambda job: job["started_at"], default=None)
                         lines = [f'{job_names.get(latest["candidate_id"], latest["candidate_id"])}: {latest["status"]} · {latest["stage"]}' if latest else "Operation finished"]
                 elif scope == "home":
                     context = CONTEXT_TUNER.status()
@@ -1193,7 +1197,7 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, KeyError):
                 self.send_error(400, "Invalid operation status request")
                 return
-            data = json.dumps({"active": bool(active), "searchRunning": scope == "models" and DISCOVERY.busy, "message": " | ".join(lines) or "Operation finished"}).encode()
+            data = json.dumps({"active": bool(active), "downloads": [{k: job[k] for k in ("id", "status", "stage", "error")} for job in jobs + media] if scope == "models" else [], "searchRunning": scope == "models" and DISCOVERY.busy, "message": " | ".join(lines) or "Operation finished"}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
@@ -2146,7 +2150,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_response(303)
             self.send_header("Location", "/models?tab=language#specific-search" if self.path == "/models/search" else
-                             "/models?tab=language#catalog-results" if self.path == "/models/refresh" else "/models")
+                             "/models?tab=language#catalog-results" if self.path == "/models/refresh" else
+                             "/models?tab=language" if self.path == "/models/discovered/install" else "/models")
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -2201,7 +2206,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(409, str(exc))
                 return
             self.send_response(303)
-            self.send_header("Location", f"/models?job={job_id}")
+            self.send_header("Location", f"/models?job={job_id}&tab=language")
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -2243,9 +2248,6 @@ class Handler(BaseHTTPRequestHandler):
             if (role, model) not in {(kind, name) for kind, choices in AUDIO_MODELS.items()
                                       for name, _ in choices}:
                 self.send_error(400, "Unsupported audio model")
-                return
-            if not any(item["model"] == model for item in AUDIO_SEARCH[role]["items"]):
-                self.send_error(400, "Search for this model before installing")
                 return
             request = urllib.request.Request("http://multimodal:8003/internal/audio-models/install",
                                              data=json.dumps({"role": role, "model": model}).encode(),
@@ -2317,7 +2319,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(409, str(exc))
                 return
             self.send_response(303)
-            self.send_header("Location", f"/models?media_job={job_id}")
+            role = fields.get("role", ["image"])[0]
+            tab = role if role in ("image", "video", "inpainting") else "image"
+            self.send_header("Location", f"/models?media_job={job_id}&tab={tab}#install-{urllib.parse.quote(candidate[0])}")
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()

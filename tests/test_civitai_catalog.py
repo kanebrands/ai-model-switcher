@@ -106,21 +106,29 @@ class CivitaiCatalogTests(unittest.TestCase):
         self.assertFalse(self.catalog.installed())
 
     def test_verified_inpainting_install_uses_checkpoint_folder(self):
-        item = candidate_from_model(model("inpainting"), "inpainting")
+        self._install_fixture("inpainting")
+        self.assertEqual(self.catalog.installed("inpainting")[0]["profile_ready"], 1)
+        self.assertTrue((self.catalog.model_dir / "checkpoints" / "example_inpainting.safetensors").is_file())
+
+    def test_video_install_uses_diffusion_folder(self):
+        self._install_fixture("video")
+        self.assertTrue((self.catalog.model_dir / "diffusion_models" / "exampleSDXL.safetensors").is_file())
+
+    def _install_fixture(self, role):
+        item = candidate_from_model(model(role), role)
         item["size_kb"] = len(b"checkpoint") / 1024
         with self.catalog.connect() as db:
             db.execute("INSERT INTO civitai_searches VALUES(?,?,?,?,?,?)",
-                       ("search", "inpainting", "inpainting", "2026-11-28", json.dumps([item]), None))
+                       ("search", role, role, "2026-11-28", json.dumps([item]), None))
             db.execute("INSERT INTO civitai_jobs VALUES(?,?,?,?,?,?,?,?)",
-                       ("job", item["id"], "inpainting", "queued", "queued", "2026-11-28", None, None))
+                       ("job", item["id"], role, "queued", "queued", "2026-11-28", None, None))
         opener = type("Opener", (), {"open": lambda self, request, timeout: io.BytesIO(b"checkpoint")})()
         version = {"files": [{"id": item["file_id"], "name": item["file"],
                               "hashes": {"SHA256": item["sha256"]}}]}
         with patch.object(self.catalog, "_request", return_value=version), \
              patch("civitai_catalog.urllib.request.build_opener", return_value=opener):
             self.catalog._install("job", item)
-        self.assertEqual(self.catalog.installed("inpainting")[0]["profile_ready"], 1)
-        self.assertTrue((self.catalog.model_dir / "checkpoints" / "example_inpainting.safetensors").is_file())
+        self.assertEqual(self.catalog.jobs()[0]["status"], "completed")
 
 
 if __name__ == "__main__":

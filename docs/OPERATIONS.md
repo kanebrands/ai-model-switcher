@@ -34,7 +34,9 @@ On **Find models → Language**, search by model name, publisher, or exact Huggi
 
 On **Image**, **Inpainting**, and **Video**, search Hugging Face by name or paste an exact repository URL. A name search shows up to four files per repository and an exact search shows up to twelve. Expand the excluded repositories to see why files were skipped. LoRA adapters require a compatible base model and a manual ComfyUI workflow. Each tab also has a separate Civitai search.
 
-**Transcription** and **Speech** search the supported Whisper and Piper catalogs. Try `Whisper small` or `Piper lessac`.
+**Transcription** and **Speech** search the supported Whisper and Piper catalogs. Try `Whisper small` or `Piper lessac`. You can also install directly from the supported audio list.
+
+Download rows update in place. If a transfer fails, check the row for the error before retrying. Hugging Face media downloads show progress per file and retry a failed size or checksum check once from the pinned revision. The switcher verifies the replacement before installation.
 
 To add a text model, open **Find models → Language → Search a specific Hugging Face model**. Enter a name such as `Qwen3`, an exact `owner/repository` ID, or its `https://huggingface.co/owner/repository` URL. Review the variant type, total download size, proposed runtime, and fit status; click **Install**. Search results are separate from the curated top ten and recent-release list. Single GGUF files and complete GGUF shard sets have LFS SHA256 verification per weight. Safetensors repositories include the standard configuration, tokenizer, index, and weight files pinned to one Hub commit; LFS files have SHA256 verification. Small Git metadata files are commit-pinned and size-checked. Gated repositories, separate vision projectors, and model-specific Python code are excluded. Multimodal models may still need extra assets and image input is not guaranteed.
 

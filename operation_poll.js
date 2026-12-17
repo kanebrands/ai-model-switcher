@@ -1,7 +1,33 @@
 /* Update operation progress without navigating or replacing forms in the page. */
 (() => {
   const monitor = document.querySelector('[data-operation-monitor]');
-  if (!monitor) return;
+  if (!monitor || monitor.dataset.polling) return;
+  monitor.dataset.polling = 'true';
+  function updateDownloads(downloads) {
+    const jobs = new Map(downloads.map(job => [job.id, job]));
+    for (const row of document.querySelectorAll('[data-job-row]')) {
+      const job = jobs.get(row.dataset.jobRow);
+      if (!job) continue;
+      row.cells[1].textContent = job.status;
+      row.cells[2].textContent = job.stage;
+      row.cells[3].textContent = job.error || '—';
+    }
+    for (const label of document.querySelectorAll('[data-download]')) {
+      const job = jobs.get(label.dataset.download);
+      if (!job) {
+        label.textContent = 'Status unavailable. Refresh to check the installation.';
+        continue;
+      }
+      const done = job.status === 'completed';
+      const retry = ['failed', 'interrupted', 'cancelled'].includes(job.status);
+      label.textContent = done ? 'Installed' : [job.status, job.error || job.stage].filter(Boolean).join(' · ');
+      const button = label.closest('tr').querySelector('form[action$="/install"] button[type="submit"]');
+      if (button) {
+        button.disabled = !retry;
+        button.textContent = done ? 'Installed' : retry ? 'Retry download' : job.status;
+      }
+    }
+  }
   const endpoint = monitor.dataset.operationMonitor;
   let timer;
   async function poll() {
@@ -13,6 +39,7 @@
       const response = await fetch(endpoint, {cache: 'no-store', credentials: 'same-origin'});
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const state = await response.json();
+      if (state.downloads) updateDownloads(state.downloads);
       monitor.replaceChildren(document.createTextNode(state.message || 'Checking operation status…'));
       if (state.active) {
         timer = setTimeout(poll, 5000);
