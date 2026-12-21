@@ -2,6 +2,8 @@
 import concurrent.futures
 import datetime as dt
 import hashlib
+from functools import lru_cache
+from pathlib import Path
 import json
 import os
 import re
@@ -111,6 +113,96 @@ def safe_destination(destination):
             (not parts[1].lower().endswith(".gguf") or parts[0] == "diffusion_models"))
 
 
+def declared_bases(info):
+    card = info.get("cardData") or {}
+    names = card.get("base_model", []) if isinstance(card, dict) else []
+    names = list(names) if isinstance(names, list) else [names]
+    names += [tag.split(":")[-1] for tag in info.get("tags") or [] if tag.startswith("base_model:")]
+    return list(dict.fromkeys(name for name in names if isinstance(name, str) and
+                re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*", name, re.ASCII)))[:4]
+
+
+def family(text):
+    text = text.lower()
+    for pattern, label in (
+        (r"wan[._ -]?2[._ -]?2", "Wan 2.2"),
+        (r"wan[._ -]?2[._ -]?1", "Wan 2.1"),
+        (r"sd[._ -]?xl|stable.diffusion.xl|xl[_.-]", "SDXL"),
+        (r"sd[._ -]?1[._ -]?5|stable.diffusion.v?1.5", "SD 1.5"),
+        (r"sd[._ -]?2[._ -]?1|stable.diffusion.2.1|512-inpainting-ema", "SD 2.1"),
+        (r"flux[._ -]?2", "FLUX 2"), (r"flux", "FLUX 1"),
+        (r"ltx.video", "LTX Video"), (r"z.image", "Z Image"),
+        (r"qwen.image", "Qwen Image")):
+        if re.search(pattern, text):
+            if label == "Wan 2.1":
+                size = re.search(r"(1[._]3|14)b", text)
+                if size:
+                    return label + " " + size[1].replace("_", ".") + "B"
+            return label
+    return ""
+
+
+def lora_info(repo, source, info):
+    bases = declared_bases(info)
+    return {"bases": bases, "family": family(" ".join(bases + [source, repo]))}
+
+
+@lru_cache(maxsize=128)
+def _signature(path, stamp, size):
+    # Read only the bounded safetensors header, never the tensor payload.
+    try:
+        with path.open("rb") as stream:
+            length = int.from_bytes(stream.read(8), "little")
+            if not 2 <= length <= min(size - 8, 16 * 1024**2):
+                return {}, ""
+            data = json.loads(stream.read(length))
+        meta = data.pop("__metadata__", {})
+        hint = family(" ".join(str(meta.get(k, "")) for k in
+                      ("ss_base_model_version", "modelspec.architecture", "ss_sd_model_name")))
+        shapes = {}
+        for key, value in data.items():
+            if not key.endswith(".weight"):
+                continue
+            key = key.removeprefix("model.").removeprefix("diffusion_model.")
+            shapes[key] = value.get("shape") or []
+        return shapes, hint
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}, ""
+
+
+def signature(path):
+    try:
+        stat = path.stat()
+        return _signature(path, stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return {}, ""
+
+
+def compare_adapter(adapter, base, adapter_family, base_family):
+    if adapter_family and base_family and adapter_family != base_family:
+        if not (adapter_family.startswith("Wan 2.1") and base_family.startswith("Wan 2.1")
+                and "Wan 2.1" in (adapter_family, base_family)):
+            return "Mismatch · different model families or sizes"
+    hits = 0
+    for key, dims in adapter.items():
+        match = re.fullmatch(r"(.+)\.lora_(A|B|up|down)\.weight", key)
+        if not match or not isinstance(dims, list) or len(dims) != 2:
+            continue
+        shape = base.get(match[1] + ".weight")
+        if isinstance(shape, list) and len(shape) == 2:
+            axis = 1 if match[2] in ("A", "down") else 0
+            if shape[axis] != dims[axis]:
+                return "Mismatch · tensor dimensions differ"
+            hits += 1
+    if any(k.startswith("audio_patch_proj.") for k in adapter) and base and "audio_patch_proj.weight" not in base:
+        return "Mismatch · base lacks audio layers"
+    if hits >= 4:
+        return "Likely compatible · matching tensor dimensions"
+    if adapter_family and base_family:
+        return "Likely compatible · same family"
+    return "Unknown · verify before enabling"
+
+
 class MediaManager:
     def __init__(self, db_path):
         self.db_path = db_path
@@ -132,6 +224,7 @@ class MediaManager:
                 (id TEXT PRIMARY KEY, role TEXT, query TEXT, created_at TEXT, items_json TEXT)""")
             if "notes" not in {r[1] for r in db.execute("PRAGMA table_info(media_searches)")}:
                 db.execute("ALTER TABLE media_searches ADD COLUMN notes TEXT DEFAULT '[]'")
+            db.execute("CREATE TABLE IF NOT EXISTS adapter_info (candidate_id TEXT PRIMARY KEY, metadata TEXT)")
             db.execute("""CREATE TABLE IF NOT EXISTS media_owned
                 (candidate_id TEXT PRIMARY KEY, role TEXT NOT NULL, name TEXT NOT NULL,
                  repo TEXT NOT NULL, destination TEXT NOT NULL, sha256 TEXT NOT NULL,
@@ -155,7 +248,47 @@ class MediaManager:
 
     def owned(self):
         with self.connect() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM media_owned ORDER BY installed_at DESC")]
+            meta = {key: json.loads(data) for key, data in db.execute("SELECT * FROM adapter_info")}
+            return [dict(row, adapter=meta.get(row["candidate_id"])) for row in
+                    db.execute("SELECT * FROM media_owned ORDER BY installed_at DESC")]
+
+    def adapters(self, owned):
+        root = Path(self.path)
+        folder = root / "loras"
+        if folder.is_symlink() or not any(folder.glob("*.safetensors")):
+            return []
+        catalog = {m["destination"]: m for m in owned}
+        bases = {}
+        for base_dir in ("checkpoints", "diffusion_models"):
+            for path in (root / base_dir).glob("*.safetensors"):
+                if path.is_file() and not path.is_symlink():
+                    shapes, hint = signature(path)
+                    repo = catalog.get(base_dir + "/" + path.name, {}).get("repo", "")
+                    bases[path.name] = (shapes, hint or family(path.name + " " + repo))
+        result = []
+        for path in sorted(folder.glob("*.safetensors")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            entry = catalog.get("loras/" + path.name, {})
+            meta = entry.get("adapter") or {}
+            shapes, hint = signature(path)
+            arch = hint or meta.get("family") or family(path.name)
+            matches = {name: compare_adapter(shapes, weights, arch, kind)
+                       for name, (weights, kind) in bases.items()}
+            result.append(dict(name=path.name, family=arch, bases=meta.get("bases", []), matches=matches,
+                               repo=entry.get("repo", ""), role=entry.get("role", "image")))
+        return result
+
+    def refresh_adapter(self, ident):
+        item = next((m for m in self.owned() if m["candidate_id"] == ident and
+                     m["destination"].startswith("loras/")), None)
+        if not item:
+            raise ValueError("Choose an installed adapter")
+        repo = item["repo"]
+        self.cache.pop(repo, None)
+        meta = lora_info(repo, item["destination"], self._repo(repo))
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO adapter_info VALUES(?,?)", (ident, json.dumps(meta)))
 
     def uninstall(self, candidate_id, active_names=()):
         with self.lock:
@@ -189,7 +322,7 @@ class MediaManager:
             rows = db.execute("SELECT items_json FROM media_searches ORDER BY rowid DESC LIMIT 20").fetchall()
         return next((item for row in rows for item in json.loads(row[0]) if item["id"] == ident), None)
 
-    def search(self, role, query):
+    def search(self, role, query, bases_only=False):
         if role not in ("image", "inpainting", "video") or not isinstance(query, str) or not 2 <= len(query.strip()) <= 200:
             raise ValueError("Enter a model name or a Hugging Face repository")
         query = query.strip().removeprefix("https://huggingface.co/").strip("/")
@@ -246,6 +379,12 @@ class MediaManager:
                         continue
                     candidate["files"] = (file(repo, source, "loras/" + source.split("/")[-1]),)
                     candidate["profile_role"] = "manual"
+                if candidate["files"][0][2].startswith("loras/"):
+                    if bases_only:
+                        rejected.append("This repository lists adapters, not a standalone base for this workflow.")
+                        continue
+                    candidate["adapter"] = lora_info(repo, source, info)
+                    candidate["profile_role"] = "adapter"
                 candidate["total_gb"] = round(sum(item["size"] for item in manifests) / 1e9, 1)
                 candidates.append(candidate)
                 if len(candidates) >= (12 if "/" in query else 4):
@@ -290,8 +429,12 @@ class MediaManager:
                 continue
             name = source.split("/")[-1]
             text = (repo + "/" + source).lower()
-            if (re.search(r"lycoris|controlnet|adapter|embedding|(?:text|audio|vision|image)[_-]?encoder|wav2vec|(?:^|[/_.-])(?:vae|clip|t5|umt5|ae|mmproj)(?:[/_.-]|$)", text)
-                    or re.search(r"-\d{5}-of-\d{5}|^(?:model|diffusion_pytorch_model|pytorch_model)[.]", name, re.I)
+            tagged_adapter = ("lora" in (info.get("tags") or []) or
+                              any(t.startswith("base_model:adapter:") for t in info.get("tags") or []) or
+                              re.search(r"(?:^|[/_.-])loras?(?:[/_.-]|$)", text))
+            if (re.search(r"lycoris|controlnet|embedding|(?:text|audio|vision|image)[_-]?encoder|wav2vec|(?:^|[/_.-])(?:vae|clip|t5|umt5|ae|mmproj)(?:[/_.-]|$)", text)
+                    or re.search(r"-\d{5}-of-\d{5}", name)
+                    or (not tagged_adapter and ("adapter" in text or re.match(r"(?:model|diffusion_pytorch_model|pytorch_model)[.]", name, re.I)))
                     or any(part in source.lower().split("/") for part in ("transformer", "unet", "safety_checker"))):
                 continue
             known = next((m for m in MEDIA_CATALOG if m["files"][0][:2] == (repo, source)), None)
@@ -299,14 +442,15 @@ class MediaManager:
                 if known["kind"].lower() == role:
                     yield known["files"], known.get("profile_role", role if role != "video" or known["id"] == "wan21-1b" else "manual")
                 continue
-            video = "video" in pipeline or re.search(r"wan[._ -]?2|ltx|hunyuanvideo|video|[it]2v|cogvideo|mochi", text)
+            video = "video" in pipeline or re.search(r"wan[._ -]?2|ltx|hunyuanvideo|video|[it]2v|cogvideo|mochi", text + " " + " ".join(declared_bases(info)).lower())
             inpaint = "inpaint" in text or "inpaint" in pipeline or "inpainting" in (info.get("tags") or [])
-            if (role == "video") != bool(video) or (not video and (role == "inpainting") != inpaint):
+            if (role == "video") != bool(video):
                 continue
-            if (name.lower().endswith(".safetensors") and
-                    ("lora" in (info.get("tags") or []) or re.search(r"(?:^|[/_.-])loras?(?:[/_.-]|$)", text))):
-                if pipeline or video or inpaint or re.search(r"image|sdxl|flux|stable.diffusion|krea|aio", text):
+            if name.lower().endswith(".safetensors") and tagged_adapter:
+                if role != "image" or not inpaint:
                     yield (file(repo, source, "loras/" + name),), "manual"
+                continue
+            if not video and (role == "inpainting") != inpaint:
                 continue
             if not video and not inpaint and not (pipeline or re.search(r"sdxl|xl|stable.diffusion|sd[._-]?[123]|flux|krea|image|aio|diffusion|checkpoint|pixart|chroma", text)):
                 continue
@@ -386,7 +530,7 @@ class MediaManager:
                 raise ValueError(f"Missing Hugging Face file: {repo}/{source}")
             size = blob.get("size") or (blob.get("lfs") or {}).get("size")
             digest = (blob.get("lfs") or {}).get("sha256")
-            if not isinstance(size, int) or not 100_000_000 < size < 35_000_000_000 or not re.fullmatch(r"[0-9a-f]{64}", digest or ""):
+            if not isinstance(size, int) or not (0 if destination.startswith("loras/") else 100_000_000) < size < 35_000_000_000 or not re.fullmatch(r"[0-9a-f]{64}", digest or ""):
                 raise ValueError(f"Missing verified metadata: {repo}/{source}")
             files.append({"repo": repo, "source": source, "destination": destination,
                           "revision": info["sha"], "size": size, "sha256": digest})
@@ -573,6 +717,9 @@ class MediaManager:
                             candidate_id = db.execute("SELECT candidate_id FROM media_jobs WHERE id=?", (job_id,)).fetchone()[0]
                             owned_id = candidate_id
                             candidate = MEDIA_BY_ID.get(candidate_id) or self.searched_candidate(candidate_id)
+                            if (candidate or {}).get("adapter"):
+                                db.execute("INSERT OR REPLACE INTO adapter_info VALUES(?,?)",
+                                           (candidate_id, json.dumps(candidate["adapter"])))
                             db.execute("INSERT OR REPLACE INTO media_owned VALUES(?,?,?,?,?,?,?,?)",
                                        (candidate_id, (candidate or {}).get("role", (candidate or {}).get("kind", "")).lower(),
                                         (candidate or {}).get("name", os.path.basename(item["destination"])),

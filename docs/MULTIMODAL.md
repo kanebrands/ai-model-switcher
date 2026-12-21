@@ -55,3 +55,13 @@ curl -sS -H "Authorization: Bearer $AI_KEY" \
 ```
 
 Jobs and artifacts persist under `~/ai_setup/gpu_control/results/multimodal` (or the installation directory configured with `AI_SETUP_DIR`). The worker requeues unfinished jobs when it starts; an interrupted job may run again. A PDF is limited to 20 pages. ComfyUI image jobs are serialized; CPU jobs run separately. Jobs currently have no automatic artifact retention policy, so include this directory in backups and remove old artifacts during maintenance.
+
+## LoRA adapters
+
+1. In **Find models**, search Hugging Face under **Image**, **Inpainting**, or **Video**. Install a LoRA or place a single-file `.safetensors` adapter in ComfyUI’s `models/loras` folder.
+2. **Find base files** checks the publisher’s repository for downloadable weights. Select a variant and install it. **Download and install base** installs a suggested bundle when one fits the hardware. Use **Refresh base metadata** for older installations.
+3. In **Task profiles**, choose a checkpoint or video model and expand **LoRA adapters** below it. Enable up to eight per workflow. Start at 1 and reduce strength if artifacts appear. Unchecking an adapter keeps its strength. **Save choices** stores the recipe. **Load profile** applies it to new jobs.
+
+Generated images and full-frame edits share the image stack. Masked edits use the inpainting stack. Wan 2.1 text-to-video uses model-only LoRAs. The worker chains enabled adapters in the displayed order, including for private jobs. Video text encoder weights remain unchanged.
+
+Compatibility is estimated from publisher metadata, filenames and available tensor dimensions. A known mismatch blocks activation. Unknown combinations may fail or have no effect. A publisher reference can itself be an adapter or a gated repository. Only bases listed in the profile menus work in automated workflows. Other architectures require a compatible manual ComfyUI workflow.

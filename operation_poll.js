@@ -21,7 +21,7 @@
       const done = job.status === 'completed';
       const retry = ['failed', 'interrupted', 'cancelled'].includes(job.status);
       label.textContent = done ? 'Installed' : [job.status, job.error || job.stage].filter(Boolean).join(' · ');
-      const button = label.closest('tr').querySelector('form[action$="/install"] button[type="submit"]');
+      const button = (label.closest('form') || label.closest('tr')).querySelector('form[action$="/install"] button[type="submit"]');
       if (button) {
         button.disabled = !retry;
         button.textContent = done ? 'Installed' : retry ? 'Retry download' : job.status;
@@ -361,3 +361,25 @@
     setTimeout(update, 1500);
   }
 })();
+
+document.querySelectorAll('.adapter-list').forEach(list => {
+  const base = list.closest('form').elements.namedItem(list.dataset.base);
+  function refresh() {
+    let count = 0;
+    for (const row of list.querySelectorAll('[data-matches]')) {
+      const match = JSON.parse(row.dataset.matches)[base?.value] || 'Choose a base model';
+      const toggle = row.querySelector('input[type=checkbox]');
+      const incompatible = !base || match.startsWith('Mismatch');
+      toggle.disabled = incompatible && !toggle.checked;
+      toggle.setCustomValidity(incompatible && toggle.checked ? 'Disable this adapter or change the base model.' : '');
+      if (toggle.checked) count++;
+      if (toggle.checked && incompatible) list.open = true;
+      row.toggleAttribute('data-warning', !match.startsWith('Likely'));
+      row.querySelector('small').textContent = match;
+    }
+    list.querySelector('summary').textContent = 'LoRA adapters · ' + count + ' enabled';
+  }
+  base?.addEventListener('change', refresh);
+  list.addEventListener('change', refresh);
+  refresh();
+});

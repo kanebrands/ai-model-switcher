@@ -23,6 +23,11 @@ STYLE = """*{box-sizing:border-box}html{color-scheme:dark}body{font:16px/1.55 sy
 STYLE += """.section-links{display:flex;gap:.5rem;flex-wrap:wrap;margin:1rem 0 1.5rem}.section-links a{display:inline-block;padding:.48rem .75rem;border:1px solid #435a5a;border-radius:99px;background:#17272a;color:#e9c18b;text-decoration:none;font-size:.88rem;font-weight:650}.section-links a:hover{background:#274044}.overview-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}.overview-grid .card{margin:0}.overview-grid h2{margin:.2rem 0 .7rem}@media(max-width:900px){.overview-grid{grid-template-columns:1fr}}"""
 
 STYLE += """
+.adapter-list{margin-top:.7rem}.adapter-list summary{cursor:pointer;color:#e9b977}
+.adapter-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:.35rem 1rem;border-top:1px solid #345153;padding:.75rem 0;overflow-wrap:anywhere}
+.adapter-row small{grid-column:1/-1;color:#b7cacc}.adapter-row[data-warning] small{color:#ffc181}
+.adapter-row input[type=number]{width:6rem}.adapter-row input[type=checkbox]{accent-color:#e9b977}
+@media(max-width:700px){.adapter-row{grid-template-columns:1fr}}
 .profile-model-table{table-layout:fixed;margin:1.25rem 0}
 .profile-model-table th:first-child{width:17rem}
 .profile-model-table tbody th{background:#17272b;font-size:1rem;letter-spacing:0;color:#ecf4f1}
@@ -66,7 +71,7 @@ def shell(title, body, refresh=False, wide=False, monitor_url=None):
         monitor_url = ("/operations/status?scope=models" if title in ("Hugging Face model recommendations", "Hardware and model choices") else
                        "/operations/status?scope=sharing" if title == "Client sharing and rate limits" else None)
     monitor = (f'<p class="message" role="status" data-operation-monitor="{esc(monitor_url)}">Checking operation status…</p>'
-               '<script src="/assets/operation_poll.js?v=model-tabs-3" defer></script>') if monitor_url else ""
+               '<script src="/assets/operation_poll.js?v=model-tabs-4" defer></script>') if monitor_url else ""
     body_class = ' class="wide"' if wide else ""
     description = ("Compare saved speed and quality results for this machine." if title == "Model benchmarks" else
                    "Find models sized for the hardware in this system." if title == "Hugging Face model recommendations" else

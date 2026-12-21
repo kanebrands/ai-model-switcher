@@ -55,5 +55,17 @@ def select_task_models(data_root, media_root):
     tts_choices = (active.get("tts_model"), audio.get("tts_model"), "espeak-ng")
     tts_model = next((name for name in tts_choices if name in
                       ("espeak-ng", "en_US-lessac-medium", "en_US-joe-medium")), "espeak-ng")
-    return {"image_checkpoint": base, "image_edit_checkpoint": inpaint,
+    stacks = {}
+    for role, selected, key, fallback in (("image", base, "image_checkpoint", creative),
+                                          ("inpainting", inpaint, "image_edit_checkpoint", creative),
+                                          ("video", video_model, "video_model", video)):
+        if not selected:
+            continue
+        source = active if active.get(key) == selected else fallback
+        if source.get(key) != selected:
+            continue
+        enabled = [entry for entry in source.get("loras", {}).get(role, []) if entry.get("enabled")]
+        if enabled:
+            stacks[role] = {"base": selected, "items": enabled}
+    return {"loras": stacks, "image_checkpoint": base, "image_edit_checkpoint": inpaint,
             "video_model": video_model, "asr_model": asr_model, "tts_model": tts_model}

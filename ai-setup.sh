@@ -1125,13 +1125,8 @@ def profile_model_info(modes=()):
     return {"text": text, "image": image, "image_edit": edit, "video": video, "asr": asr, "tts": tts}
 
 
-def profile_recommendations():
-    hardware = MODEL_MANAGER.hardware()
-    available = {mode for mode, (_, container) in MODELS.items()
-                 if mode not in ("media", "hf-qwen3-06b-planner") and
-                 workload_state(container) != "not created"}
+def profile_media(hardware, owned_media):
     checkpoints = sorted(path.name for path in (Path("/app/media_models") / "checkpoints").glob("*.safetensors"))
-    owned_media = MEDIA_MANAGER.owned()
     supported_image_files = {Path(item["destination"]).name for item in owned_media
                              if item["role"] == "image" and item["destination"].startswith("checkpoints/")}
     supported_image_files.update(Path(item["destination"]).name for item in CIVITAI.installed("image")
@@ -1156,6 +1151,26 @@ def profile_recommendations():
     video_bundles = (sorted(path.name for path in (media_models / "diffusion_models").glob(
         "wan2.1_t2v_*.safetensors")) if media_ready and all(
             (media_models / name).is_file() for name in video_companions) else [])
+    return media_ready, checkpoints, video_bundles, image_checkpoints, edit_checkpoints
+
+
+def adapter_inventory(owned_media, video_bundles, image_checkpoints, edit_checkpoints):
+    adapters = MEDIA_MANAGER.adapters(owned_media)
+    roles = {name: label for label, names in (("Image", image_checkpoints), ("Inpainting", edit_checkpoints),
+                                               ("Video", video_bundles)) for name in names}
+    for item in adapters:
+        item["workflows"] = {name: roles.get(name, "Manual ComfyUI workflow")
+                             for name, match in item["matches"].items() if match.startswith("Likely")}
+    return adapters
+
+
+def profile_recommendations():
+    hardware = MODEL_MANAGER.hardware()
+    available = {mode for mode, (_, container) in MODELS.items()
+                 if mode not in ("media", "hf-qwen3-06b-planner") and
+                 workload_state(container) != "not created"}
+    owned_media = MEDIA_MANAGER.owned()
+    media_ready, checkpoints, video_bundles, image_checkpoints, edit_checkpoints = profile_media(hardware, owned_media)
     rows = multimodal_profiles.recommend(hardware, available, media_ready,
                                          os.environ.get("AI_MULTIMODAL_ENABLED") == "1", checkpoints,
                                          active_mode(), video_bundles, image_checkpoints, edit_checkpoints)
@@ -1165,6 +1180,9 @@ def profile_recommendations():
             row["text_mode"] = max(row["text_modes"], key=lambda mode:
                 multimodal_profiles.text_fit(info["text"].get(mode, {}), row["id"]))
     rows = multimodal_profiles.profile_rows(rows, multimodal_profiles.load_library(PROFILE_LIBRARY_PATH))
+    adapters = adapter_inventory(owned_media, video_bundles, image_checkpoints, edit_checkpoints)
+    for row in rows:
+        row["adapters"] = adapters
     return hardware, rows
 
 
@@ -2247,6 +2265,7 @@ class Handler(BaseHTTPRequestHandler):
                 media_suggestions = MEDIA_MANAGER.recommendations(hardware, prefer_ablit)
                 installed = MODEL_MANAGER.installed()
                 active_models = {item["candidate_id"] for item in installed if running(item["container"])}
+                owned_media = MEDIA_MANAGER.owned()
                 self._send_html(model_views.index(hardware, suggestions, installed, MODEL_MANAGER.jobs(), CSRF,
                                                   prefer_ablit, media_suggestions, MEDIA_MANAGER.jobs(), COMFY_URL,
                                                   DISCOVERY.latest(hardware), ENGINE_UPDATES.status(), DISCOVERY.latest_search(hardware),
@@ -2260,7 +2279,8 @@ class Handler(BaseHTTPRequestHandler):
                                                   civitai_installed=CIVITAI.installed(),
                                                   civitai_jobs=CIVITAI.jobs(), civitai_token_set=CIVITAI.token_set(),
                                                   media_search={role: MEDIA_MANAGER.latest_search(role) for role in ("image", "inpainting", "video")},
-                                                  media_owned=MEDIA_MANAGER.owned(),
+                                                  media_owned=owned_media,
+                                                  adapters=adapter_inventory(owned_media, *profile_media(hardware, owned_media)[2:]),
                                                   audio_search=AUDIO_SEARCH, audio_jobs=audio_install_jobs(),
                                                   basalt=BASALT.status(), strata=STRATA_UPDATES.status(), vllm=VLLM_UPDATES.status(), engine_images=engine_images,
                                                   search_page=search_page))
@@ -2671,7 +2691,8 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.send_error(400)
             return
-        if not 1 <= length <= 1024 or self.headers.get("Content-Type", "").split(";", 1)[0] != "application/x-www-form-urlencoded":
+        limit = 262144 if self.path == "/profiles/apply" else 1024
+        if not 1 <= length <= limit or self.headers.get("Content-Type", "").split(";", 1)[0] != "application/x-www-form-urlencoded":
             self.send_error(400)
             return
         fields = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"), strict_parsing=True)
@@ -2804,6 +2825,7 @@ class Handler(BaseHTTPRequestHandler):
                     if len(video_model) != 1 or video_model[0] not in selected["video_models"]:
                         raise ValueError("Select an installed video model")
                     selected["video_model"] = video_model[0]
+                multimodal_profiles.set_adapters(selected, fields)
                 if action == "copy":
                     name = fields.get("copy_name", [""])
                     if len(name) != 1 or not 2 <= len(name[0].strip()) <= 60:
@@ -3231,7 +3253,10 @@ class Handler(BaseHTTPRequestHandler):
             role = fields.get("role", [""])[0]
             query = fields.get("query", [""])[0]
             try:
-                MEDIA_MANAGER.search(role, query)
+                if fields.get("refresh_adapter"):
+                    MEDIA_MANAGER.refresh_adapter(fields["refresh_adapter"][0])
+                else:
+                    MEDIA_MANAGER.search(role, query, bases_only=fields.get("bases_only") == ["1"])
             except ValueError as exc:
                 self.send_error(400, str(exc))
                 return
@@ -3252,7 +3277,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 MEDIA_MANAGER.uninstall(fields.get("candidate", [""])[0],
                                         (active.get("image_checkpoint"), active.get("image_edit_checkpoint"),
-                                         active.get("video_model")))
+                                         active.get("video_model"),
+                                         *(entry["name"] for stack in active.get("loras", {}).values()
+                                           for entry in stack if entry.get("enabled"))))
             except ValueError as exc:
                 self.send_error(409, str(exc))
                 return
@@ -3861,6 +3888,11 @@ STYLE = """*{box-sizing:border-box}html{color-scheme:dark}body{font:16px/1.55 sy
 STYLE += """.section-links{display:flex;gap:.5rem;flex-wrap:wrap;margin:1rem 0 1.5rem}.section-links a{display:inline-block;padding:.48rem .75rem;border:1px solid #435a5a;border-radius:99px;background:#17272a;color:#e9c18b;text-decoration:none;font-size:.88rem;font-weight:650}.section-links a:hover{background:#274044}.overview-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}.overview-grid .card{margin:0}.overview-grid h2{margin:.2rem 0 .7rem}@media(max-width:900px){.overview-grid{grid-template-columns:1fr}}"""
 
 STYLE += """
+.adapter-list{margin-top:.7rem}.adapter-list summary{cursor:pointer;color:#e9b977}
+.adapter-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:.35rem 1rem;border-top:1px solid #345153;padding:.75rem 0;overflow-wrap:anywhere}
+.adapter-row small{grid-column:1/-1;color:#b7cacc}.adapter-row[data-warning] small{color:#ffc181}
+.adapter-row input[type=number]{width:6rem}.adapter-row input[type=checkbox]{accent-color:#e9b977}
+@media(max-width:700px){.adapter-row{grid-template-columns:1fr}}
 .profile-model-table{table-layout:fixed;margin:1.25rem 0}
 .profile-model-table th:first-child{width:17rem}
 .profile-model-table tbody th{background:#17272b;font-size:1rem;letter-spacing:0;color:#ecf4f1}
@@ -3904,7 +3936,7 @@ def shell(title, body, refresh=False, wide=False, monitor_url=None):
         monitor_url = ("/operations/status?scope=models" if title in ("Hugging Face model recommendations", "Hardware and model choices") else
                        "/operations/status?scope=sharing" if title == "Client sharing and rate limits" else None)
     monitor = (f'<p class="message" role="status" data-operation-monitor="{esc(monitor_url)}">Checking operation status…</p>'
-               '<script src="/assets/operation_poll.js?v=model-tabs-3" defer></script>') if monitor_url else ""
+               '<script src="/assets/operation_poll.js?v=model-tabs-4" defer></script>') if monitor_url else ""
     body_class = ' class="wide"' if wide else ""
     description = ("Compare saved speed and quality results for this machine." if title == "Model benchmarks" else
                    "Find models sized for the hardware in this system." if title == "Hugging Face model recommendations" else
@@ -4209,7 +4241,7 @@ cat > "$INSTALL_DIR/gpu_control/operation_poll.js" <<'OPERATION_POLL'
       const done = job.status === 'completed';
       const retry = ['failed', 'interrupted', 'cancelled'].includes(job.status);
       label.textContent = done ? 'Installed' : [job.status, job.error || job.stage].filter(Boolean).join(' · ');
-      const button = label.closest('tr').querySelector('form[action$="/install"] button[type="submit"]');
+      const button = (label.closest('form') || label.closest('tr')).querySelector('form[action$="/install"] button[type="submit"]');
       if (button) {
         button.disabled = !retry;
         button.textContent = done ? 'Installed' : retry ? 'Retry download' : job.status;
@@ -4549,6 +4581,28 @@ cat > "$INSTALL_DIR/gpu_control/operation_poll.js" <<'OPERATION_POLL'
     setTimeout(update, 1500);
   }
 })();
+
+document.querySelectorAll('.adapter-list').forEach(list => {
+  const base = list.closest('form').elements.namedItem(list.dataset.base);
+  function refresh() {
+    let count = 0;
+    for (const row of list.querySelectorAll('[data-matches]')) {
+      const match = JSON.parse(row.dataset.matches)[base?.value] || 'Choose a base model';
+      const toggle = row.querySelector('input[type=checkbox]');
+      const incompatible = !base || match.startsWith('Mismatch');
+      toggle.disabled = incompatible && !toggle.checked;
+      toggle.setCustomValidity(incompatible && toggle.checked ? 'Disable this adapter or change the base model.' : '');
+      if (toggle.checked) count++;
+      if (toggle.checked && incompatible) list.open = true;
+      row.toggleAttribute('data-warning', !match.startsWith('Likely'));
+      row.querySelector('small').textContent = match;
+    }
+    list.querySelector('summary').textContent = 'LoRA adapters · ' + count + ' enabled';
+  }
+  base?.addEventListener('change', refresh);
+  list.addEventListener('change', refresh);
+  refresh();
+});
 OPERATION_POLL
 
 cat > "$INSTALL_DIR/gpu_control/harness_views.py" <<'HARNESS_VIEWS'
@@ -6226,6 +6280,7 @@ import json
 from urllib.parse import quote
 
 from benchmark_views import shell
+from media_catalog import family
 from hybrid_memory import memory_plan
 from model_catalog import BY_ID, ModelManager, model_display_name, preferred_alias
 from engine_runtime import BASALT_IMAGE, basalt_blocker, strata_family, strata_image
@@ -6255,7 +6310,7 @@ html[data-recent-tab=transcription] .recent-install-table tr[data-type=transcrip
 html[data-recent-tab=speech] .recent-install-table tr[data-type=speech]{display:table-row}
 @media(max-width:740px){.model-tab-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.model-tab-list button{width:100%}}
 </style>'''
-TAB_SCRIPT = '<script src="/assets/operation_poll.js?v=model-tabs-3" defer></script>'
+TAB_SCRIPT = '<script src="/assets/operation_poll.js?v=model-tabs-4" defer></script>'
 
 
 def esc(value):
@@ -6514,11 +6569,52 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
             f'{"".join(installed_rows) if installed_rows else "<tr><td colspan=4>None yet.</td></tr>"}</table></div></section>')
 
 
+def base_options(meta, tab, csrf, suggestions, media_jobs, installed_id=None):
+    arch = meta.get("family", "")
+    result = [f'<strong>LoRA · {esc(arch or "Family unverified")}</strong>']
+    matches = meta.get("matches", {})
+    for name, reason in matches.items():
+        if reason.startswith("Likely"):
+            workflow = meta.get("workflows", {}).get(name, "Check Task profiles")
+            result.append(f'<small class="model-meta">Installed · {esc(name)} · {esc(reason)} · <strong>{esc(workflow)}</strong></small>')
+    if matches and not any(v.startswith("Likely") for v in matches.values()):
+        result.append('<small class="model-meta">No likely installed match detected.</small>')
+    result.append('<small class="note model-meta">Estimates only. Files outside the profile menus require manual ComfyUI workflows.</small>')
+    def search_fields(role):
+        return ('<form action="/models/media/search" method="post">'
+                f'<input type="hidden" name="token" value="{esc(csrf)}">'
+                f'<input type="hidden" name="role" value="{role}">')
+    for repo in meta.get("bases", []):
+        result.append(search_fields(tab) + '<input type="hidden" name="bases_only" value="1">'
+                      f'<input type="hidden" name="query" value="{esc(repo)}">'
+                      f'<small class="model-meta">Publisher reference · {esc(repo)} · {hugging_face_source(repo)}</small>'
+                      '<button type="submit">Find base files</button></form>')
+    for model in suggestions:
+        if not arch or model["kind"].lower() != tab or model.get("conflict"):
+            continue
+        base_family = family(model["files"][0][2] + " " + model["files"][0][0])
+        if (arch != base_family and not (arch == "Wan 2.1" and base_family.startswith("Wan 2.1 "))) or model.get("installed"):
+            continue
+        ident = model["id"]
+        busy = any(j["candidate_id"] == ident and j["status"] in ACTIVE_INSTALL for j in media_jobs)
+        result.append(f'<form action="/models/media/install" method="post">'
+                      f'<input type="hidden" name="token" value="{esc(csrf)}">'
+                      f'<input type="hidden" name="role" value="{tab}">'
+                      f'<input type="hidden" name="candidate" value="{esc(ident)}">'
+                      f'<small class="model-meta">Family match · {esc(model["name"])} · {esc(model["download_gb"])} GB</small>'
+                      f'<span>{download_status(media_jobs, ident, "")}</span>'
+                      f'<button type="submit"{" disabled" if busy else ""}>Download and install base</button></form>')
+    if installed_id:
+        result.append(search_fields(tab) + f'<button name="refresh_adapter" value="{esc(installed_id)}">'
+                      'Refresh base metadata</button></form>')
+    return "".join(result)
+
+
 def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
           media_suggestions=(), media_jobs=(), comfy_url="", discovery=None, engine=None, search=None,
           hybrid_enabled=True, active_models=(), message="", media_query="", civitai=None,
           civitai_installed=(), civitai_jobs=(), civitai_token_set=False, media_search=None,
-          audio_search=None, audio_jobs=(), media_owned=(), strata=None, vllm=None, engine_images=(), search_page=1, basalt=None):
+          audio_search=None, audio_jobs=(), media_owned=(), strata=None, vllm=None, engine_images=(), search_page=1, basalt=None, adapters=()):
     selected_on = " selected" if prefer_ablit else ""
     selected_off = "" if prefer_ablit else " selected"
     hardware_line = (f'<h2>Detected hardware</h2><p>GPU: <strong>{esc(hardware["gpu"] or "unavailable")}</strong> · '
@@ -6792,6 +6888,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
     civitai = civitai or {}
     civitai_installed_ids = {item['id'] for item in civitai_installed}
     civitai_running = {item['candidate_id']: item['status'] for item in civitai_jobs if item['status'] in ('queued', 'running')}
+    adapter_map = {a["name"]: a for a in adapters}
     for kind in ('Image', 'Inpainting', 'Video'):
         tab = kind.lower()
         role_items = [item for item in media_suggestions if item['kind'] == kind]
@@ -6812,7 +6909,8 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
             state = 'Installed' if installed_here else media_installing.get(item['id'], 'Available')
             usage = "Candidate for Task profiles. Load test required."
             if item["files"][0][2].startswith("loras/"):
-                usage = "LoRA adapter · requires a compatible base model in ComfyUI"
+                local = adapter_map.get(Path(item["files"][0][2]).name) if installed_here else None
+                usage = base_options(local or item.get("adapter") or {}, tab, csrf, role_items, media_jobs)
             elif item.get("profile_role") == "manual":
                 usage = "Manual ComfyUI workflow"
             hf_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}<small class="note model-meta">{esc(item["files"][0][1])}</small><small class="note model-meta">Compatible engine: ComfyUI</small></td>'
@@ -6825,7 +6923,10 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
         installed_media = ''.join(
             f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}'
             f'<br><small>{esc(item["destination"])}</small><small class="note model-meta">Compatible engine: ComfyUI</small></td><td>Installed {esc(item["installed_at"])}; '
-            'use a compatible Task profile or manual ComfyUI workflow</td>'
+            + (base_options(adapter_map.get(Path(item["destination"]).name) or item.get("adapter") or {},
+                            tab, csrf, role_items, media_jobs, item["candidate_id"])
+               if item["destination"].startswith("loras/") else "Use a compatible Task profile or manual ComfyUI workflow") +
+            '</td>'
             f'<td><a href="/profiles">Task profiles</a> · {comfy_link} '
             f'<details class="model-action-panel danger"><summary>Uninstall</summary>'
             f'<form method="post" action="/models/media/uninstall"><input type="hidden" name="token" value="{esc(csrf)}">'
@@ -6890,6 +6991,13 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                              (''.join(civitai_results) if civitai_results else f'<tr><td colspan="7">{civitai_empty}</td></tr>') + '</tbody></table></div>'
                              '<h3>Installed from Civitai</h3><div class="scroll"><table><thead><tr><th>Model</th><th>File</th><th>Installed UTC</th><th>Action</th></tr></thead><tbody>' +
                              (''.join(civitai_installed_rows) if civitai_installed_rows else '<tr><td colspan="4">None yet.</td></tr>') + '</tbody></table></div>')
+        adapter_rows = "".join(
+            f'<tr><td>{esc(a["name"])}</td><td>{base_options(a, tab, csrf, role_items, media_jobs)}</td>'
+            '<td><a href="/profiles">Configure in Task profiles</a></td></tr>'
+            for a in adapters if not any(item["destination"] == "loras/" + a["name"] for item in owned_in_role))
+        adapter_table = ('<details><summary>Other installed LoRAs and base models</summary><div class="scroll">'
+                         '<table><thead><tr><th>Adapter</th><th>Compatibility</th><th>Action</th></tr></thead>'
+                         f'<tbody>{adapter_rows}</tbody></table></div></details>') if adapter_rows else ""
         media_panels[tab] = (f'<h2>{kind} models</h2><p class="note">Search by repository, publisher or model name. Showing up to four options per repository. Paste owner/repository for up to twelve. Files are checked for size and checksum metadata. '
                              'Install verifies file sizes and SHA256. Some model families require a manual ComfyUI workflow; '
                              'their row says so, and they are not automatically selectable in Task profiles. ' +
@@ -6900,13 +7008,15 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                              f'<input type="hidden" name="role" value="{tab}"><label for="search-{tab}">Search Hugging Face</label> '
                              f'<input id="search-{tab}" name="query" type="text" required minlength="2" maxlength="200" value="{esc(hf_search.get("query", ""))}" placeholder="Model or owner/repository"> '
                              '<button type="submit">Search Hugging Face</button></form>'
+                             '<p class="note">Search for LoRA by name. Find base files checks the publisher reference for downloadable weights. '
+                             'References may point to other adapters or gated repositories. Configure installed LoRAs under Task profiles.</p>'
                              f'{hf_feedback}'
                              '<div class="scroll"><table><thead><tr><th>Model</th><th>Bundle size</th><th>Profile support</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
                              (''.join(hf_results) if hf_results or hf_feedback else '<tr><td colspan="5">Search for verified Hugging Face model bundles.</td></tr>') + '</tbody></table></div>'
                              '<div class="scroll"><table class="results-table"><thead><tr><th>#</th><th>Type</th><th>Model</th><th>Suitable for</th><th>Abliterated</th><th>VRAM</th><th>Files</th><th>Text → image</th><th>Image edit</th><th>30s 720p video</th><th>30s 1080p video</th><th>Status</th><th>Workflow</th><th>Action</th></tr></thead><tbody>' +
                              (''.join(media_rows.get(kind, [])) if media_rows.get(kind) else '<tr><td colspan="14">No verified bundle fits this hardware.</td></tr>') + '</tbody></table></div>'
                              '<h3>Installed from the switcher</h3><div class="scroll"><table><thead><tr><th>Model</th><th>How to use</th><th>Action</th></tr></thead><tbody>' +
-                             (installed_media if installed_media else '<tr><td colspan="3">None yet.</td></tr>') + '</tbody></table></div>' + civitai_block)
+                             (installed_media if installed_media else '<tr><td colspan="3">None yet.</td></tr>') + '</tbody></table></div>' + adapter_table + civitai_block)
     audio_search = audio_search or {}
     def audio_panel(role, label, supported):
         found = audio_search.get(role) or {'query': '', 'items': []}
@@ -10208,6 +10318,8 @@ cat > "$INSTALL_DIR/gpu_control/media_catalog.py" <<'MEDIA_CATALOG'
 import concurrent.futures
 import datetime as dt
 import hashlib
+from functools import lru_cache
+from pathlib import Path
 import json
 import os
 import re
@@ -10317,6 +10429,96 @@ def safe_destination(destination):
             (not parts[1].lower().endswith(".gguf") or parts[0] == "diffusion_models"))
 
 
+def declared_bases(info):
+    card = info.get("cardData") or {}
+    names = card.get("base_model", []) if isinstance(card, dict) else []
+    names = list(names) if isinstance(names, list) else [names]
+    names += [tag.split(":")[-1] for tag in info.get("tags") or [] if tag.startswith("base_model:")]
+    return list(dict.fromkeys(name for name in names if isinstance(name, str) and
+                re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*", name, re.ASCII)))[:4]
+
+
+def family(text):
+    text = text.lower()
+    for pattern, label in (
+        (r"wan[._ -]?2[._ -]?2", "Wan 2.2"),
+        (r"wan[._ -]?2[._ -]?1", "Wan 2.1"),
+        (r"sd[._ -]?xl|stable.diffusion.xl|xl[_.-]", "SDXL"),
+        (r"sd[._ -]?1[._ -]?5|stable.diffusion.v?1.5", "SD 1.5"),
+        (r"sd[._ -]?2[._ -]?1|stable.diffusion.2.1|512-inpainting-ema", "SD 2.1"),
+        (r"flux[._ -]?2", "FLUX 2"), (r"flux", "FLUX 1"),
+        (r"ltx.video", "LTX Video"), (r"z.image", "Z Image"),
+        (r"qwen.image", "Qwen Image")):
+        if re.search(pattern, text):
+            if label == "Wan 2.1":
+                size = re.search(r"(1[._]3|14)b", text)
+                if size:
+                    return label + " " + size[1].replace("_", ".") + "B"
+            return label
+    return ""
+
+
+def lora_info(repo, source, info):
+    bases = declared_bases(info)
+    return {"bases": bases, "family": family(" ".join(bases + [source, repo]))}
+
+
+@lru_cache(maxsize=128)
+def _signature(path, stamp, size):
+    # Read only the bounded safetensors header, never the tensor payload.
+    try:
+        with path.open("rb") as stream:
+            length = int.from_bytes(stream.read(8), "little")
+            if not 2 <= length <= min(size - 8, 16 * 1024**2):
+                return {}, ""
+            data = json.loads(stream.read(length))
+        meta = data.pop("__metadata__", {})
+        hint = family(" ".join(str(meta.get(k, "")) for k in
+                      ("ss_base_model_version", "modelspec.architecture", "ss_sd_model_name")))
+        shapes = {}
+        for key, value in data.items():
+            if not key.endswith(".weight"):
+                continue
+            key = key.removeprefix("model.").removeprefix("diffusion_model.")
+            shapes[key] = value.get("shape") or []
+        return shapes, hint
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}, ""
+
+
+def signature(path):
+    try:
+        stat = path.stat()
+        return _signature(path, stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return {}, ""
+
+
+def compare_adapter(adapter, base, adapter_family, base_family):
+    if adapter_family and base_family and adapter_family != base_family:
+        if not (adapter_family.startswith("Wan 2.1") and base_family.startswith("Wan 2.1")
+                and "Wan 2.1" in (adapter_family, base_family)):
+            return "Mismatch · different model families or sizes"
+    hits = 0
+    for key, dims in adapter.items():
+        match = re.fullmatch(r"(.+)\.lora_(A|B|up|down)\.weight", key)
+        if not match or not isinstance(dims, list) or len(dims) != 2:
+            continue
+        shape = base.get(match[1] + ".weight")
+        if isinstance(shape, list) and len(shape) == 2:
+            axis = 1 if match[2] in ("A", "down") else 0
+            if shape[axis] != dims[axis]:
+                return "Mismatch · tensor dimensions differ"
+            hits += 1
+    if any(k.startswith("audio_patch_proj.") for k in adapter) and base and "audio_patch_proj.weight" not in base:
+        return "Mismatch · base lacks audio layers"
+    if hits >= 4:
+        return "Likely compatible · matching tensor dimensions"
+    if adapter_family and base_family:
+        return "Likely compatible · same family"
+    return "Unknown · verify before enabling"
+
+
 class MediaManager:
     def __init__(self, db_path):
         self.db_path = db_path
@@ -10338,6 +10540,7 @@ class MediaManager:
                 (id TEXT PRIMARY KEY, role TEXT, query TEXT, created_at TEXT, items_json TEXT)""")
             if "notes" not in {r[1] for r in db.execute("PRAGMA table_info(media_searches)")}:
                 db.execute("ALTER TABLE media_searches ADD COLUMN notes TEXT DEFAULT '[]'")
+            db.execute("CREATE TABLE IF NOT EXISTS adapter_info (candidate_id TEXT PRIMARY KEY, metadata TEXT)")
             db.execute("""CREATE TABLE IF NOT EXISTS media_owned
                 (candidate_id TEXT PRIMARY KEY, role TEXT NOT NULL, name TEXT NOT NULL,
                  repo TEXT NOT NULL, destination TEXT NOT NULL, sha256 TEXT NOT NULL,
@@ -10361,7 +10564,47 @@ class MediaManager:
 
     def owned(self):
         with self.connect() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM media_owned ORDER BY installed_at DESC")]
+            meta = {key: json.loads(data) for key, data in db.execute("SELECT * FROM adapter_info")}
+            return [dict(row, adapter=meta.get(row["candidate_id"])) for row in
+                    db.execute("SELECT * FROM media_owned ORDER BY installed_at DESC")]
+
+    def adapters(self, owned):
+        root = Path(self.path)
+        folder = root / "loras"
+        if folder.is_symlink() or not any(folder.glob("*.safetensors")):
+            return []
+        catalog = {m["destination"]: m for m in owned}
+        bases = {}
+        for base_dir in ("checkpoints", "diffusion_models"):
+            for path in (root / base_dir).glob("*.safetensors"):
+                if path.is_file() and not path.is_symlink():
+                    shapes, hint = signature(path)
+                    repo = catalog.get(base_dir + "/" + path.name, {}).get("repo", "")
+                    bases[path.name] = (shapes, hint or family(path.name + " " + repo))
+        result = []
+        for path in sorted(folder.glob("*.safetensors")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            entry = catalog.get("loras/" + path.name, {})
+            meta = entry.get("adapter") or {}
+            shapes, hint = signature(path)
+            arch = hint or meta.get("family") or family(path.name)
+            matches = {name: compare_adapter(shapes, weights, arch, kind)
+                       for name, (weights, kind) in bases.items()}
+            result.append(dict(name=path.name, family=arch, bases=meta.get("bases", []), matches=matches,
+                               repo=entry.get("repo", ""), role=entry.get("role", "image")))
+        return result
+
+    def refresh_adapter(self, ident):
+        item = next((m for m in self.owned() if m["candidate_id"] == ident and
+                     m["destination"].startswith("loras/")), None)
+        if not item:
+            raise ValueError("Choose an installed adapter")
+        repo = item["repo"]
+        self.cache.pop(repo, None)
+        meta = lora_info(repo, item["destination"], self._repo(repo))
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO adapter_info VALUES(?,?)", (ident, json.dumps(meta)))
 
     def uninstall(self, candidate_id, active_names=()):
         with self.lock:
@@ -10395,7 +10638,7 @@ class MediaManager:
             rows = db.execute("SELECT items_json FROM media_searches ORDER BY rowid DESC LIMIT 20").fetchall()
         return next((item for row in rows for item in json.loads(row[0]) if item["id"] == ident), None)
 
-    def search(self, role, query):
+    def search(self, role, query, bases_only=False):
         if role not in ("image", "inpainting", "video") or not isinstance(query, str) or not 2 <= len(query.strip()) <= 200:
             raise ValueError("Enter a model name or a Hugging Face repository")
         query = query.strip().removeprefix("https://huggingface.co/").strip("/")
@@ -10452,6 +10695,12 @@ class MediaManager:
                         continue
                     candidate["files"] = (file(repo, source, "loras/" + source.split("/")[-1]),)
                     candidate["profile_role"] = "manual"
+                if candidate["files"][0][2].startswith("loras/"):
+                    if bases_only:
+                        rejected.append("This repository lists adapters, not a standalone base for this workflow.")
+                        continue
+                    candidate["adapter"] = lora_info(repo, source, info)
+                    candidate["profile_role"] = "adapter"
                 candidate["total_gb"] = round(sum(item["size"] for item in manifests) / 1e9, 1)
                 candidates.append(candidate)
                 if len(candidates) >= (12 if "/" in query else 4):
@@ -10496,8 +10745,12 @@ class MediaManager:
                 continue
             name = source.split("/")[-1]
             text = (repo + "/" + source).lower()
-            if (re.search(r"lycoris|controlnet|adapter|embedding|(?:text|audio|vision|image)[_-]?encoder|wav2vec|(?:^|[/_.-])(?:vae|clip|t5|umt5|ae|mmproj)(?:[/_.-]|$)", text)
-                    or re.search(r"-\d{5}-of-\d{5}|^(?:model|diffusion_pytorch_model|pytorch_model)[.]", name, re.I)
+            tagged_adapter = ("lora" in (info.get("tags") or []) or
+                              any(t.startswith("base_model:adapter:") for t in info.get("tags") or []) or
+                              re.search(r"(?:^|[/_.-])loras?(?:[/_.-]|$)", text))
+            if (re.search(r"lycoris|controlnet|embedding|(?:text|audio|vision|image)[_-]?encoder|wav2vec|(?:^|[/_.-])(?:vae|clip|t5|umt5|ae|mmproj)(?:[/_.-]|$)", text)
+                    or re.search(r"-\d{5}-of-\d{5}", name)
+                    or (not tagged_adapter and ("adapter" in text or re.match(r"(?:model|diffusion_pytorch_model|pytorch_model)[.]", name, re.I)))
                     or any(part in source.lower().split("/") for part in ("transformer", "unet", "safety_checker"))):
                 continue
             known = next((m for m in MEDIA_CATALOG if m["files"][0][:2] == (repo, source)), None)
@@ -10505,14 +10758,15 @@ class MediaManager:
                 if known["kind"].lower() == role:
                     yield known["files"], known.get("profile_role", role if role != "video" or known["id"] == "wan21-1b" else "manual")
                 continue
-            video = "video" in pipeline or re.search(r"wan[._ -]?2|ltx|hunyuanvideo|video|[it]2v|cogvideo|mochi", text)
+            video = "video" in pipeline or re.search(r"wan[._ -]?2|ltx|hunyuanvideo|video|[it]2v|cogvideo|mochi", text + " " + " ".join(declared_bases(info)).lower())
             inpaint = "inpaint" in text or "inpaint" in pipeline or "inpainting" in (info.get("tags") or [])
-            if (role == "video") != bool(video) or (not video and (role == "inpainting") != inpaint):
+            if (role == "video") != bool(video):
                 continue
-            if (name.lower().endswith(".safetensors") and
-                    ("lora" in (info.get("tags") or []) or re.search(r"(?:^|[/_.-])loras?(?:[/_.-]|$)", text))):
-                if pipeline or video or inpaint or re.search(r"image|sdxl|flux|stable.diffusion|krea|aio", text):
+            if name.lower().endswith(".safetensors") and tagged_adapter:
+                if role != "image" or not inpaint:
                     yield (file(repo, source, "loras/" + name),), "manual"
+                continue
+            if not video and (role == "inpainting") != inpaint:
                 continue
             if not video and not inpaint and not (pipeline or re.search(r"sdxl|xl|stable.diffusion|sd[._-]?[123]|flux|krea|image|aio|diffusion|checkpoint|pixart|chroma", text)):
                 continue
@@ -10592,7 +10846,7 @@ class MediaManager:
                 raise ValueError(f"Missing Hugging Face file: {repo}/{source}")
             size = blob.get("size") or (blob.get("lfs") or {}).get("size")
             digest = (blob.get("lfs") or {}).get("sha256")
-            if not isinstance(size, int) or not 100_000_000 < size < 35_000_000_000 or not re.fullmatch(r"[0-9a-f]{64}", digest or ""):
+            if not isinstance(size, int) or not (0 if destination.startswith("loras/") else 100_000_000) < size < 35_000_000_000 or not re.fullmatch(r"[0-9a-f]{64}", digest or ""):
                 raise ValueError(f"Missing verified metadata: {repo}/{source}")
             files.append({"repo": repo, "source": source, "destination": destination,
                           "revision": info["sha"], "size": size, "sha256": digest})
@@ -10779,6 +11033,9 @@ class MediaManager:
                             candidate_id = db.execute("SELECT candidate_id FROM media_jobs WHERE id=?", (job_id,)).fetchone()[0]
                             owned_id = candidate_id
                             candidate = MEDIA_BY_ID.get(candidate_id) or self.searched_candidate(candidate_id)
+                            if (candidate or {}).get("adapter"):
+                                db.execute("INSERT OR REPLACE INTO adapter_info VALUES(?,?)",
+                                           (candidate_id, json.dumps(candidate["adapter"])))
                             db.execute("INSERT OR REPLACE INTO media_owned VALUES(?,?,?,?,?,?,?,?)",
                                        (candidate_id, (candidate or {}).get("role", (candidate or {}).get("kind", "")).lower(),
                                         (candidate or {}).get("name", os.path.basename(item["destination"])),
@@ -11779,9 +12036,49 @@ def video(job, update):
             "width": width, "height": height}, data, mime
 
 
+def apply_loras(graph, request):
+    """Chain adapters before sampling and preserve the original VAE and output paths."""
+    if not request.get("_profile_loras"):
+        return
+    video = graph.get("1", {}).get("class_type") == "UNETLoader"
+    masked = any(node["class_type"] == "VAEEncodeForInpaint" for node in graph.values())
+    role = "video" if video else "inpainting" if masked else "image"
+    stack = request.get("_profile_loras", {}).get(role)
+    if not stack:
+        return
+    model, clip = (["1", 0], ["2", 0]) if video else (["4", 0], ["4", 1])
+    base = graph[model[0]]["inputs"]["unet_name" if video else "ckpt_name"]
+    if stack["base"] != base:
+        raise ValueError("The selected LoRA stack requires its profile base model")
+    directory = Path(os.environ.get("COMFY_MODEL_DIR", "/app/media_models")) / "loras"
+    original = list(graph.values())
+    if len(stack["items"]) > 8:
+        raise ValueError("Too many LoRA adapters")
+    for i, entry in enumerate(stack["items"]):
+        name, strength = entry["name"], entry["strength"]
+        if (not isinstance(name, str) or Path(name).name != name or not name.endswith(".safetensors")
+                or directory.is_symlink() or (directory / name).is_symlink() or not (directory / name).is_file()
+                or type(strength) not in (int, float) or not -2 <= strength <= 2):
+            raise ValueError("Missing or invalid LoRA. Review the active Task profile.")
+        node_id = str(100 + i)
+        inputs = {"model": model, "lora_name": name, "strength_model": strength}
+        if not video:
+            inputs.update(clip=clip, strength_clip=strength)
+            clip = [node_id, 1]
+        graph[node_id] = {"class_type": "LoraLoaderModelOnly" if video else "LoraLoader", "inputs": inputs}
+        model = [node_id, 0]
+    for node in original:
+        inputs = node["inputs"]
+        if inputs.get("model") == (["1", 0] if video else ["4", 0]):
+            inputs["model"] = model
+        if not video and inputs.get("clip") == ["4", 1]:
+            inputs["clip"] = clip
+
+
 def render_workflow(job, workflow, update, output_node="10", output_extension=None,
                     timeout=900, size_limit=32 * 1024 * 1024, private_key=None):
     check_cancelled(job)
+    apply_loras(workflow, job.get("request", {}))
     reply = comfy_request("/prompt", {"prompt": workflow, "client_id": job["id"]})
     ref = reply.get("prompt_id")
     if not ref:
@@ -12055,6 +12352,9 @@ class Handler(BaseHTTPRequestHandler):
             if private:
                 request["_private"] = True
             profile = select_task_models(ROOT, os.environ.get("COMFY_MODEL_DIR", "/app/media_models"))
+            request.pop("_profile_loras", None)
+            if kind in ("image", "image_edit", "video"):
+                request["_profile_loras"] = profile.get("loras", {})
             if kind == "transcription":
                 request.setdefault("model", profile.get("asr_model", "tiny"))
             if kind == "speech":
@@ -12274,13 +12574,26 @@ def select_task_models(data_root, media_root):
     tts_choices = (active.get("tts_model"), audio.get("tts_model"), "espeak-ng")
     tts_model = next((name for name in tts_choices if name in
                       ("espeak-ng", "en_US-lessac-medium", "en_US-joe-medium")), "espeak-ng")
-    return {"image_checkpoint": base, "image_edit_checkpoint": inpaint,
+    stacks = {}
+    for role, selected, key, fallback in (("image", base, "image_checkpoint", creative),
+                                          ("inpainting", inpaint, "image_edit_checkpoint", creative),
+                                          ("video", video_model, "video_model", video)):
+        if not selected:
+            continue
+        source = active if active.get(key) == selected else fallback
+        if source.get(key) != selected:
+            continue
+        enabled = [entry for entry in source.get("loras", {}).get(role, []) if entry.get("enabled")]
+        if enabled:
+            stacks[role] = {"base": selected, "items": enabled}
+    return {"loras": stacks, "image_checkpoint": base, "image_edit_checkpoint": inpaint,
             "video_model": video_model, "asr_model": asr_model, "tts_model": tts_model}
 MULTIMODAL_TASK_PROFILE
 
 cat > "$INSTALL_DIR/gpu_control/multimodal_profiles.py" <<'MULTIMODAL_PROFILES'
 """Hardware-aware task recipes that preserve the stable text-model API ID."""
 import html
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -12445,6 +12758,67 @@ def profile_rows(rows, library):
     return rows
 
 
+LORA_TASKS = {"image": ("checkpoint", "image_checkpoint"),
+              "inpainting": ("edit_checkpoint", "image_edit_checkpoint"),
+              "video": ("video_model", "video_model")}
+
+
+def adapter_key(role, name):
+    return role + "_" + hashlib.sha256(name.encode()).hexdigest()[:16]
+
+
+def set_adapters(row, fields):
+    available = row.pop("adapters", [])
+    groups = {}
+    for role, (_, key) in LORA_TASKS.items():
+        base = row.get(key)
+        choices = []
+        for item in available:
+            name = item["name"]
+            suffix = adapter_key(role, name)
+            enabled = fields.get("enable_" + suffix) == ["on"]
+            values = fields.get("strength_" + suffix, ["1"])
+            if len(values) != 1:
+                raise ValueError("Choose one strength per adapter")
+            strength = float(values[0])
+            if not -2 <= strength <= 2:
+                raise ValueError("LoRA strength must be between -2 and 2")
+            if enabled and (not base or item["matches"].get(base, "").startswith("Mismatch")):
+                raise ValueError(f"Choose a compatible {role} base or disable {name}")
+            if enabled or strength != 1 or any(x["name"] == name for x in row.get("loras", {}).get(role, [])):
+                choices.append({"name": name, "enabled": enabled, "strength": strength})
+        if sum(c["enabled"] for c in choices) > 8:
+            raise ValueError("Enable at most eight adapters per workflow")
+        groups[role] = choices
+    row["loras"] = groups
+
+
+def adapter_controls(row, role):
+    esc = lambda value: html.escape(str(value), quote=True)
+    field, key = LORA_TASKS[role]
+    selected = {x["name"]: x for x in row.get("loras", {}).get(role, [])}
+    controls = []
+    for item in row.get("adapters", []):
+        name = item["name"]
+        suffix = adapter_key(role, name)
+        saved = selected.get(name, {})
+        enabled = " checked" if saved.get("enabled") else ""
+        match = item["matches"].get(row.get(key), "Choose a base model")
+        hints = "".join(f'<small>{esc(label)} · {esc(filename)}</small>'
+                        for filename, label in item.get("workflows", {}).items())
+        controls.append(f'<div class="adapter-row" data-matches="{esc(json.dumps(item["matches"]))}">'
+                        f'<label><input type="checkbox" name="enable_{suffix}"{enabled}> {esc(name)}</label>'
+                        f'<label>Strength <input type="number" name="strength_{suffix}" min="-2" max="2" step="0.05" '
+                        f'value="{esc(saved.get("strength", 1))}"></label>'
+                        f'<small role="status">{esc(match)}</small>{hints}</div>')
+    count = sum(bool(x.get("enabled")) for x in selected.values())
+    return (f'<details class="adapter-list" data-base="{field}"><summary>LoRA adapters · {count} enabled</summary>'
+            '<p class="note">Enable up to eight. They apply in the order shown. Start at 1, lower for less effect, '
+            'or use a negative value to reverse the effect. Higher strengths can introduce artifacts. '
+            'Family matches are estimates. Known mismatches cannot be enabled.</p>' +
+            "".join(controls) + f'<a href="/models?tab={role}">Find adapters and base models</a></details>')
+
+
 def apply_choices(row, saved):
     for key, choices in (("text_mode", "text_modes"), ("image_checkpoint", "checkpoints"),
                          ("image_edit_checkpoint", "image_edit_checkpoints"),
@@ -12452,13 +12826,14 @@ def apply_choices(row, saved):
                          ("tts_model", "tts_models")):
         if saved.get(key) in row.get(choices, []):
             row[key] = saved[key]
+    row["loras"] = saved.get("loras", {})
     row["prefer_ablit"] = saved.get("prefer_ablit") is True
     row["orchestration_enabled"] = saved.get("orchestration_enabled") is True
 
 
 def selected_choices(row):
     return {key: row[key] for key in ("text_mode", "image_checkpoint", "image_edit_checkpoint",
-                                     "video_model", "asr_model", "tts_model", "prefer_ablit", "orchestration_enabled")}
+                                     "video_model", "asr_model", "tts_model", "prefer_ablit", "orchestration_enabled", "loras")}
 
 
 def new_custom_id():
@@ -12570,6 +12945,9 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
                        "".join(f'<option value="{esc(choice)}"{" selected" if choice == selected else ""}>'
                                f'{esc(display(choice))}</option>' for choice in choices) + '</select>'
                        if choices else f'<span class="note">{esc(unavailable)}</span>')
+            for role, (field, _) in LORA_TASKS.items():
+                if name == field:
+                    control += adapter_controls(row, role)
             model_rows.append(f'<tr><th scope="row">{esc(label)}<small>{esc(purpose)}</small></th>'
                               f'<td>{control}</td></tr>')
         model_table = ('<table class="profile-model-table"><thead><tr><th>Task</th><th>Selected model</th>'
@@ -12678,7 +13056,7 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
         f'tabindex="{0 if row["id"] == selected_id else -1}" '
         f'data-profile-tab="{esc(row["id"])}">{esc(row["name"])}</button>'
         for row in rows)
-    tab_script = '<script src="/assets/operation_poll.js?v=queue-2" defer></script>'
+    tab_script = '<script src="/assets/operation_poll.js?v=profiles-3" defer></script>'
     tab_style = '''<style>.profile-tab-list{display:flex;gap:.45rem;overflow-x:auto;padding:.25rem 0 .8rem;
       border-bottom:1px solid #3b5558}.profile-tab-list button{flex:0 0 auto;background:#203438;color:#d9e8e4;
       border:1px solid #49636a}.profile-tab-list button[aria-selected="true"]{background:#e9b977;

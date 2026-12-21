@@ -1,5 +1,6 @@
 """Hardware-aware task recipes that preserve the stable text-model API ID."""
 import html
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -164,6 +165,67 @@ def profile_rows(rows, library):
     return rows
 
 
+LORA_TASKS = {"image": ("checkpoint", "image_checkpoint"),
+              "inpainting": ("edit_checkpoint", "image_edit_checkpoint"),
+              "video": ("video_model", "video_model")}
+
+
+def adapter_key(role, name):
+    return role + "_" + hashlib.sha256(name.encode()).hexdigest()[:16]
+
+
+def set_adapters(row, fields):
+    available = row.pop("adapters", [])
+    groups = {}
+    for role, (_, key) in LORA_TASKS.items():
+        base = row.get(key)
+        choices = []
+        for item in available:
+            name = item["name"]
+            suffix = adapter_key(role, name)
+            enabled = fields.get("enable_" + suffix) == ["on"]
+            values = fields.get("strength_" + suffix, ["1"])
+            if len(values) != 1:
+                raise ValueError("Choose one strength per adapter")
+            strength = float(values[0])
+            if not -2 <= strength <= 2:
+                raise ValueError("LoRA strength must be between -2 and 2")
+            if enabled and (not base or item["matches"].get(base, "").startswith("Mismatch")):
+                raise ValueError(f"Choose a compatible {role} base or disable {name}")
+            if enabled or strength != 1 or any(x["name"] == name for x in row.get("loras", {}).get(role, [])):
+                choices.append({"name": name, "enabled": enabled, "strength": strength})
+        if sum(c["enabled"] for c in choices) > 8:
+            raise ValueError("Enable at most eight adapters per workflow")
+        groups[role] = choices
+    row["loras"] = groups
+
+
+def adapter_controls(row, role):
+    esc = lambda value: html.escape(str(value), quote=True)
+    field, key = LORA_TASKS[role]
+    selected = {x["name"]: x for x in row.get("loras", {}).get(role, [])}
+    controls = []
+    for item in row.get("adapters", []):
+        name = item["name"]
+        suffix = adapter_key(role, name)
+        saved = selected.get(name, {})
+        enabled = " checked" if saved.get("enabled") else ""
+        match = item["matches"].get(row.get(key), "Choose a base model")
+        hints = "".join(f'<small>{esc(label)} · {esc(filename)}</small>'
+                        for filename, label in item.get("workflows", {}).items())
+        controls.append(f'<div class="adapter-row" data-matches="{esc(json.dumps(item["matches"]))}">'
+                        f'<label><input type="checkbox" name="enable_{suffix}"{enabled}> {esc(name)}</label>'
+                        f'<label>Strength <input type="number" name="strength_{suffix}" min="-2" max="2" step="0.05" '
+                        f'value="{esc(saved.get("strength", 1))}"></label>'
+                        f'<small role="status">{esc(match)}</small>{hints}</div>')
+    count = sum(bool(x.get("enabled")) for x in selected.values())
+    return (f'<details class="adapter-list" data-base="{field}"><summary>LoRA adapters · {count} enabled</summary>'
+            '<p class="note">Enable up to eight. They apply in the order shown. Start at 1, lower for less effect, '
+            'or use a negative value to reverse the effect. Higher strengths can introduce artifacts. '
+            'Family matches are estimates. Known mismatches cannot be enabled.</p>' +
+            "".join(controls) + f'<a href="/models?tab={role}">Find adapters and base models</a></details>')
+
+
 def apply_choices(row, saved):
     for key, choices in (("text_mode", "text_modes"), ("image_checkpoint", "checkpoints"),
                          ("image_edit_checkpoint", "image_edit_checkpoints"),
@@ -171,13 +233,14 @@ def apply_choices(row, saved):
                          ("tts_model", "tts_models")):
         if saved.get(key) in row.get(choices, []):
             row[key] = saved[key]
+    row["loras"] = saved.get("loras", {})
     row["prefer_ablit"] = saved.get("prefer_ablit") is True
     row["orchestration_enabled"] = saved.get("orchestration_enabled") is True
 
 
 def selected_choices(row):
     return {key: row[key] for key in ("text_mode", "image_checkpoint", "image_edit_checkpoint",
-                                     "video_model", "asr_model", "tts_model", "prefer_ablit", "orchestration_enabled")}
+                                     "video_model", "asr_model", "tts_model", "prefer_ablit", "orchestration_enabled", "loras")}
 
 
 def new_custom_id():
@@ -289,6 +352,9 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
                        "".join(f'<option value="{esc(choice)}"{" selected" if choice == selected else ""}>'
                                f'{esc(display(choice))}</option>' for choice in choices) + '</select>'
                        if choices else f'<span class="note">{esc(unavailable)}</span>')
+            for role, (field, _) in LORA_TASKS.items():
+                if name == field:
+                    control += adapter_controls(row, role)
             model_rows.append(f'<tr><th scope="row">{esc(label)}<small>{esc(purpose)}</small></th>'
                               f'<td>{control}</td></tr>')
         model_table = ('<table class="profile-model-table"><thead><tr><th>Task</th><th>Selected model</th>'
@@ -397,7 +463,7 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
         f'tabindex="{0 if row["id"] == selected_id else -1}" '
         f'data-profile-tab="{esc(row["id"])}">{esc(row["name"])}</button>'
         for row in rows)
-    tab_script = '<script src="/assets/operation_poll.js?v=queue-2" defer></script>'
+    tab_script = '<script src="/assets/operation_poll.js?v=profiles-3" defer></script>'
     tab_style = '''<style>.profile-tab-list{display:flex;gap:.45rem;overflow-x:auto;padding:.25rem 0 .8rem;
       border-bottom:1px solid #3b5558}.profile-tab-list button{flex:0 0 auto;background:#203438;color:#d9e8e4;
       border:1px solid #49636a}.profile-tab-list button[aria-selected="true"]{background:#e9b977;

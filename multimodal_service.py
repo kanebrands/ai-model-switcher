@@ -196,6 +196,9 @@ class Handler(BaseHTTPRequestHandler):
             if private:
                 request["_private"] = True
             profile = select_task_models(ROOT, os.environ.get("COMFY_MODEL_DIR", "/app/media_models"))
+            request.pop("_profile_loras", None)
+            if kind in ("image", "image_edit", "video"):
+                request["_profile_loras"] = profile.get("loras", {})
             if kind == "transcription":
                 request.setdefault("model", profile.get("asr_model", "tiny"))
             if kind == "speech":

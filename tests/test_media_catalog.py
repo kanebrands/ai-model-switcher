@@ -55,7 +55,7 @@ class MediaCatalogTests(unittest.TestCase):
             item, = self.manager.search("image", "example/image")
             response.read.assert_called_once_with(8192)
             self.assertEqual(item["files"][0][2], "loras/sample_AIO.safetensors")
-            self.assertEqual(item["profile_role"], "manual")
+            self.assertEqual(item["profile_role"], "adapter")
             response.read.return_value = b"unknown"
             self.assertFalse(self.manager.search("image", "example/image"))
 

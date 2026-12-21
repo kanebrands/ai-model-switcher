@@ -298,9 +298,49 @@ def video(job, update):
             "width": width, "height": height}, data, mime
 
 
+def apply_loras(graph, request):
+    """Chain adapters before sampling and preserve the original VAE and output paths."""
+    if not request.get("_profile_loras"):
+        return
+    video = graph.get("1", {}).get("class_type") == "UNETLoader"
+    masked = any(node["class_type"] == "VAEEncodeForInpaint" for node in graph.values())
+    role = "video" if video else "inpainting" if masked else "image"
+    stack = request.get("_profile_loras", {}).get(role)
+    if not stack:
+        return
+    model, clip = (["1", 0], ["2", 0]) if video else (["4", 0], ["4", 1])
+    base = graph[model[0]]["inputs"]["unet_name" if video else "ckpt_name"]
+    if stack["base"] != base:
+        raise ValueError("The selected LoRA stack requires its profile base model")
+    directory = Path(os.environ.get("COMFY_MODEL_DIR", "/app/media_models")) / "loras"
+    original = list(graph.values())
+    if len(stack["items"]) > 8:
+        raise ValueError("Too many LoRA adapters")
+    for i, entry in enumerate(stack["items"]):
+        name, strength = entry["name"], entry["strength"]
+        if (not isinstance(name, str) or Path(name).name != name or not name.endswith(".safetensors")
+                or directory.is_symlink() or (directory / name).is_symlink() or not (directory / name).is_file()
+                or type(strength) not in (int, float) or not -2 <= strength <= 2):
+            raise ValueError("Missing or invalid LoRA. Review the active Task profile.")
+        node_id = str(100 + i)
+        inputs = {"model": model, "lora_name": name, "strength_model": strength}
+        if not video:
+            inputs.update(clip=clip, strength_clip=strength)
+            clip = [node_id, 1]
+        graph[node_id] = {"class_type": "LoraLoaderModelOnly" if video else "LoraLoader", "inputs": inputs}
+        model = [node_id, 0]
+    for node in original:
+        inputs = node["inputs"]
+        if inputs.get("model") == (["1", 0] if video else ["4", 0]):
+            inputs["model"] = model
+        if not video and inputs.get("clip") == ["4", 1]:
+            inputs["clip"] = clip
+
+
 def render_workflow(job, workflow, update, output_node="10", output_extension=None,
                     timeout=900, size_limit=32 * 1024 * 1024, private_key=None):
     check_cancelled(job)
+    apply_loras(workflow, job.get("request", {}))
     reply = comfy_request("/prompt", {"prompt": workflow, "client_id": job["id"]})
     ref = reply.get("prompt_id")
     if not ref:

@@ -4,6 +4,7 @@ import json
 from urllib.parse import quote
 
 from benchmark_views import shell
+from media_catalog import family
 from hybrid_memory import memory_plan
 from model_catalog import BY_ID, ModelManager, model_display_name, preferred_alias
 from engine_runtime import BASALT_IMAGE, basalt_blocker, strata_family, strata_image
@@ -33,7 +34,7 @@ html[data-recent-tab=transcription] .recent-install-table tr[data-type=transcrip
 html[data-recent-tab=speech] .recent-install-table tr[data-type=speech]{display:table-row}
 @media(max-width:740px){.model-tab-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.model-tab-list button{width:100%}}
 </style>'''
-TAB_SCRIPT = '<script src="/assets/operation_poll.js?v=model-tabs-3" defer></script>'
+TAB_SCRIPT = '<script src="/assets/operation_poll.js?v=model-tabs-4" defer></script>'
 
 
 def esc(value):
@@ -292,11 +293,52 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
             f'{"".join(installed_rows) if installed_rows else "<tr><td colspan=4>None yet.</td></tr>"}</table></div></section>')
 
 
+def base_options(meta, tab, csrf, suggestions, media_jobs, installed_id=None):
+    arch = meta.get("family", "")
+    result = [f'<strong>LoRA · {esc(arch or "Family unverified")}</strong>']
+    matches = meta.get("matches", {})
+    for name, reason in matches.items():
+        if reason.startswith("Likely"):
+            workflow = meta.get("workflows", {}).get(name, "Check Task profiles")
+            result.append(f'<small class="model-meta">Installed · {esc(name)} · {esc(reason)} · <strong>{esc(workflow)}</strong></small>')
+    if matches and not any(v.startswith("Likely") for v in matches.values()):
+        result.append('<small class="model-meta">No likely installed match detected.</small>')
+    result.append('<small class="note model-meta">Estimates only. Files outside the profile menus require manual ComfyUI workflows.</small>')
+    def search_fields(role):
+        return ('<form action="/models/media/search" method="post">'
+                f'<input type="hidden" name="token" value="{esc(csrf)}">'
+                f'<input type="hidden" name="role" value="{role}">')
+    for repo in meta.get("bases", []):
+        result.append(search_fields(tab) + '<input type="hidden" name="bases_only" value="1">'
+                      f'<input type="hidden" name="query" value="{esc(repo)}">'
+                      f'<small class="model-meta">Publisher reference · {esc(repo)} · {hugging_face_source(repo)}</small>'
+                      '<button type="submit">Find base files</button></form>')
+    for model in suggestions:
+        if not arch or model["kind"].lower() != tab or model.get("conflict"):
+            continue
+        base_family = family(model["files"][0][2] + " " + model["files"][0][0])
+        if (arch != base_family and not (arch == "Wan 2.1" and base_family.startswith("Wan 2.1 "))) or model.get("installed"):
+            continue
+        ident = model["id"]
+        busy = any(j["candidate_id"] == ident and j["status"] in ACTIVE_INSTALL for j in media_jobs)
+        result.append(f'<form action="/models/media/install" method="post">'
+                      f'<input type="hidden" name="token" value="{esc(csrf)}">'
+                      f'<input type="hidden" name="role" value="{tab}">'
+                      f'<input type="hidden" name="candidate" value="{esc(ident)}">'
+                      f'<small class="model-meta">Family match · {esc(model["name"])} · {esc(model["download_gb"])} GB</small>'
+                      f'<span>{download_status(media_jobs, ident, "")}</span>'
+                      f'<button type="submit"{" disabled" if busy else ""}>Download and install base</button></form>')
+    if installed_id:
+        result.append(search_fields(tab) + f'<button name="refresh_adapter" value="{esc(installed_id)}">'
+                      'Refresh base metadata</button></form>')
+    return "".join(result)
+
+
 def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
           media_suggestions=(), media_jobs=(), comfy_url="", discovery=None, engine=None, search=None,
           hybrid_enabled=True, active_models=(), message="", media_query="", civitai=None,
           civitai_installed=(), civitai_jobs=(), civitai_token_set=False, media_search=None,
-          audio_search=None, audio_jobs=(), media_owned=(), strata=None, vllm=None, engine_images=(), search_page=1, basalt=None):
+          audio_search=None, audio_jobs=(), media_owned=(), strata=None, vllm=None, engine_images=(), search_page=1, basalt=None, adapters=()):
     selected_on = " selected" if prefer_ablit else ""
     selected_off = "" if prefer_ablit else " selected"
     hardware_line = (f'<h2>Detected hardware</h2><p>GPU: <strong>{esc(hardware["gpu"] or "unavailable")}</strong> · '
@@ -570,6 +612,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
     civitai = civitai or {}
     civitai_installed_ids = {item['id'] for item in civitai_installed}
     civitai_running = {item['candidate_id']: item['status'] for item in civitai_jobs if item['status'] in ('queued', 'running')}
+    adapter_map = {a["name"]: a for a in adapters}
     for kind in ('Image', 'Inpainting', 'Video'):
         tab = kind.lower()
         role_items = [item for item in media_suggestions if item['kind'] == kind]
@@ -590,7 +633,8 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
             state = 'Installed' if installed_here else media_installing.get(item['id'], 'Available')
             usage = "Candidate for Task profiles. Load test required."
             if item["files"][0][2].startswith("loras/"):
-                usage = "LoRA adapter · requires a compatible base model in ComfyUI"
+                local = adapter_map.get(Path(item["files"][0][2]).name) if installed_here else None
+                usage = base_options(local or item.get("adapter") or {}, tab, csrf, role_items, media_jobs)
             elif item.get("profile_role") == "manual":
                 usage = "Manual ComfyUI workflow"
             hf_results.append(f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}<small class="note model-meta">{esc(item["files"][0][1])}</small><small class="note model-meta">Compatible engine: ComfyUI</small></td>'
@@ -603,7 +647,10 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
         installed_media = ''.join(
             f'<tr><td><strong>{esc(item["name"])}</strong><br>{hugging_face_source(item["repo"])}'
             f'<br><small>{esc(item["destination"])}</small><small class="note model-meta">Compatible engine: ComfyUI</small></td><td>Installed {esc(item["installed_at"])}; '
-            'use a compatible Task profile or manual ComfyUI workflow</td>'
+            + (base_options(adapter_map.get(Path(item["destination"]).name) or item.get("adapter") or {},
+                            tab, csrf, role_items, media_jobs, item["candidate_id"])
+               if item["destination"].startswith("loras/") else "Use a compatible Task profile or manual ComfyUI workflow") +
+            '</td>'
             f'<td><a href="/profiles">Task profiles</a> · {comfy_link} '
             f'<details class="model-action-panel danger"><summary>Uninstall</summary>'
             f'<form method="post" action="/models/media/uninstall"><input type="hidden" name="token" value="{esc(csrf)}">'
@@ -668,6 +715,13 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                              (''.join(civitai_results) if civitai_results else f'<tr><td colspan="7">{civitai_empty}</td></tr>') + '</tbody></table></div>'
                              '<h3>Installed from Civitai</h3><div class="scroll"><table><thead><tr><th>Model</th><th>File</th><th>Installed UTC</th><th>Action</th></tr></thead><tbody>' +
                              (''.join(civitai_installed_rows) if civitai_installed_rows else '<tr><td colspan="4">None yet.</td></tr>') + '</tbody></table></div>')
+        adapter_rows = "".join(
+            f'<tr><td>{esc(a["name"])}</td><td>{base_options(a, tab, csrf, role_items, media_jobs)}</td>'
+            '<td><a href="/profiles">Configure in Task profiles</a></td></tr>'
+            for a in adapters if not any(item["destination"] == "loras/" + a["name"] for item in owned_in_role))
+        adapter_table = ('<details><summary>Other installed LoRAs and base models</summary><div class="scroll">'
+                         '<table><thead><tr><th>Adapter</th><th>Compatibility</th><th>Action</th></tr></thead>'
+                         f'<tbody>{adapter_rows}</tbody></table></div></details>') if adapter_rows else ""
         media_panels[tab] = (f'<h2>{kind} models</h2><p class="note">Search by repository, publisher or model name. Showing up to four options per repository. Paste owner/repository for up to twelve. Files are checked for size and checksum metadata. '
                              'Install verifies file sizes and SHA256. Some model families require a manual ComfyUI workflow; '
                              'their row says so, and they are not automatically selectable in Task profiles. ' +
@@ -678,13 +732,15 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                              f'<input type="hidden" name="role" value="{tab}"><label for="search-{tab}">Search Hugging Face</label> '
                              f'<input id="search-{tab}" name="query" type="text" required minlength="2" maxlength="200" value="{esc(hf_search.get("query", ""))}" placeholder="Model or owner/repository"> '
                              '<button type="submit">Search Hugging Face</button></form>'
+                             '<p class="note">Search for LoRA by name. Find base files checks the publisher reference for downloadable weights. '
+                             'References may point to other adapters or gated repositories. Configure installed LoRAs under Task profiles.</p>'
                              f'{hf_feedback}'
                              '<div class="scroll"><table><thead><tr><th>Model</th><th>Bundle size</th><th>Profile support</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
                              (''.join(hf_results) if hf_results or hf_feedback else '<tr><td colspan="5">Search for verified Hugging Face model bundles.</td></tr>') + '</tbody></table></div>'
                              '<div class="scroll"><table class="results-table"><thead><tr><th>#</th><th>Type</th><th>Model</th><th>Suitable for</th><th>Abliterated</th><th>VRAM</th><th>Files</th><th>Text → image</th><th>Image edit</th><th>30s 720p video</th><th>30s 1080p video</th><th>Status</th><th>Workflow</th><th>Action</th></tr></thead><tbody>' +
                              (''.join(media_rows.get(kind, [])) if media_rows.get(kind) else '<tr><td colspan="14">No verified bundle fits this hardware.</td></tr>') + '</tbody></table></div>'
                              '<h3>Installed from the switcher</h3><div class="scroll"><table><thead><tr><th>Model</th><th>How to use</th><th>Action</th></tr></thead><tbody>' +
-                             (installed_media if installed_media else '<tr><td colspan="3">None yet.</td></tr>') + '</tbody></table></div>' + civitai_block)
+                             (installed_media if installed_media else '<tr><td colspan="3">None yet.</td></tr>') + '</tbody></table></div>' + adapter_table + civitai_block)
     audio_search = audio_search or {}
     def audio_panel(role, label, supported):
         found = audio_search.get(role) or {'query': '', 'items': []}

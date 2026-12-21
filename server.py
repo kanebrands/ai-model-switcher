@@ -164,13 +164,8 @@ def profile_model_info(modes=()):
     return {"text": text, "image": image, "image_edit": edit, "video": video, "asr": asr, "tts": tts}
 
 
-def profile_recommendations():
-    hardware = MODEL_MANAGER.hardware()
-    available = {mode for mode, (_, container) in MODELS.items()
-                 if mode not in ("media", "hf-qwen3-06b-planner") and
-                 workload_state(container) != "not created"}
+def profile_media(hardware, owned_media):
     checkpoints = sorted(path.name for path in (Path("/app/media_models") / "checkpoints").glob("*.safetensors"))
-    owned_media = MEDIA_MANAGER.owned()
     supported_image_files = {Path(item["destination"]).name for item in owned_media
                              if item["role"] == "image" and item["destination"].startswith("checkpoints/")}
     supported_image_files.update(Path(item["destination"]).name for item in CIVITAI.installed("image")
@@ -195,6 +190,26 @@ def profile_recommendations():
     video_bundles = (sorted(path.name for path in (media_models / "diffusion_models").glob(
         "wan2.1_t2v_*.safetensors")) if media_ready and all(
             (media_models / name).is_file() for name in video_companions) else [])
+    return media_ready, checkpoints, video_bundles, image_checkpoints, edit_checkpoints
+
+
+def adapter_inventory(owned_media, video_bundles, image_checkpoints, edit_checkpoints):
+    adapters = MEDIA_MANAGER.adapters(owned_media)
+    roles = {name: label for label, names in (("Image", image_checkpoints), ("Inpainting", edit_checkpoints),
+                                               ("Video", video_bundles)) for name in names}
+    for item in adapters:
+        item["workflows"] = {name: roles.get(name, "Manual ComfyUI workflow")
+                             for name, match in item["matches"].items() if match.startswith("Likely")}
+    return adapters
+
+
+def profile_recommendations():
+    hardware = MODEL_MANAGER.hardware()
+    available = {mode for mode, (_, container) in MODELS.items()
+                 if mode not in ("media", "hf-qwen3-06b-planner") and
+                 workload_state(container) != "not created"}
+    owned_media = MEDIA_MANAGER.owned()
+    media_ready, checkpoints, video_bundles, image_checkpoints, edit_checkpoints = profile_media(hardware, owned_media)
     rows = multimodal_profiles.recommend(hardware, available, media_ready,
                                          os.environ.get("AI_MULTIMODAL_ENABLED") == "1", checkpoints,
                                          active_mode(), video_bundles, image_checkpoints, edit_checkpoints)
@@ -204,6 +219,9 @@ def profile_recommendations():
             row["text_mode"] = max(row["text_modes"], key=lambda mode:
                 multimodal_profiles.text_fit(info["text"].get(mode, {}), row["id"]))
     rows = multimodal_profiles.profile_rows(rows, multimodal_profiles.load_library(PROFILE_LIBRARY_PATH))
+    adapters = adapter_inventory(owned_media, video_bundles, image_checkpoints, edit_checkpoints)
+    for row in rows:
+        row["adapters"] = adapters
     return hardware, rows
 
 
@@ -1286,6 +1304,7 @@ class Handler(BaseHTTPRequestHandler):
                 media_suggestions = MEDIA_MANAGER.recommendations(hardware, prefer_ablit)
                 installed = MODEL_MANAGER.installed()
                 active_models = {item["candidate_id"] for item in installed if running(item["container"])}
+                owned_media = MEDIA_MANAGER.owned()
                 self._send_html(model_views.index(hardware, suggestions, installed, MODEL_MANAGER.jobs(), CSRF,
                                                   prefer_ablit, media_suggestions, MEDIA_MANAGER.jobs(), COMFY_URL,
                                                   DISCOVERY.latest(hardware), ENGINE_UPDATES.status(), DISCOVERY.latest_search(hardware),
@@ -1299,7 +1318,8 @@ class Handler(BaseHTTPRequestHandler):
                                                   civitai_installed=CIVITAI.installed(),
                                                   civitai_jobs=CIVITAI.jobs(), civitai_token_set=CIVITAI.token_set(),
                                                   media_search={role: MEDIA_MANAGER.latest_search(role) for role in ("image", "inpainting", "video")},
-                                                  media_owned=MEDIA_MANAGER.owned(),
+                                                  media_owned=owned_media,
+                                                  adapters=adapter_inventory(owned_media, *profile_media(hardware, owned_media)[2:]),
                                                   audio_search=AUDIO_SEARCH, audio_jobs=audio_install_jobs(),
                                                   basalt=BASALT.status(), strata=STRATA_UPDATES.status(), vllm=VLLM_UPDATES.status(), engine_images=engine_images,
                                                   search_page=search_page))
@@ -1710,7 +1730,8 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.send_error(400)
             return
-        if not 1 <= length <= 1024 or self.headers.get("Content-Type", "").split(";", 1)[0] != "application/x-www-form-urlencoded":
+        limit = 262144 if self.path == "/profiles/apply" else 1024
+        if not 1 <= length <= limit or self.headers.get("Content-Type", "").split(";", 1)[0] != "application/x-www-form-urlencoded":
             self.send_error(400)
             return
         fields = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"), strict_parsing=True)
@@ -1843,6 +1864,7 @@ class Handler(BaseHTTPRequestHandler):
                     if len(video_model) != 1 or video_model[0] not in selected["video_models"]:
                         raise ValueError("Select an installed video model")
                     selected["video_model"] = video_model[0]
+                multimodal_profiles.set_adapters(selected, fields)
                 if action == "copy":
                     name = fields.get("copy_name", [""])
                     if len(name) != 1 or not 2 <= len(name[0].strip()) <= 60:
@@ -2270,7 +2292,10 @@ class Handler(BaseHTTPRequestHandler):
             role = fields.get("role", [""])[0]
             query = fields.get("query", [""])[0]
             try:
-                MEDIA_MANAGER.search(role, query)
+                if fields.get("refresh_adapter"):
+                    MEDIA_MANAGER.refresh_adapter(fields["refresh_adapter"][0])
+                else:
+                    MEDIA_MANAGER.search(role, query, bases_only=fields.get("bases_only") == ["1"])
             except ValueError as exc:
                 self.send_error(400, str(exc))
                 return
@@ -2291,7 +2316,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 MEDIA_MANAGER.uninstall(fields.get("candidate", [""])[0],
                                         (active.get("image_checkpoint"), active.get("image_edit_checkpoint"),
-                                         active.get("video_model")))
+                                         active.get("video_model"),
+                                         *(entry["name"] for stack in active.get("loras", {}).values()
+                                           for entry in stack if entry.get("enabled"))))
             except ValueError as exc:
                 self.send_error(409, str(exc))
                 return
