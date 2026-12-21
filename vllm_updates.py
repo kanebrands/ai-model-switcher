@@ -12,6 +12,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from engine_updates import observe_helper
 from benchmarks import MODELS, docker_api, docker_stream_text
 
 
@@ -83,8 +84,9 @@ class VllmUpdates:
             result = {**self.check, "checking": self.checking, "busy": self.busy}
         with self.connect() as db:
             row = db.execute("SELECT * FROM vllm_update_jobs ORDER BY started_at DESC LIMIT 1").fetchone()
+            result["updated_at"] = db.execute("SELECT MAX(ended_at) FROM vllm_update_jobs WHERE status='completed'").fetchone()[0]
         result["job"] = dict(row) if row else None
-        return result
+        return observe_helper(result, "vllm")
 
     @staticmethod
     def local_image_id(image):

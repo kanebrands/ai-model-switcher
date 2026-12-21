@@ -34,7 +34,7 @@ def controller(action, ident):
     request = urllib.request.Request(CONTROLLER + "/multimodal/" + action, data=body,
                                      headers={"Authorization": "Bearer " + TOKEN,
                                               "Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=180) as response:
+    with urllib.request.urlopen(request, timeout=600 if action == "release" else 180) as response:
         return json.load(response)
 
 
@@ -222,12 +222,16 @@ class Handler(BaseHTTPRequestHandler):
                 request.setdefault("steps", 22)
             if kind == "video":
                 if not profile.get("video_model"):
-                    raise ValueError("Install a complete Wan video bundle and select it in Task profiles")
+                    raise ValueError("Install a supported video bundle and select it in Task profiles")
                 request.setdefault("model", profile.get("video_model"))
                 if request["model"] != profile.get("video_model"):
                     raise ValueError("Select the video model in the active profile")
                 request.setdefault("width", 512)
                 request.setdefault("height", 512)
+                if request["model"].lower().startswith("minimax_h3"):
+                    request.setdefault("fps", 24)
+                    request.setdefault("frames", 56)
+                    request.setdefault("steps", 20)
                 request.setdefault("frames", 33)
                 request.setdefault("fps", 16)
                 request.setdefault("steps", 30)

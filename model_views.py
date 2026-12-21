@@ -16,6 +16,11 @@ TAB_STYLE = '''<style>
 .model-tab-list button,.recent-tab-list button{background:#14272a;color:#d6e5e1;border:1px solid #3c585b;border-radius:.55rem;min-height:2.4rem;padding:.5rem .8rem}
 .model-tab-list button[aria-selected=true],.recent-tab-list button[aria-selected=true]{background:#e9b977;border-color:#f5ce96;color:#172126}
 .model-tab-panel{display:none}
+.overview-grid #engine,.overview-grid #hardware{grid-column:1/-1;min-width:0}
+#engine-progress{margin:1rem 0}
+#engine-progress td:nth-child(-n+4){white-space:nowrap}
+#engine-progress td:last-child{overflow-wrap:anywhere}
+#engine-progress strong{text-transform:capitalize}
 html:not([data-model-tab]) #tab-system,html[data-model-tab=system] #tab-system,html[data-model-tab=language] #tab-language,
 html[data-model-tab=image] #tab-image,html[data-model-tab=inpainting] #tab-inpainting,
 html[data-model-tab=video] #tab-video,html[data-model-tab=transcription] #tab-transcription,
@@ -34,7 +39,7 @@ html[data-recent-tab=transcription] .recent-install-table tr[data-type=transcrip
 html[data-recent-tab=speech] .recent-install-table tr[data-type=speech]{display:table-row}
 @media(max-width:740px){.model-tab-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.model-tab-list button{width:100%}}
 </style>'''
-TAB_SCRIPT = '<script src="/assets/operation_poll.js?v=model-tabs-4" defer></script>'
+TAB_SCRIPT = '<script src="/assets/operation_poll.js?v=model-tabs-5" defer></script>'
 
 
 def esc(value):
@@ -334,6 +339,30 @@ def base_options(meta, tab, csrf, suggestions, media_jobs, installed_id=None):
     return "".join(result)
 
 
+def engine_progress(engine, strata, vllm, basalt):
+    rows = []
+    for name, info in (("llama.cpp", engine), ("Strata", strata), ("vLLM", vllm), ("Basalt", basalt)):
+        job = info.get("job") or {}
+        running = info.get("busy") or info.get("checking")
+        started = info.get("started_at") or job.get("started_at")
+        stage = info.get("message") or job.get("stage", "")
+        state = job.get("status", "Idle")
+        if info.get("checking") and not info.get("busy"):
+            state, stage, started = "Checking", "Contacting registry", None
+        elif running:
+            state = "Running"
+        elif job.get("error"):
+            stage = job["error"]
+        def stamp(t):
+            return esc(t[:19].replace("T", " ")) if t else "—"
+        rows.append(f'<tr><th>{name}</th><td>{stamp(info.get("checked_at"))}</td>'
+                    f'<td>{stamp(info.get("updated_at"))}</td><td>{stamp(started)}</td>'
+                    f'<td><strong>{esc(state)}</strong> · {esc(stage)}</td></tr>')
+    return ('<div class="scroll" id="engine-progress" role="status"><table><thead><tr><th>Engine</th>'
+            '<th>Checked UTC</th><th>Last successful update UTC</th><th>Started UTC</th><th>Activity</th>'
+            '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>')
+
+
 def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
           media_suggestions=(), media_jobs=(), comfy_url="", discovery=None, engine=None, search=None,
           hybrid_enabled=True, active_models=(), message="", media_query="", civitai=None,
@@ -546,7 +575,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
     for job in media_jobs:
         media_job_rows.append(f'<tr data-job-row="{esc(job.get("id"))}"><td>{esc(job["candidate_id"])}</td><td>{esc(job["status"])}</td>'
                               f'<td>{esc(job["stage"])}</td><td>{esc(job["error"])}</td></tr>')
-    refreshing = (refreshing or bool(media_installing) or discovery["status"] == "running"
+    refreshing = (refreshing or vllm.get("busy") or vllm.get("checking") or bool(media_installing) or discovery["status"] == "running"
                   or bool(engine.get("checking")) or bool(engine.get("busy")) or
                   bool(strata.get("checking")) or bool(strata.get("busy")) or bool(basalt.get("busy")))
     comfy_link = f'<a href="{esc(comfy_url)}">Open ComfyUI</a>' if comfy_url else "Open ComfyUI from the switcher"
@@ -584,7 +613,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                              f'data-recent-target="{tab}">{label}</button>'
                              for tab, label in zip(('all',) + MODEL_TABS[1:], ('All',) + MODEL_TAB_LABELS[1:]))
     system_panel = (hybrid_box + '<div class="overview-grid"><section class="card" id="hardware">' + hardware_line +
-                    '</section><section class="card" id="engine">' + engine_box + '</section></div>' + cpu_note +
+                    '</section><section class="card" id="engine">' + '<h2>Model engine updates</h2>' + engine_progress(engine, strata, vllm, basalt) + engine_box + '</section></div>' + cpu_note +
                     '<section class="card"><h2>Recently installed</h2><div class="recent-tab-list" aria-label="Installed model types">' + recent_buttons + '</div>'
                     '<div class="scroll"><table class="recent-install-table"><thead><tr><th>Type</th><th>Model</th><th>Installed</th><th>Status</th></tr></thead><tbody>' +
                     (''.join(recent_rows) if recent_rows else '<tr><td colspan="4">No switcher-managed models installed yet.</td></tr>') + '</tbody></table></div></section>' +

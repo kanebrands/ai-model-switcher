@@ -26,7 +26,7 @@ from benchmarks import BenchmarkManager, MODELS
 import benchmark_views
 from model_catalog import BY_ID, ModelManager, model_display_name
 from engine_runtime import parse_prometheus, strata_image
-from media_catalog import MediaManager, MEDIA_BY_ID
+from media_catalog import MediaManager, MEDIA_BY_ID, H3_ASSETS, h3_models
 from catalog_discovery import CatalogDiscovery
 from civitai_catalog import CivitaiCatalog
 from engine_updates import BasaltUpdates, EngineUpdates, StrataUpdates
@@ -141,7 +141,9 @@ def profile_model_info(modes=()):
                                 "pros": "Installed and selectable; no download required",
                                 "cons": "Built-in generation currently expects SDXL-style checkpoints",
                                 "rank": match.get("priority", 0) if match else 0}
-    video = {}
+    video = {name: {"name": "MiniMax H3 · " + name, "description": "Text to video at 24 fps",
+                    "pros": "Model-only LoRA support", "cons": "Large encoder and silent WebM output", "rank": 2}
+             for name in h3_models(Path("/app/media_models"))}
     for path in (Path("/app/media_models") / "diffusion_models").glob("wan2.1_t2v_*.safetensors"):
         known = "1.3b" in path.name.lower()
         video[path.name] = {"name": path.stem.replace("_", " "),
@@ -190,6 +192,8 @@ def profile_media(hardware, owned_media):
     video_bundles = (sorted(path.name for path in (media_models / "diffusion_models").glob(
         "wan2.1_t2v_*.safetensors")) if media_ready and all(
             (media_models / name).is_file() for name in video_companions) else [])
+    if media_ready and all((media_models / name).is_file() for name in H3_ASSETS):
+        video_bundles.extend(h3_models(media_models))
     return media_ready, checkpoints, video_bundles, image_checkpoints, edit_checkpoints
 
 
@@ -476,7 +480,7 @@ MEDIA_MANAGER = MediaManager(BENCHMARKS.path)
 CIVITAI = CivitaiCatalog(BENCHMARKS.path, os.environ["MEDIA_MODEL_DIR"], "/app/data/civitai-token")
 DISCOVERY = CatalogDiscovery(BENCHMARKS.path, MODEL_MANAGER)
 ENGINE_UPDATES = EngineUpdates(BENCHMARKS.path, os.environ["BENCHMARK_API_KEY"])
-BASALT = BasaltUpdates()
+BASALT = BasaltUpdates(BENCHMARKS.path)
 STRATA_UPDATES = StrataUpdates(BENCHMARKS.path, MODEL_MANAGER)
 VLLM_UPDATES = VllmUpdates(BENCHMARKS.path, MODEL_MANAGER)
 CONTEXT_TUNER = ContextTuner(BENCHMARKS.path, MODEL_MANAGER, os.environ["BENCHMARK_API_KEY"])
@@ -1215,7 +1219,8 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, KeyError):
                 self.send_error(400, "Invalid operation status request")
                 return
-            data = json.dumps({"active": bool(active), "downloads": [{k: job[k] for k in ("id", "status", "stage", "error")} for job in jobs + media] if scope == "models" else [], "searchRunning": scope == "models" and DISCOVERY.busy, "message": " | ".join(lines) or "Operation finished"}).encode()
+            progress = model_views.engine_progress(engine, strata, vllm, BASALT.status()) if scope == "models" else ""
+            data = json.dumps({"engineProgress": progress, "active": bool(active), "downloads": [{k: job[k] for k in ("id", "status", "stage", "error")} for job in jobs + media] if scope == "models" else [], "searchRunning": scope == "models" and DISCOVERY.busy, "message": " | ".join(lines) or "Operation finished"}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
@@ -2120,6 +2125,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path in ("/models/refresh", "/models/search", "/models/hardware/rescan", "/models/engine/check", "/models/engine/update", "/models/basalt/check", "/models/basalt/update", "/models/strata/check", "/models/strata/update", "/models/vllm/check", "/models/vllm/update", "/models/discovered/install"):
             try:
+                if self.path.endswith("/update") and (MEDIA_LEASE or any(
+                        updater.status().get("busy") for updater in (ENGINE_UPDATES, STRATA_UPDATES, VLLM_UPDATES, BASALT))):
+                    raise RuntimeError("Finish the current engine operation or GPU task before updating")
                 if self.path == "/models/refresh":
                     DISCOVERY.start_refresh(fields.get("search", [""])[0])
                 elif self.path == "/models/search":
@@ -2173,7 +2181,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(303)
             self.send_header("Location", "/models?tab=language#specific-search" if self.path == "/models/search" else
                              "/models?tab=language#catalog-results" if self.path == "/models/refresh" else
-                             "/models?tab=language" if self.path == "/models/discovered/install" else "/models")
+                             "/models?tab=language" if self.path == "/models/discovered/install" else
+                             "/models?tab=system#engine" if self.path.endswith(("/update", "/check")) else "/models")
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()

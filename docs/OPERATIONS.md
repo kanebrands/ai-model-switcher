@@ -91,3 +91,7 @@ Installer presets target NVIDIA CUDA or CPU. On AMD and Intel, expose the GPU to
 On **Language**, choose Basalt and leave the query empty or narrow by filename, model or publisher. Broad searches inspect up to 100 matching repositories. Use an exact repository ID for other packs. The switcher checks file metadata, hardware, disk, checksum and pack header. Only a successful load establishes runtime compatibility. Activate the installed model on the dashboard. Initial context is 8,192 tokens with one slot. Use Context tuning to test larger windows.
 
 Under **Coding harnesses**, OpenClaw uses Chat Completions, Codex CLI needs streaming Responses and Claude Code needs Anthropic Messages. Check the selected engine supports your client's protocol and tools.
+
+## Engine activity
+
+**Find models → System → Model engine updates** shows registry checks, the last successful switcher update, and the latest attempt for each engine in UTC. A blank time means no recorded event. The page polls while work is active. If the controller restarts, a Docker helper can finish independently. Its reported finish time does not establish model readiness. Check available space on the Docker filesystem before large updates, even when weights live on a different volume.

@@ -45,9 +45,15 @@ def select_task_models(data_root, media_root):
                        lambda name: "inpaint" in name.lower()))
     complete_video = all((media_root / item).is_file() for item in
                          ("text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "vae/wan_2.1_vae.safetensors"))
-    video_model = (_choice(diffusion, (active.get("video_model"), video.get("video_model"),
-                                      *sorted(path.name for path in diffusion.glob("wan2.1_t2v_*.safetensors"))),
-                           lambda name: name.lower().startswith("wan2.1_t2v_")) if complete_video else None)
+    h3_ready = all((media_root / name).is_file() for name in
+                   ("text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+                    "vae/minimax_h3_video_vae_int8_convrot.safetensors"))
+    def supported(name):
+        return ((complete_video and name.lower().startswith("wan2.1_t2v_")) or
+                (h3_ready and name.lower().startswith("minimax_h3_fl2va")))
+    video_model = _choice(diffusion, (active.get("video_model"), video.get("video_model"),
+                          *sorted((p.name for p in diffusion.glob("*.safetensors") if supported(p.name)),
+                                  key=lambda n: (not n.startswith("wan"), n))), supported)
     asr_choices = ((active.get("asr_model"), documents.get("asr_model"), audio.get("asr_model"), "tiny")
                    if active.get("asr_models") else
                    (documents.get("asr_model"), audio.get("asr_model"), active.get("asr_model"), "tiny"))

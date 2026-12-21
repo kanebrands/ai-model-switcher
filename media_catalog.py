@@ -122,9 +122,20 @@ def declared_bases(info):
                 re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*", name, re.ASCII)))[:4]
 
 
+H3_REPO = "Comfy-Org/MiniMax-H3"
+H3_ASSETS = ("text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+             "vae/minimax_h3_video_vae_int8_convrot.safetensors")
+
+
+def h3_models(root):
+    return sorted(p.name for p in (root / "diffusion_models").glob("*.safetensors")
+                  if not p.is_symlink() and p.name.lower().startswith("minimax_h3_fl2va"))
+
+
 def family(text):
     text = text.lower()
     for pattern, label in (
+        (r"minimax[._ -]?h3", "MiniMax H3"),
         (r"wan[._ -]?2[._ -]?2", "Wan 2.2"),
         (r"wan[._ -]?2[._ -]?1", "Wan 2.1"),
         (r"sd[._ -]?xl|stable.diffusion.xl|xl[_.-]", "SDXL"),
@@ -442,7 +453,7 @@ class MediaManager:
                 if known["kind"].lower() == role:
                     yield known["files"], known.get("profile_role", role if role != "video" or known["id"] == "wan21-1b" else "manual")
                 continue
-            video = "video" in pipeline or re.search(r"wan[._ -]?2|ltx|hunyuanvideo|video|[it]2v|cogvideo|mochi", text + " " + " ".join(declared_bases(info)).lower())
+            video = "video" in pipeline or re.search(r"minimax[._ -]?h3|wan[._ -]?2|ltx|hunyuanvideo|video|[it]2v|cogvideo|mochi", text + " " + " ".join(declared_bases(info)).lower())
             inpaint = "inpaint" in text or "inpaint" in pipeline or "inpainting" in (info.get("tags") or [])
             if (role == "video") != bool(video):
                 continue
@@ -453,6 +464,10 @@ class MediaManager:
             if not video and (role == "inpainting") != inpaint:
                 continue
             if not video and not inpaint and not (pipeline or re.search(r"sdxl|xl|stable.diffusion|sd[._-]?[123]|flux|krea|image|aio|diffusion|checkpoint|pixart|chroma", text)):
+                continue
+            if video and name.lower().startswith("minimax_h3_fl2va") and name.endswith(".safetensors"):
+                yield (file(repo, source, "diffusion_models/" + name),
+                       *(file(H3_REPO, asset, asset) for asset in H3_ASSETS)), "video"
                 continue
             if re.fullmatch(r"wan2\.1_t2v_[A-Za-z0-9_.-]+\.safetensors", name, re.I):
                 yield (file(repo, source, "diffusion_models/" + name), *MEDIA_BY_ID["wan21-1b"]["files"][1:]), role

@@ -71,7 +71,7 @@ def shell(title, body, refresh=False, wide=False, monitor_url=None):
         monitor_url = ("/operations/status?scope=models" if title in ("Hugging Face model recommendations", "Hardware and model choices") else
                        "/operations/status?scope=sharing" if title == "Client sharing and rate limits" else None)
     monitor = (f'<p class="message" role="status" data-operation-monitor="{esc(monitor_url)}">Checking operation status…</p>'
-               '<script src="/assets/operation_poll.js?v=model-tabs-4" defer></script>') if monitor_url else ""
+               '<script src="/assets/operation_poll.js?v=model-tabs-5" defer></script>') if monitor_url else ""
     body_class = ' class="wide"' if wide else ""
     description = ("Compare saved speed and quality results for this machine." if title == "Model benchmarks" else
                    "Find models sized for the hardware in this system." if title == "Hugging Face model recommendations" else

@@ -263,6 +263,32 @@ def wan21_workflow(prompt, width, height, frames, fps, steps,
     }
 
 
+H3_ENCODER = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+H3_VAE = "minimax_h3_video_vae_int8_convrot.safetensors"
+
+
+def h3_workflow(prompt, width, height, frames, steps, model_name):
+    def node(kind, **inputs):
+        return {"class_type": kind, "inputs": inputs}
+    return {
+        "1": node("UNETLoader", unet_name=model_name, weight_dtype="default"),
+        "2": node("CLIPLoader", clip_name=H3_ENCODER, type="minimax", device="default"),
+        "3": node("VAELoader", vae_name=H3_VAE),
+        "4": node("MiniMaxH3ImageToVideo", clip=["2", 0], vae=["3", 0], prompt=prompt,
+                  width=width, height=height, length=frames),
+        "5": node("RandomNoise", noise_seed=time.time_ns() % (2**53)),
+        "6": node("KSamplerSelect", sampler_name="res_multistep"),
+        "7": node("BasicScheduler", model=["1", 0], scheduler="simple", steps=steps, denoise=1.0),
+        "8": node("BasicGuider", model=["1", 0], conditioning=["4", 0]),
+        "11": node("SamplerCustomAdvanced", noise=["5", 0], guider=["8", 0], sampler=["6", 0],
+                   sigmas=["7", 0], latent_image=["4", 1]),
+        "12": node("LTXVSeparateAVLatent", av_latent=["11", 0]),
+        "9": node("VAEDecode", samples=["12", 0], vae=["3", 0]),
+        "10": node("SaveWEBM", images=["9", 0], filename_prefix="ai-switcher-video",
+                   codec="vp9", fps=24, crf=32),
+    }
+
+
 def video(job, update):
     request = job["request"]
     prompt = request.get("prompt")
@@ -272,21 +298,27 @@ def video(job, update):
     if model_name == "wan21-1b":
         model_name = "wan2.1_t2v_1.3B_fp16.safetensors"
     if (not isinstance(model_name, str) or Path(model_name).name != model_name or
-            not model_name.lower().startswith("wan2.1_t2v_") or not model_name.endswith(".safetensors")):
-        raise ValueError("Choose an installed Wan 2.1 text-to-video model")
+            not model_name.lower().startswith(("wan2.1_t2v_", "minimax_h3_fl2va")) or not model_name.endswith(".safetensors")):
+        raise ValueError("Choose an installed Wan 2.1 or MiniMax H3 video model")
     width, height, frames, fps, steps = (request.get(key) for key in
                                         ("width", "height", "frames", "fps", "steps"))
-    if (any(type(value) is not int for value in (width, height, frames, fps, steps)) or
-            (width, height) not in ((512, 512), (832, 480)) or
-            frames not in (17, 33, 49, 81) or fps not in (8, 16, 24) or
-            not 1 <= steps <= 50):
-        raise ValueError("Choose 512x512 or 832x480, 17/33/49/81 frames, 8/16/24 fps, and 1–50 steps")
+    h3 = model_name.lower().startswith("minimax_h3_")
+    if any(type(value) is not int for value in (width, height, frames, fps, steps)) or not 1 <= steps <= 50:
+        raise ValueError("Video parameters must be integers with 1–50 steps")
+    if h3:
+        if (width, height) not in ((320, 192), (512, 512), (832, 480)) or not 5 <= frames <= 175 or fps != 24:
+            raise ValueError("MiniMax H3 supports 320x192, 512x512 or 832x480, 5–175 frames at 24 fps")
+        frames += (5 - frames) % 17
+        companions = ("text_encoders/" + H3_ENCODER, "vae/" + H3_VAE)
+        workflow = h3_workflow(prompt, width, height, frames, steps, model_name)
+    else:
+        if (width, height) not in ((512, 512), (832, 480)) or frames not in (17, 33, 49, 81) or fps not in (8, 16, 24):
+            raise ValueError("Choose 512x512 or 832x480, 17/33/49/81 frames, 8/16/24 fps, and 1–50 steps")
+        companions = ("text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "vae/wan_2.1_vae.safetensors")
+        workflow = wan21_workflow(prompt, width, height, frames, fps, steps, model_name)
     model_dir = Path(os.environ.get("COMFY_MODEL_DIR", "/app/media_models"))
-    files = ("diffusion_models/" + model_name,
-             "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "vae/wan_2.1_vae.safetensors")
-    if not all((model_dir / name).is_file() for name in files):
-        raise ValueError("Install the complete Wan 2.1 T2V 1.3B bundle in ComfyUI")
-    workflow = wan21_workflow(prompt, width, height, frames, fps, steps, model_name)
+    if not all((model_dir / name).is_file() for name in ("diffusion_models/" + model_name, *companions)):
+        raise ValueError("Install the complete video bundle in ComfyUI")
     private = bool(request.get("_private"))
     if private:
         workflow["10"] = {"class_type": "AISwitcherPrivateVideoResult",

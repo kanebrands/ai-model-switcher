@@ -39,6 +39,16 @@
       const response = await fetch(endpoint, {cache: 'no-store', credentials: 'same-origin'});
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const state = await response.json();
+      const progress = document.getElementById('engine-progress');
+      if (progress && state.engineProgress) {
+        const next = new DOMParser().parseFromString(state.engineProgress, 'text/html').getElementById('engine-progress');
+        if (next) progress.replaceChildren(...next.childNodes);
+        if (!state.active) {
+          const page = await fetch('/models?tab=system', {cache: 'no-store'});
+          const engine = new DOMParser().parseFromString(await page.text(), 'text/html').getElementById('engine');
+          if (engine) document.getElementById('engine').replaceWith(engine);
+        }
+      }
       if (state.downloads) updateDownloads(state.downloads);
       monitor.replaceChildren(document.createTextNode(state.message || 'Checking operation status…'));
       if (state.active) {

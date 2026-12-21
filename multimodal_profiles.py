@@ -125,7 +125,7 @@ def recommend(hardware, modes, media_ready, worker_enabled, checkpoints=(), curr
                      "reason": ("Ready to configure" if available else
                                 "Enable multimodal workers in the installer" if not worker_enabled else
                                 "Install ComfyUI and an image checkpoint" if ident == "creative" else
-                                "Install ComfyUI and the Wan 2.1 T2V 1.3B bundle from Find models")})
+                                "Install ComfyUI and a Wan 2.1 or MiniMax H3 video bundle from Find models")})
     return rows
 
 
@@ -339,7 +339,7 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
              row["image_edit_checkpoints"], row["image_edit_checkpoint"], str,
              "Install an inpainting checkpoint"),
             ("Video model", "Text-to-video jobs", "video_model", row["video_models"],
-             row["video_model"], str, "Install a complete Wan video bundle"),
+             row["video_model"], lambda n: ("MiniMax H3 · " if n.lower().startswith("minimax_h3") else "") + n, "Install a complete Wan or MiniMax H3 bundle"),
             ("Transcription model", "Speech-to-text jobs", "asr_model", row["asr_models"],
              row["asr_model"], lambda mode: "Whisper " + mode, "Enable the audio worker"),
             ("Speech generation", "Text-to-speech jobs", "tts_model", row["tts_models"],

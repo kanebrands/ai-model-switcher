@@ -48,6 +48,52 @@ def ghcr_tag_digest():
     return digest
 
 
+def observe_helper(state, kind):
+    """Read Docker evidence without claiming a controller health check ran after a restart."""
+    job = state.get("job") or {}
+    if job.get("status") not in ("running", "interrupted"):
+        return state
+    try:
+        if kind == "strata":
+            if job.get("was_running"):
+                return state
+            start = dt.datetime.fromisoformat(job["started_at"].replace("Z", "+00:00")).timestamp()
+            helpers = docker_api("GET", "/containers/json?all=1")
+            names = [c["Id"] for c in helpers if c.get("Created", 0) >= int(start)
+                     and c.get("Command", "").removeprefix("docker-entrypoint.sh ") == "docker pull " + job["new_image"]
+                     and any(n.startswith("/local-ai-image-pull-") for n in c.get("Names", []))]
+            if not names:
+                return state
+            name = names[0]
+        else:
+            name = "local-ai-" + kind + "-update-" + job["id"][:12] + ("-apply" if kind == "engine" else "")
+        path = "/containers/" + name
+        info = docker_api("GET", path + "/json")
+        runtime = info["State"]
+        log = docker_stream_text(docker_api("GET", path + "/logs?stdout=1&stderr=1&tail=100"))
+        if runtime["Running"]:
+            layers = set(re.findall(r"([0-9a-f]{12}): Pull complete", log))
+            stage = "Docker helper running"
+            if layers:
+                stage += f" · {len(layers)} completed layers in recent output"
+            if "Recreat" in log:
+                stage = "Recreating engine containers"
+            return dict(state, busy=True, job=dict(job, status="running", stage=stage))
+        if job["status"] == "interrupted" and runtime.get("Status") == "exited":
+            finished = runtime["FinishedAt"][:19].replace("T", " ") + " UTC"
+            if runtime["ExitCode"]:
+                reason = next((s for s in ("crc32 mismatch", "no space left on device", "unauthorized",
+                                            "connection reset", "timeout") if s in log.lower()), "see Docker logs")
+                return dict(state, job=dict(job, status="failed", stage=f"Helper exited {finished} · {reason}"))
+            stage = "Helper finished " + finished + ". Controller verification interrupted."
+            if kind == "vllm" and "vLLM image applied" in log:
+                stage = "Image applied " + finished + ". Controller verification interrupted."
+            return dict(state, job=dict(job, stage=stage))
+    except (KeyError, RuntimeError, ValueError, OSError, TypeError):
+        pass
+    return state
+
+
 class EngineUpdates:
     def __init__(self, db_path, api_key):
         self.db_path = db_path
@@ -115,7 +161,9 @@ class EngineUpdates:
         with self.lock:
             result = {**self.check, "checking": self.checking, "busy": self.busy}
         result["job"] = self.latest_job()
-        return result
+        with self.connect() as db:
+            result["updated_at"] = db.execute("SELECT MAX(ended_at) FROM engine_jobs WHERE status='completed'").fetchone()[0]
+        return observe_helper(result, "engine")
 
     def check_async(self, force=False):
         with self.lock:
@@ -322,9 +370,10 @@ class StrataUpdates:
             result = {**self.check, "checking": self.checking, "busy": self.busy}
         with self.connect() as db:
             row = db.execute("SELECT * FROM strata_update_jobs ORDER BY started_at DESC LIMIT 1").fetchone()
+            result["updated_at"] = db.execute("SELECT MAX(ended_at) FROM strata_update_jobs WHERE status='completed'").fetchone()[0]
         result["job"] = dict(row) if row else None
         result["installed_models"] = sum(item.get("engine") == "strata" for item in self.manager.installed())
-        return result
+        return observe_helper(result, "strata")
 
     @staticmethod
     def registry_digest(tag):
@@ -481,7 +530,13 @@ class StrataUpdates:
 
 
 class BasaltUpdates:
-    def __init__(self):
+    def __init__(self, db_path=None):
+        self.db_path = db_path
+        self.updated_at = self.checked_at = self.started_at = None
+        if db_path:
+            with sqlite3.connect(db_path) as db:
+                db.execute("CREATE TABLE IF NOT EXISTS basalt_history (id INTEGER PRIMARY KEY, updated_at TEXT)")
+                self.updated_at = db.execute("SELECT MAX(updated_at) FROM basalt_history").fetchone()[0]
         self.lock = threading.Lock()
         self.busy = False
         self.checked = 0
@@ -489,7 +544,8 @@ class BasaltUpdates:
         self.message = "Check for a Basalt release."
 
     def status(self):
-        return dict(busy=self.busy, message=self.message, latest=self.latest)
+        return dict(busy=self.busy, message=self.message, latest=self.latest,
+                    checked_at=self.checked_at, updated_at=self.updated_at, started_at=self.started_at)
 
     def start(self, hardware, action):
         from engine_runtime import basalt_blocker
@@ -506,6 +562,7 @@ class BasaltUpdates:
             if action == "update" and not self.latest:
                 raise ValueError("Check Basalt releases first")
             self.busy = True
+            self.started_at = utc_now()
             self.message = "Building and testing Basalt…" if action == "update" else "Checking releases…"
             threading.Thread(target=self._run, args=(action,), daemon=True).start()
 
@@ -516,10 +573,15 @@ class BasaltUpdates:
                     tag = json.load(response)["tag_name"]
                 if not re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+", tag):
                     raise ValueError("Unexpected Basalt release tag")
+                self.checked_at = utc_now()
                 self.latest = tag
                 self.message = "Latest release " + tag
             else:
                 self._build(self.latest)
+                self.updated_at = utc_now()
+                if self.db_path:
+                    with sqlite3.connect(self.db_path) as db:
+                        db.execute("INSERT OR REPLACE INTO basalt_history VALUES(1,?)", (self.updated_at,))
                 self.message = "Built and checked " + self.latest + ". Switch away and back to load the update."
         except Exception as exc:
             self.message = "Basalt operation failed. " + str(exc)[:350]

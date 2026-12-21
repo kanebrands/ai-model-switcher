@@ -987,7 +987,7 @@ from benchmarks import BenchmarkManager, MODELS
 import benchmark_views
 from model_catalog import BY_ID, ModelManager, model_display_name
 from engine_runtime import parse_prometheus, strata_image
-from media_catalog import MediaManager, MEDIA_BY_ID
+from media_catalog import MediaManager, MEDIA_BY_ID, H3_ASSETS, h3_models
 from catalog_discovery import CatalogDiscovery
 from civitai_catalog import CivitaiCatalog
 from engine_updates import BasaltUpdates, EngineUpdates, StrataUpdates
@@ -1102,7 +1102,9 @@ def profile_model_info(modes=()):
                                 "pros": "Installed and selectable; no download required",
                                 "cons": "Built-in generation currently expects SDXL-style checkpoints",
                                 "rank": match.get("priority", 0) if match else 0}
-    video = {}
+    video = {name: {"name": "MiniMax H3 · " + name, "description": "Text to video at 24 fps",
+                    "pros": "Model-only LoRA support", "cons": "Large encoder and silent WebM output", "rank": 2}
+             for name in h3_models(Path("/app/media_models"))}
     for path in (Path("/app/media_models") / "diffusion_models").glob("wan2.1_t2v_*.safetensors"):
         known = "1.3b" in path.name.lower()
         video[path.name] = {"name": path.stem.replace("_", " "),
@@ -1151,6 +1153,8 @@ def profile_media(hardware, owned_media):
     video_bundles = (sorted(path.name for path in (media_models / "diffusion_models").glob(
         "wan2.1_t2v_*.safetensors")) if media_ready and all(
             (media_models / name).is_file() for name in video_companions) else [])
+    if media_ready and all((media_models / name).is_file() for name in H3_ASSETS):
+        video_bundles.extend(h3_models(media_models))
     return media_ready, checkpoints, video_bundles, image_checkpoints, edit_checkpoints
 
 
@@ -1437,7 +1441,7 @@ MEDIA_MANAGER = MediaManager(BENCHMARKS.path)
 CIVITAI = CivitaiCatalog(BENCHMARKS.path, os.environ["MEDIA_MODEL_DIR"], "/app/data/civitai-token")
 DISCOVERY = CatalogDiscovery(BENCHMARKS.path, MODEL_MANAGER)
 ENGINE_UPDATES = EngineUpdates(BENCHMARKS.path, os.environ["BENCHMARK_API_KEY"])
-BASALT = BasaltUpdates()
+BASALT = BasaltUpdates(BENCHMARKS.path)
 STRATA_UPDATES = StrataUpdates(BENCHMARKS.path, MODEL_MANAGER)
 VLLM_UPDATES = VllmUpdates(BENCHMARKS.path, MODEL_MANAGER)
 CONTEXT_TUNER = ContextTuner(BENCHMARKS.path, MODEL_MANAGER, os.environ["BENCHMARK_API_KEY"])
@@ -2176,7 +2180,8 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, KeyError):
                 self.send_error(400, "Invalid operation status request")
                 return
-            data = json.dumps({"active": bool(active), "downloads": [{k: job[k] for k in ("id", "status", "stage", "error")} for job in jobs + media] if scope == "models" else [], "searchRunning": scope == "models" and DISCOVERY.busy, "message": " | ".join(lines) or "Operation finished"}).encode()
+            progress = model_views.engine_progress(engine, strata, vllm, BASALT.status()) if scope == "models" else ""
+            data = json.dumps({"engineProgress": progress, "active": bool(active), "downloads": [{k: job[k] for k in ("id", "status", "stage", "error")} for job in jobs + media] if scope == "models" else [], "searchRunning": scope == "models" and DISCOVERY.busy, "message": " | ".join(lines) or "Operation finished"}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
@@ -3081,6 +3086,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path in ("/models/refresh", "/models/search", "/models/hardware/rescan", "/models/engine/check", "/models/engine/update", "/models/basalt/check", "/models/basalt/update", "/models/strata/check", "/models/strata/update", "/models/vllm/check", "/models/vllm/update", "/models/discovered/install"):
             try:
+                if self.path.endswith("/update") and (MEDIA_LEASE or any(
+                        updater.status().get("busy") for updater in (ENGINE_UPDATES, STRATA_UPDATES, VLLM_UPDATES, BASALT))):
+                    raise RuntimeError("Finish the current engine operation or GPU task before updating")
                 if self.path == "/models/refresh":
                     DISCOVERY.start_refresh(fields.get("search", [""])[0])
                 elif self.path == "/models/search":
@@ -3134,7 +3142,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(303)
             self.send_header("Location", "/models?tab=language#specific-search" if self.path == "/models/search" else
                              "/models?tab=language#catalog-results" if self.path == "/models/refresh" else
-                             "/models?tab=language" if self.path == "/models/discovered/install" else "/models")
+                             "/models?tab=language" if self.path == "/models/discovered/install" else
+                             "/models?tab=system#engine" if self.path.endswith(("/update", "/check")) else "/models")
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -3936,7 +3945,7 @@ def shell(title, body, refresh=False, wide=False, monitor_url=None):
         monitor_url = ("/operations/status?scope=models" if title in ("Hugging Face model recommendations", "Hardware and model choices") else
                        "/operations/status?scope=sharing" if title == "Client sharing and rate limits" else None)
     monitor = (f'<p class="message" role="status" data-operation-monitor="{esc(monitor_url)}">Checking operation status…</p>'
-               '<script src="/assets/operation_poll.js?v=model-tabs-4" defer></script>') if monitor_url else ""
+               '<script src="/assets/operation_poll.js?v=model-tabs-5" defer></script>') if monitor_url else ""
     body_class = ' class="wide"' if wide else ""
     description = ("Compare saved speed and quality results for this machine." if title == "Model benchmarks" else
                    "Find models sized for the hardware in this system." if title == "Hugging Face model recommendations" else
@@ -4259,6 +4268,16 @@ cat > "$INSTALL_DIR/gpu_control/operation_poll.js" <<'OPERATION_POLL'
       const response = await fetch(endpoint, {cache: 'no-store', credentials: 'same-origin'});
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const state = await response.json();
+      const progress = document.getElementById('engine-progress');
+      if (progress && state.engineProgress) {
+        const next = new DOMParser().parseFromString(state.engineProgress, 'text/html').getElementById('engine-progress');
+        if (next) progress.replaceChildren(...next.childNodes);
+        if (!state.active) {
+          const page = await fetch('/models?tab=system', {cache: 'no-store'});
+          const engine = new DOMParser().parseFromString(await page.text(), 'text/html').getElementById('engine');
+          if (engine) document.getElementById('engine').replaceWith(engine);
+        }
+      }
       if (state.downloads) updateDownloads(state.downloads);
       monitor.replaceChildren(document.createTextNode(state.message || 'Checking operation status…'));
       if (state.active) {
@@ -6292,6 +6311,11 @@ TAB_STYLE = '''<style>
 .model-tab-list button,.recent-tab-list button{background:#14272a;color:#d6e5e1;border:1px solid #3c585b;border-radius:.55rem;min-height:2.4rem;padding:.5rem .8rem}
 .model-tab-list button[aria-selected=true],.recent-tab-list button[aria-selected=true]{background:#e9b977;border-color:#f5ce96;color:#172126}
 .model-tab-panel{display:none}
+.overview-grid #engine,.overview-grid #hardware{grid-column:1/-1;min-width:0}
+#engine-progress{margin:1rem 0}
+#engine-progress td:nth-child(-n+4){white-space:nowrap}
+#engine-progress td:last-child{overflow-wrap:anywhere}
+#engine-progress strong{text-transform:capitalize}
 html:not([data-model-tab]) #tab-system,html[data-model-tab=system] #tab-system,html[data-model-tab=language] #tab-language,
 html[data-model-tab=image] #tab-image,html[data-model-tab=inpainting] #tab-inpainting,
 html[data-model-tab=video] #tab-video,html[data-model-tab=transcription] #tab-transcription,
@@ -6310,7 +6334,7 @@ html[data-recent-tab=transcription] .recent-install-table tr[data-type=transcrip
 html[data-recent-tab=speech] .recent-install-table tr[data-type=speech]{display:table-row}
 @media(max-width:740px){.model-tab-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.model-tab-list button{width:100%}}
 </style>'''
-TAB_SCRIPT = '<script src="/assets/operation_poll.js?v=model-tabs-4" defer></script>'
+TAB_SCRIPT = '<script src="/assets/operation_poll.js?v=model-tabs-5" defer></script>'
 
 
 def esc(value):
@@ -6610,6 +6634,30 @@ def base_options(meta, tab, csrf, suggestions, media_jobs, installed_id=None):
     return "".join(result)
 
 
+def engine_progress(engine, strata, vllm, basalt):
+    rows = []
+    for name, info in (("llama.cpp", engine), ("Strata", strata), ("vLLM", vllm), ("Basalt", basalt)):
+        job = info.get("job") or {}
+        running = info.get("busy") or info.get("checking")
+        started = info.get("started_at") or job.get("started_at")
+        stage = info.get("message") or job.get("stage", "")
+        state = job.get("status", "Idle")
+        if info.get("checking") and not info.get("busy"):
+            state, stage, started = "Checking", "Contacting registry", None
+        elif running:
+            state = "Running"
+        elif job.get("error"):
+            stage = job["error"]
+        def stamp(t):
+            return esc(t[:19].replace("T", " ")) if t else "—"
+        rows.append(f'<tr><th>{name}</th><td>{stamp(info.get("checked_at"))}</td>'
+                    f'<td>{stamp(info.get("updated_at"))}</td><td>{stamp(started)}</td>'
+                    f'<td><strong>{esc(state)}</strong> · {esc(stage)}</td></tr>')
+    return ('<div class="scroll" id="engine-progress" role="status"><table><thead><tr><th>Engine</th>'
+            '<th>Checked UTC</th><th>Last successful update UTC</th><th>Started UTC</th><th>Activity</th>'
+            '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>')
+
+
 def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
           media_suggestions=(), media_jobs=(), comfy_url="", discovery=None, engine=None, search=None,
           hybrid_enabled=True, active_models=(), message="", media_query="", civitai=None,
@@ -6822,7 +6870,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
     for job in media_jobs:
         media_job_rows.append(f'<tr data-job-row="{esc(job.get("id"))}"><td>{esc(job["candidate_id"])}</td><td>{esc(job["status"])}</td>'
                               f'<td>{esc(job["stage"])}</td><td>{esc(job["error"])}</td></tr>')
-    refreshing = (refreshing or bool(media_installing) or discovery["status"] == "running"
+    refreshing = (refreshing or vllm.get("busy") or vllm.get("checking") or bool(media_installing) or discovery["status"] == "running"
                   or bool(engine.get("checking")) or bool(engine.get("busy")) or
                   bool(strata.get("checking")) or bool(strata.get("busy")) or bool(basalt.get("busy")))
     comfy_link = f'<a href="{esc(comfy_url)}">Open ComfyUI</a>' if comfy_url else "Open ComfyUI from the switcher"
@@ -6860,7 +6908,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                              f'data-recent-target="{tab}">{label}</button>'
                              for tab, label in zip(('all',) + MODEL_TABS[1:], ('All',) + MODEL_TAB_LABELS[1:]))
     system_panel = (hybrid_box + '<div class="overview-grid"><section class="card" id="hardware">' + hardware_line +
-                    '</section><section class="card" id="engine">' + engine_box + '</section></div>' + cpu_note +
+                    '</section><section class="card" id="engine">' + '<h2>Model engine updates</h2>' + engine_progress(engine, strata, vllm, basalt) + engine_box + '</section></div>' + cpu_note +
                     '<section class="card"><h2>Recently installed</h2><div class="recent-tab-list" aria-label="Installed model types">' + recent_buttons + '</div>'
                     '<div class="scroll"><table class="recent-install-table"><thead><tr><th>Type</th><th>Model</th><th>Installed</th><th>Status</th></tr></thead><tbody>' +
                     (''.join(recent_rows) if recent_rows else '<tr><td colspan="4">No switcher-managed models installed yet.</td></tr>') + '</tbody></table></div></section>' +
@@ -7511,6 +7559,52 @@ def ghcr_tag_digest():
     return digest
 
 
+def observe_helper(state, kind):
+    """Read Docker evidence without claiming a controller health check ran after a restart."""
+    job = state.get("job") or {}
+    if job.get("status") not in ("running", "interrupted"):
+        return state
+    try:
+        if kind == "strata":
+            if job.get("was_running"):
+                return state
+            start = dt.datetime.fromisoformat(job["started_at"].replace("Z", "+00:00")).timestamp()
+            helpers = docker_api("GET", "/containers/json?all=1")
+            names = [c["Id"] for c in helpers if c.get("Created", 0) >= int(start)
+                     and c.get("Command", "").removeprefix("docker-entrypoint.sh ") == "docker pull " + job["new_image"]
+                     and any(n.startswith("/local-ai-image-pull-") for n in c.get("Names", []))]
+            if not names:
+                return state
+            name = names[0]
+        else:
+            name = "local-ai-" + kind + "-update-" + job["id"][:12] + ("-apply" if kind == "engine" else "")
+        path = "/containers/" + name
+        info = docker_api("GET", path + "/json")
+        runtime = info["State"]
+        log = docker_stream_text(docker_api("GET", path + "/logs?stdout=1&stderr=1&tail=100"))
+        if runtime["Running"]:
+            layers = set(re.findall(r"([0-9a-f]{12}): Pull complete", log))
+            stage = "Docker helper running"
+            if layers:
+                stage += f" · {len(layers)} completed layers in recent output"
+            if "Recreat" in log:
+                stage = "Recreating engine containers"
+            return dict(state, busy=True, job=dict(job, status="running", stage=stage))
+        if job["status"] == "interrupted" and runtime.get("Status") == "exited":
+            finished = runtime["FinishedAt"][:19].replace("T", " ") + " UTC"
+            if runtime["ExitCode"]:
+                reason = next((s for s in ("crc32 mismatch", "no space left on device", "unauthorized",
+                                            "connection reset", "timeout") if s in log.lower()), "see Docker logs")
+                return dict(state, job=dict(job, status="failed", stage=f"Helper exited {finished} · {reason}"))
+            stage = "Helper finished " + finished + ". Controller verification interrupted."
+            if kind == "vllm" and "vLLM image applied" in log:
+                stage = "Image applied " + finished + ". Controller verification interrupted."
+            return dict(state, job=dict(job, stage=stage))
+    except (KeyError, RuntimeError, ValueError, OSError, TypeError):
+        pass
+    return state
+
+
 class EngineUpdates:
     def __init__(self, db_path, api_key):
         self.db_path = db_path
@@ -7578,7 +7672,9 @@ class EngineUpdates:
         with self.lock:
             result = {**self.check, "checking": self.checking, "busy": self.busy}
         result["job"] = self.latest_job()
-        return result
+        with self.connect() as db:
+            result["updated_at"] = db.execute("SELECT MAX(ended_at) FROM engine_jobs WHERE status='completed'").fetchone()[0]
+        return observe_helper(result, "engine")
 
     def check_async(self, force=False):
         with self.lock:
@@ -7785,9 +7881,10 @@ class StrataUpdates:
             result = {**self.check, "checking": self.checking, "busy": self.busy}
         with self.connect() as db:
             row = db.execute("SELECT * FROM strata_update_jobs ORDER BY started_at DESC LIMIT 1").fetchone()
+            result["updated_at"] = db.execute("SELECT MAX(ended_at) FROM strata_update_jobs WHERE status='completed'").fetchone()[0]
         result["job"] = dict(row) if row else None
         result["installed_models"] = sum(item.get("engine") == "strata" for item in self.manager.installed())
-        return result
+        return observe_helper(result, "strata")
 
     @staticmethod
     def registry_digest(tag):
@@ -7944,7 +8041,13 @@ class StrataUpdates:
 
 
 class BasaltUpdates:
-    def __init__(self):
+    def __init__(self, db_path=None):
+        self.db_path = db_path
+        self.updated_at = self.checked_at = self.started_at = None
+        if db_path:
+            with sqlite3.connect(db_path) as db:
+                db.execute("CREATE TABLE IF NOT EXISTS basalt_history (id INTEGER PRIMARY KEY, updated_at TEXT)")
+                self.updated_at = db.execute("SELECT MAX(updated_at) FROM basalt_history").fetchone()[0]
         self.lock = threading.Lock()
         self.busy = False
         self.checked = 0
@@ -7952,7 +8055,8 @@ class BasaltUpdates:
         self.message = "Check for a Basalt release."
 
     def status(self):
-        return dict(busy=self.busy, message=self.message, latest=self.latest)
+        return dict(busy=self.busy, message=self.message, latest=self.latest,
+                    checked_at=self.checked_at, updated_at=self.updated_at, started_at=self.started_at)
 
     def start(self, hardware, action):
         from engine_runtime import basalt_blocker
@@ -7969,6 +8073,7 @@ class BasaltUpdates:
             if action == "update" and not self.latest:
                 raise ValueError("Check Basalt releases first")
             self.busy = True
+            self.started_at = utc_now()
             self.message = "Building and testing Basalt…" if action == "update" else "Checking releases…"
             threading.Thread(target=self._run, args=(action,), daemon=True).start()
 
@@ -7979,10 +8084,15 @@ class BasaltUpdates:
                     tag = json.load(response)["tag_name"]
                 if not re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+", tag):
                     raise ValueError("Unexpected Basalt release tag")
+                self.checked_at = utc_now()
                 self.latest = tag
                 self.message = "Latest release " + tag
             else:
                 self._build(self.latest)
+                self.updated_at = utc_now()
+                if self.db_path:
+                    with sqlite3.connect(self.db_path) as db:
+                        db.execute("INSERT OR REPLACE INTO basalt_history VALUES(1,?)", (self.updated_at,))
                 self.message = "Built and checked " + self.latest + ". Switch away and back to load the update."
         except Exception as exc:
             self.message = "Basalt operation failed. " + str(exc)[:350]
@@ -8030,6 +8140,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from engine_updates import observe_helper
 from benchmarks import MODELS, docker_api, docker_stream_text
 
 
@@ -8101,8 +8212,9 @@ class VllmUpdates:
             result = {**self.check, "checking": self.checking, "busy": self.busy}
         with self.connect() as db:
             row = db.execute("SELECT * FROM vllm_update_jobs ORDER BY started_at DESC LIMIT 1").fetchone()
+            result["updated_at"] = db.execute("SELECT MAX(ended_at) FROM vllm_update_jobs WHERE status='completed'").fetchone()[0]
         result["job"] = dict(row) if row else None
-        return result
+        return observe_helper(result, "vllm")
 
     @staticmethod
     def local_image_id(image):
@@ -10438,9 +10550,20 @@ def declared_bases(info):
                 re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*", name, re.ASCII)))[:4]
 
 
+H3_REPO = "Comfy-Org/MiniMax-H3"
+H3_ASSETS = ("text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+             "vae/minimax_h3_video_vae_int8_convrot.safetensors")
+
+
+def h3_models(root):
+    return sorted(p.name for p in (root / "diffusion_models").glob("*.safetensors")
+                  if not p.is_symlink() and p.name.lower().startswith("minimax_h3_fl2va"))
+
+
 def family(text):
     text = text.lower()
     for pattern, label in (
+        (r"minimax[._ -]?h3", "MiniMax H3"),
         (r"wan[._ -]?2[._ -]?2", "Wan 2.2"),
         (r"wan[._ -]?2[._ -]?1", "Wan 2.1"),
         (r"sd[._ -]?xl|stable.diffusion.xl|xl[_.-]", "SDXL"),
@@ -10758,7 +10881,7 @@ class MediaManager:
                 if known["kind"].lower() == role:
                     yield known["files"], known.get("profile_role", role if role != "video" or known["id"] == "wan21-1b" else "manual")
                 continue
-            video = "video" in pipeline or re.search(r"wan[._ -]?2|ltx|hunyuanvideo|video|[it]2v|cogvideo|mochi", text + " " + " ".join(declared_bases(info)).lower())
+            video = "video" in pipeline or re.search(r"minimax[._ -]?h3|wan[._ -]?2|ltx|hunyuanvideo|video|[it]2v|cogvideo|mochi", text + " " + " ".join(declared_bases(info)).lower())
             inpaint = "inpaint" in text or "inpaint" in pipeline or "inpainting" in (info.get("tags") or [])
             if (role == "video") != bool(video):
                 continue
@@ -10769,6 +10892,10 @@ class MediaManager:
             if not video and (role == "inpainting") != inpaint:
                 continue
             if not video and not inpaint and not (pipeline or re.search(r"sdxl|xl|stable.diffusion|sd[._-]?[123]|flux|krea|image|aio|diffusion|checkpoint|pixart|chroma", text)):
+                continue
+            if video and name.lower().startswith("minimax_h3_fl2va") and name.endswith(".safetensors"):
+                yield (file(repo, source, "diffusion_models/" + name),
+                       *(file(H3_REPO, asset, asset) for asset in H3_ASSETS)), "video"
                 continue
             if re.fullmatch(r"wan2\.1_t2v_[A-Za-z0-9_.-]+\.safetensors", name, re.I):
                 yield (file(repo, source, "diffusion_models/" + name), *MEDIA_BY_ID["wan21-1b"]["files"][1:]), role
@@ -12001,6 +12128,32 @@ def wan21_workflow(prompt, width, height, frames, fps, steps,
     }
 
 
+H3_ENCODER = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+H3_VAE = "minimax_h3_video_vae_int8_convrot.safetensors"
+
+
+def h3_workflow(prompt, width, height, frames, steps, model_name):
+    def node(kind, **inputs):
+        return {"class_type": kind, "inputs": inputs}
+    return {
+        "1": node("UNETLoader", unet_name=model_name, weight_dtype="default"),
+        "2": node("CLIPLoader", clip_name=H3_ENCODER, type="minimax", device="default"),
+        "3": node("VAELoader", vae_name=H3_VAE),
+        "4": node("MiniMaxH3ImageToVideo", clip=["2", 0], vae=["3", 0], prompt=prompt,
+                  width=width, height=height, length=frames),
+        "5": node("RandomNoise", noise_seed=time.time_ns() % (2**53)),
+        "6": node("KSamplerSelect", sampler_name="res_multistep"),
+        "7": node("BasicScheduler", model=["1", 0], scheduler="simple", steps=steps, denoise=1.0),
+        "8": node("BasicGuider", model=["1", 0], conditioning=["4", 0]),
+        "11": node("SamplerCustomAdvanced", noise=["5", 0], guider=["8", 0], sampler=["6", 0],
+                   sigmas=["7", 0], latent_image=["4", 1]),
+        "12": node("LTXVSeparateAVLatent", av_latent=["11", 0]),
+        "9": node("VAEDecode", samples=["12", 0], vae=["3", 0]),
+        "10": node("SaveWEBM", images=["9", 0], filename_prefix="ai-switcher-video",
+                   codec="vp9", fps=24, crf=32),
+    }
+
+
 def video(job, update):
     request = job["request"]
     prompt = request.get("prompt")
@@ -12010,21 +12163,27 @@ def video(job, update):
     if model_name == "wan21-1b":
         model_name = "wan2.1_t2v_1.3B_fp16.safetensors"
     if (not isinstance(model_name, str) or Path(model_name).name != model_name or
-            not model_name.lower().startswith("wan2.1_t2v_") or not model_name.endswith(".safetensors")):
-        raise ValueError("Choose an installed Wan 2.1 text-to-video model")
+            not model_name.lower().startswith(("wan2.1_t2v_", "minimax_h3_fl2va")) or not model_name.endswith(".safetensors")):
+        raise ValueError("Choose an installed Wan 2.1 or MiniMax H3 video model")
     width, height, frames, fps, steps = (request.get(key) for key in
                                         ("width", "height", "frames", "fps", "steps"))
-    if (any(type(value) is not int for value in (width, height, frames, fps, steps)) or
-            (width, height) not in ((512, 512), (832, 480)) or
-            frames not in (17, 33, 49, 81) or fps not in (8, 16, 24) or
-            not 1 <= steps <= 50):
-        raise ValueError("Choose 512x512 or 832x480, 17/33/49/81 frames, 8/16/24 fps, and 1–50 steps")
+    h3 = model_name.lower().startswith("minimax_h3_")
+    if any(type(value) is not int for value in (width, height, frames, fps, steps)) or not 1 <= steps <= 50:
+        raise ValueError("Video parameters must be integers with 1–50 steps")
+    if h3:
+        if (width, height) not in ((320, 192), (512, 512), (832, 480)) or not 5 <= frames <= 175 or fps != 24:
+            raise ValueError("MiniMax H3 supports 320x192, 512x512 or 832x480, 5–175 frames at 24 fps")
+        frames += (5 - frames) % 17
+        companions = ("text_encoders/" + H3_ENCODER, "vae/" + H3_VAE)
+        workflow = h3_workflow(prompt, width, height, frames, steps, model_name)
+    else:
+        if (width, height) not in ((512, 512), (832, 480)) or frames not in (17, 33, 49, 81) or fps not in (8, 16, 24):
+            raise ValueError("Choose 512x512 or 832x480, 17/33/49/81 frames, 8/16/24 fps, and 1–50 steps")
+        companions = ("text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "vae/wan_2.1_vae.safetensors")
+        workflow = wan21_workflow(prompt, width, height, frames, fps, steps, model_name)
     model_dir = Path(os.environ.get("COMFY_MODEL_DIR", "/app/media_models"))
-    files = ("diffusion_models/" + model_name,
-             "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "vae/wan_2.1_vae.safetensors")
-    if not all((model_dir / name).is_file() for name in files):
-        raise ValueError("Install the complete Wan 2.1 T2V 1.3B bundle in ComfyUI")
-    workflow = wan21_workflow(prompt, width, height, frames, fps, steps, model_name)
+    if not all((model_dir / name).is_file() for name in ("diffusion_models/" + model_name, *companions)):
+        raise ValueError("Install the complete video bundle in ComfyUI")
     private = bool(request.get("_private"))
     if private:
         workflow["10"] = {"class_type": "AISwitcherPrivateVideoResult",
@@ -12190,7 +12349,7 @@ def controller(action, ident):
     request = urllib.request.Request(CONTROLLER + "/multimodal/" + action, data=body,
                                      headers={"Authorization": "Bearer " + TOKEN,
                                               "Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=180) as response:
+    with urllib.request.urlopen(request, timeout=600 if action == "release" else 180) as response:
         return json.load(response)
 
 
@@ -12378,12 +12537,16 @@ class Handler(BaseHTTPRequestHandler):
                 request.setdefault("steps", 22)
             if kind == "video":
                 if not profile.get("video_model"):
-                    raise ValueError("Install a complete Wan video bundle and select it in Task profiles")
+                    raise ValueError("Install a supported video bundle and select it in Task profiles")
                 request.setdefault("model", profile.get("video_model"))
                 if request["model"] != profile.get("video_model"):
                     raise ValueError("Select the video model in the active profile")
                 request.setdefault("width", 512)
                 request.setdefault("height", 512)
+                if request["model"].lower().startswith("minimax_h3"):
+                    request.setdefault("fps", 24)
+                    request.setdefault("frames", 56)
+                    request.setdefault("steps", 20)
                 request.setdefault("frames", 33)
                 request.setdefault("fps", 16)
                 request.setdefault("steps", 30)
@@ -12564,9 +12727,15 @@ def select_task_models(data_root, media_root):
                        lambda name: "inpaint" in name.lower()))
     complete_video = all((media_root / item).is_file() for item in
                          ("text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "vae/wan_2.1_vae.safetensors"))
-    video_model = (_choice(diffusion, (active.get("video_model"), video.get("video_model"),
-                                      *sorted(path.name for path in diffusion.glob("wan2.1_t2v_*.safetensors"))),
-                           lambda name: name.lower().startswith("wan2.1_t2v_")) if complete_video else None)
+    h3_ready = all((media_root / name).is_file() for name in
+                   ("text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+                    "vae/minimax_h3_video_vae_int8_convrot.safetensors"))
+    def supported(name):
+        return ((complete_video and name.lower().startswith("wan2.1_t2v_")) or
+                (h3_ready and name.lower().startswith("minimax_h3_fl2va")))
+    video_model = _choice(diffusion, (active.get("video_model"), video.get("video_model"),
+                          *sorted((p.name for p in diffusion.glob("*.safetensors") if supported(p.name)),
+                                  key=lambda n: (not n.startswith("wan"), n))), supported)
     asr_choices = ((active.get("asr_model"), documents.get("asr_model"), audio.get("asr_model"), "tiny")
                    if active.get("asr_models") else
                    (documents.get("asr_model"), audio.get("asr_model"), active.get("asr_model"), "tiny"))
@@ -12718,7 +12887,7 @@ def recommend(hardware, modes, media_ready, worker_enabled, checkpoints=(), curr
                      "reason": ("Ready to configure" if available else
                                 "Enable multimodal workers in the installer" if not worker_enabled else
                                 "Install ComfyUI and an image checkpoint" if ident == "creative" else
-                                "Install ComfyUI and the Wan 2.1 T2V 1.3B bundle from Find models")})
+                                "Install ComfyUI and a Wan 2.1 or MiniMax H3 video bundle from Find models")})
     return rows
 
 
@@ -12932,7 +13101,7 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
              row["image_edit_checkpoints"], row["image_edit_checkpoint"], str,
              "Install an inpainting checkpoint"),
             ("Video model", "Text-to-video jobs", "video_model", row["video_models"],
-             row["video_model"], str, "Install a complete Wan video bundle"),
+             row["video_model"], lambda n: ("MiniMax H3 · " if n.lower().startswith("minimax_h3") else "") + n, "Install a complete Wan or MiniMax H3 bundle"),
             ("Transcription model", "Speech-to-text jobs", "asr_model", row["asr_models"],
              row["asr_model"], lambda mode: "Whisper " + mode, "Enable the audio worker"),
             ("Speech generation", "Text-to-speech jobs", "tts_model", row["tts_models"],
