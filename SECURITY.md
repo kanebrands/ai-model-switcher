@@ -6,7 +6,11 @@ The installer generates API, WebUI, terminal, switcher, and CSRF secrets on the 
 
 The default API URL uses HTTP on a private LAN address. Bearer keys sent through HTTP are visible to anyone able to observe that traffic. If access is needed beyond a trusted LAN, place a properly configured HTTPS reverse proxy in front of the API and restrict firewall access. Do not expose the switcher, ComfyUI, Docker socket, or model backends directly to the internet.
 
-Hugging Face search accepts public model repositories but installs only verified standalone GGUF weight files. The controller pins the download to a repository commit and verifies the downloaded SHA256. It does not execute repository scripts. The optional memory-fit override can cause a model to fail to load or exhaust available memory; it does not bypass disk-space or integrity checks.
+The [language engines](docs/OPERATIONS.md#language-engines) are llama.cpp, Gufo, Strata, vLLM and Basalt. Keep backend ports internal. Gufo ignores API keys, so publishing its port directly would bypass gateway authentication and client limits. Restrict access to the internal Docker network to trusted services.
+
+Hugging Face language downloads support single and sharded GGUF, native Strata packs, Basalt packs and supported Safetensors snapshots. The controller pins a repository revision, checks weight hashes and validates metadata sizes. It excludes custom repository Python code. Checksums verify the download against its source. Choose publishers you trust. The optional memory override can exhaust available memory and does not bypass disk or integrity checks.
+
+Keep Civitai download credentials out of shared logs and backups intended for distribution. Private media jobs use temporary in-memory storage. Review [private mode limitations](docs/MULTIMODAL.md#task-api) before using sensitive inputs.
 
 The controller has access to the Docker socket so it can switch and update containers. Treat access to the switcher as administrative access to this host. Use the generated Basic Auth password and restrict network access to trusted operators.
 

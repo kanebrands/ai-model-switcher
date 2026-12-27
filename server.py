@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from benchmarks import BenchmarkManager, MODELS
 import benchmark_views
 from model_catalog import BY_ID, ModelManager, model_display_name
-from engine_runtime import parse_prometheus, strata_image
+from engine_runtime import GUFO_IMAGE, parse_prometheus, strata_image
 from media_catalog import MediaManager, MEDIA_BY_ID, H3_ASSETS, h3_models
 from catalog_discovery import CatalogDiscovery
 from civitai_catalog import CivitaiCatalog
@@ -386,15 +386,16 @@ def switch(target, internal=False, engine=None):
         backup = None
         change_requested = False
         started_here = False
-        if engine is None and target.startswith("hf-") and active_engine(target) == "basalt":
-            engine = "basalt"
+        if engine is None and target.startswith("hf-") and active_engine(target) in ("basalt", "gufo"):
+            engine = active_engine(target)
         if engine is not None and target.startswith("hf-"):
             row = next((item for item in MODEL_MANAGER.installed() if item["candidate_id"] == target[3:]), None)
             if not row or engine not in model_views.selectable_engines(row, MODEL_MANAGER.hardware()):
                 raise ValueError("The selected model does not support that engine on this host")
             change_requested = row["engine"] != engine
             if row["engine"] != engine:
-                image = (MODEL_MANAGER.selected_strata_image(MODEL_MANAGER.hardware()) if engine == "strata" else
+                image = (GUFO_IMAGE if engine == "gufo" else
+                         MODEL_MANAGER.selected_strata_image(MODEL_MANAGER.hardware()) if engine == "strata" else
                          MODEL_MANAGER.runtime_image(row["format"], row["runtime"]))
                 MODEL_MANAGER._ensure_image(image)
         elif engine is not None and engine != active_engine(target):
@@ -421,12 +422,16 @@ def switch(target, internal=False, engine=None):
             if not running(start_name):
                 docker("POST", f"/containers/{start_name}/start")
                 started_here = True
-            if change or (started_here and target.startswith("hf-") and active_engine(target) in ("strata", "basalt")):
+            if change or (started_here and target.startswith("hf-") and active_engine(target) in ("gufo", "strata", "basalt")):
                 for _ in range(180):
                     state = workload_state(start_name)
                     if state.startswith(("exited", "dead")):
                         raise RuntimeError("Selected engine exited while loading the model")
                     try:
+                        if engine == "gufo":
+                            with urllib.request.urlopen("http://" + start_name + ":8080/ready", timeout=4) as response:
+                                if json.load(response).get("status") != "ready":
+                                    raise ValueError("Gufo is loading")
                         if active_engine(target) == "basalt":
                             health = urllib.request.Request("http://" + start_name + ":8080/health",
                                 headers={"Authorization": "Bearer " + MODEL_MANAGER.api_key})
@@ -437,7 +442,9 @@ def switch(target, internal=False, engine=None):
                                                          headers={"Authorization": "Bearer " + MODEL_MANAGER.api_key})
                         with urllib.request.urlopen(request, timeout=4) as response:
                             data = json.load(response)
-                        if any(isinstance(item, dict) and item.get("id") for item in data.get("data", [])):
+                        if any(isinstance(item, dict) and item.get("id") and
+                               (engine != "gufo" or item["id"] == MODELS[target][0])
+                               for item in data.get("data", [])):
                             break
                     except (OSError, ValueError, KeyError):
                         pass
@@ -511,7 +518,7 @@ def active_engine(mode=None):
 def engine_metrics_snapshot():
     mode = active_mode()
     engine = active_engine(mode)
-    if engine not in ("strata", "llama_cpp", "vllm"):
+    if engine not in ("gufo", "strata", "llama_cpp", "vllm"):
         return {"engine": None, "metrics": {}, "status": "No active language engine"}
     name = MODELS[mode][1]
     port = "8000" if engine == "vllm" else "8080"
@@ -653,7 +660,7 @@ def active_server_slots():
             env = dict(item.split("=", 1) for item in config.get("Env", []) if "=" in item)
             return max(1, int(env["PARALLEL"]))
         command = config["Cmd"]
-        for flag in ("--parallel", "--max-num-seqs"):
+        for flag in ("--parallel", "--max-num-seqs", "--sessions"):
             if flag in command:
                 return max(1, int(command[command.index(flag) + 1]))
     except (RuntimeError, KeyError, ValueError, IndexError):
@@ -821,7 +828,7 @@ class Handler(BaseHTTPRequestHandler):
                               '<span><a href="/profiles">Choose a profile</a> to assign models for text, image, video, and audio tasks.</span></div>')
         selected_mode = snapshot.get("mode") if snapshot.get("mode") in model_labels else next(iter(model_labels), None)
         managed_by_mode = {"hf-" + item["candidate_id"]: item for item in managed}
-        engine_labels = {"basalt": "Basalt", "llama_cpp": "llama.cpp", "strata": "Strata", "vllm": "vLLM"}
+        engine_labels = {"gufo": "Gufo", "basalt": "Basalt", "llama_cpp": "llama.cpp", "strata": "Strata", "vllm": "vLLM"}
         def engine_choice(which):
             item = managed_by_mode.get(which)
             if item:
@@ -829,7 +836,7 @@ class Handler(BaseHTTPRequestHandler):
                 return choices, item.get("engine") or choices[0]
             current = active_engine(which)
             return (current,), current
-        available_engines = tuple(name for name in ("llama_cpp", "strata", "basalt", "vllm")
+        available_engines = tuple(name for name in ("llama_cpp", "gufo", "strata", "basalt", "vllm")
                                   if any(name in engine_choice(which)[0] for which in model_labels))
         selected_engine = engine_choice(selected_mode)[1] if selected_mode else (available_engines[0] if available_engines else "")
         model_options = "".join(
@@ -929,9 +936,9 @@ class Handler(BaseHTTPRequestHandler):
             all_usage_panel = sharing_views.usage_panel(all_usage, "all API keys", embedded=True, action="/")
         gpu_present = any(available_builtin(item) for item in ('llm','qwen4b','huihui','flint-iq4','flint-q3','deepseek','qwen38','gemma4','vision','media'))
         engine_name = active_engine()
-        engine_panel = (f'<div class="engine-metrics" data-engine-metrics data-engine="{h(engine_name)}"><h2>{h({"strata": "Strata", "llama_cpp": "llama.cpp", "vllm": "vLLM"}.get(engine_name))} engine metrics</h2>'
+        engine_panel = (f'<div class="engine-metrics" data-engine-metrics data-engine="{h(engine_name)}"><h2>{h({"gufo": "Gufo", "strata": "Strata", "llama_cpp": "llama.cpp", "vllm": "vLLM"}.get(engine_name))} engine metrics</h2>'
                         '<p class="note" data-engine-status>Reading engine metrics…</p><div class="engine-metric-grid" data-engine-values></div></div>'
-                        if engine_name in ("strata", "llama_cpp", "vllm") else '')
+                        if engine_name in ("gufo", "strata", "llama_cpp", "vllm") else '')
         gpu_card = ('<section class="card">' +
                     ('<h2>Live GPU status</h2><p class="gpu-note">GPU use and VRAM use over recent samples. Temperature and power are current readings. This panel refreshes every five seconds without reloading the switcher controls.</p><iframe class="gpu-frame" src="/gpu/graph" title="Live GPU utilization and memory graph" loading="lazy"></iframe>' if gpu_present else '<h2>API usage</h2>')
                     + engine_panel + all_usage_panel + '</section>')
@@ -1348,7 +1355,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(model_id) != 1 or not 1 <= len(model_id[0]) <= 256:
                 self.send_error(400, "Invalid model")
                 return
-            if selected_engine and (len(selected_engine) != 1 or selected_engine[0] not in ("llama_cpp", "strata", "basalt", "vllm", "comfyui", "unknown")):
+            if selected_engine and (len(selected_engine) != 1 or selected_engine[0] not in ("llama_cpp", "gufo", "strata", "basalt", "vllm", "comfyui", "unknown")):
                 self.send_error(400, "Invalid engine")
                 return
             runs = BENCHMARKS.model_runs(model_id[0], selected_engine[0] if selected_engine else None)
@@ -2203,7 +2210,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("Invalid model")
                     selected_engine = fields.get("engine", [])
                     if selected_engine and (len(selected_engine) != 1 or selected_engine[0] not in
-                                            ("llama_cpp", "strata", "basalt", "vllm", "comfyui", "unknown")):
+                                            ("llama_cpp", "gufo", "strata", "basalt", "vllm", "comfyui", "unknown")):
                         raise ValueError("Invalid engine")
                     deleted = BENCHMARKS.delete_model(model_id[0], selected_engine[0] if selected_engine else None)
                 else:
@@ -2388,8 +2395,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             choice = fields.get("engine", [])
-            if choice and (len(choice) != 1 or choice[0] not in ("llama_cpp", "strata", "basalt", "vllm")):
-                raise ValueError("Choose llama.cpp, Strata, or vLLM")
+            if choice and (len(choice) != 1 or choice[0] not in ("llama_cpp", "gufo", "strata", "basalt", "vllm")):
+                raise ValueError("Choose llama.cpp, Gufo, Basalt, Strata, or vLLM")
             switch(mode, engine=choice[0] if choice else None)
             self._page(f"Start requested for {mode}. Refresh status before opening the service.")
         except Exception as exc:

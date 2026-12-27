@@ -39,7 +39,7 @@ def context_flag(command):
 
 
 def parallel_slots(command):
-    for flag in ("--parallel", "--max-num-seqs"):
+    for flag in ("--parallel", "--max-num-seqs", "--sessions"):
         if flag in command:
             return int(command[command.index(flag) + 1])
     return 1
@@ -95,7 +95,7 @@ class ContextTuner:
                 continue
             try:
                 inspect = docker_api("GET", "/containers/" + container + "/json")
-                if inspect["Config"].get("Labels", {}).get("local-ai.engine") in ("strata", "basalt"):
+                if inspect["Config"].get("Labels", {}).get("local-ai.engine") in ("gufo", "strata", "basalt"):
                     env = dict(item.split("=", 1) for item in inspect["Config"].get("Env", []) if "=" in item)
                     tokens, slots = int(env["CONTEXT"]), int(env["PARALLEL"])
                 else:
@@ -123,7 +123,7 @@ class ContextTuner:
         if not inspect["State"].get("Running"):
             return None
         engine = inspect["Config"].get("Labels", {}).get("local-ai.engine")
-        if engine in ("strata", "basalt"):
+        if engine in ("gufo", "strata", "basalt"):
             env = dict(item.split("=", 1) for item in inspect["Config"].get("Env", []) if "=" in item)
             tokens = int(env["CONTEXT"])
             slots = int(env.get("PARALLEL", 1))
@@ -194,7 +194,7 @@ class ContextTuner:
             try:
                 inspect = docker_api("GET", "/containers/" + current["container"] + "/json")
                 health = (inspect["State"].get("Health") or {}).get("Status")
-                if current.get("engine") in ("strata", "basalt"):
+                if current.get("engine") in ("gufo", "strata", "basalt"):
                     env = dict(item.split("=", 1) for item in inspect["Config"].get("Env", []) if "=" in item)
                     actual = int(env["CONTEXT"])
                 else:

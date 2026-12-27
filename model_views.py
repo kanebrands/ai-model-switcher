@@ -7,7 +7,7 @@ from benchmark_views import shell
 from media_catalog import family
 from hybrid_memory import memory_plan
 from model_catalog import BY_ID, ModelManager, model_display_name, preferred_alias
-from engine_runtime import BASALT_IMAGE, basalt_blocker, strata_family, strata_image
+from engine_runtime import GUFO_IMAGE, gufo_supports, gufo_blocker, BASALT_IMAGE, basalt_blocker, strata_family, strata_image
 
 MODEL_TABS = ("system", "language", "image", "inpainting", "video", "transcription", "speech")
 MODEL_TAB_LABELS = ("System", "Language", "Image", "Inpainting", "Video", "Transcription", "Speech")
@@ -68,6 +68,8 @@ def compatible_engines(item, hardware=None, engine_images=()):
         names = ("vLLM",)
     elif fmt.startswith("gguf"):
         names = ("llama.cpp",)
+        if "gufo" in selectable_engines(item, hardware):
+            names += ("Gufo",)
         filename = item.get("filename") or item.get("file") or ""
         if fmt == "gguf" and strata_family(item.get("repo", ""), filename, fmt):
             try:
@@ -79,7 +81,7 @@ def compatible_engines(item, hardware=None, engine_images=()):
     else:
         return "Engine compatibility unknown"
     runtime = item.get("runtime", "gpu")
-    expected = {"llama.cpp": ModelManager.runtime_image("gguf", runtime),
+    expected = {"Gufo": GUFO_IMAGE, "llama.cpp": ModelManager.runtime_image("gguf", runtime),
                 "vLLM": ModelManager.runtime_image("safetensors", runtime)}
     def present(name):
         return ("strata-selected" in engine_images if name == "Strata" else
@@ -113,6 +115,8 @@ def selectable_engines(item, hardware=None):
     if not model_format.startswith("gguf"):
         return ()
     choices = ["llama_cpp"]
+    if not gufo_blocker(hardware or {}) and gufo_supports(item.get("repo", ""), item.get("filename") or item.get("file", ""), model_format):
+        choices.append("gufo")
     if model_format == "gguf" and strata_family(item.get("repo", ""), item.get("filename", ""), "gguf"):
         try:
             strata_image(hardware or {})
@@ -195,7 +199,8 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
     rows = []
     for item in search["items"][(search_page - 1) * page_size:search_page * page_size]:
         installed_here = item["id"] in installed_ids or (item["repo"], item["sha256"]) in installed_files
-        needs_engine = (item.get("runtime") == "gpu" and item.get("format", "gguf").startswith("gguf") and
+        gufo_install = item.get("preferred_engine") == "gufo"
+        needs_engine = (not gufo_install and item.get("runtime") == "gpu" and item.get("format", "gguf").startswith("gguf") and
                         item.get("min_engine_build", 0) > engine_build)
         busy = item["id"] in installing
         fit = bool(item.get("fits"))
@@ -208,6 +213,9 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
         override = ('' if fit else
                     '<label class="note"><input type="checkbox" name="override_fit" value="1" required> '
                     'Try anyway; loading may fail or use swap and run slowly</label><br>')
+        if gufo_install and "gufo" not in selectable_engines(item, hardware):
+            disabled, override = " disabled", ""
+            state = gufo_blocker(hardware or {}) or "Gufo compatibility changed. Search again."
         if item.get("format") == "basalt":
             reason = basalt_blocker(hardware or {}) or ("Build Basalt on System first" if BASALT_IMAGE not in engine_images else
                      "GPU placement required" if item.get("runtime") != "gpu" else "")
@@ -221,9 +229,10 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
         if item.get("quantization"):
             variant += " / " + item["quantization"].upper()
         file_label = item["file"] + (f' ({len(item["files"])} files)' if len(item.get("files", [])) > 1 else "")
-        runtime_label = ("Basalt GPU" if item.get("format") == "basalt" else "Strata GPU" if item.get("format") == "strata-pack" else
+        runtime_label = ("Gufo · shared RAM" if gufo_install else
+                         "Basalt GPU" if item.get("format") == "basalt" else "Strata GPU" if item.get("format") == "strata-pack" else
                          item.get("runtime", "gpu").upper())
-        if item.get("hybrid_used"):
+        if item.get("hybrid_used") and not gufo_install:
             runtime_label += f' + RAM (est. {item.get("ram_needed_gib", "?")} GiB)'
         rows.append(f'<tr><td><a href="https://huggingface.co/{esc(item["repo"])}" target="_blank" rel="noopener noreferrer">'
                     f'{esc(item["repo"])}</a><small class="note model-meta">Compatible engines: {esc(compatible_engines(item, hardware, engine_images))}</small></td><td>{esc(variant)}<br>{esc(file_label)}</td><td>{esc(item["size_gb"])} GB</td>'
@@ -242,10 +251,10 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
     search_engine = search.get("engine") or "any"
     engine_options = ''.join(f'<option value="{value}"{" selected" if search_engine == value else ""}>{label}</option>'
                              for value, label in (("any", "Any engine"), ("llama_cpp", "llama.cpp"),
-                                                  ("strata", "Strata"), ("basalt", "Basalt"), ("vllm", "vLLM")))
+                                                  ("gufo", "Gufo"), ("strata", "Strata"), ("basalt", "Basalt"), ("vllm", "vLLM")))
     installed_rows = []
     for item in installed:
-        assistance = "Managed by Basalt" if item.get("format") == "basalt" else "Enabled" if item.get("hybrid_enabled", 1) else "Disabled"
+        assistance = "Unified memory" if item.get("engine") == "gufo" else "Managed by Basalt" if item.get("format") == "basalt" else "Enabled" if item.get("hybrid_enabled", 1) else "Disabled"
         if item.get("cpu_offload_gb"):
             assistance += f' · {item["cpu_offload_gb"]} GiB vLLM offload'
         plan = memory_plan(hardware or {}, item["size"], item.get("format", "gguf"), hybrid_enabled)
@@ -253,7 +262,7 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
                    plan["hybrid_enabled"] != bool(item.get("hybrid_enabled", 1)) or
                    plan["offload_gb"] != item.get("cpu_offload_gb", 0))
         apply_form = ""
-        if differs and item.get("format") != "basalt":
+        if differs and item.get("format") != "basalt" and item.get("engine") != "gufo":
             override = ('' if plan["fits"] else
                         '<label class="note"><input type="checkbox" name="override_fit" value="1" required> Try anyway</label> ')
             apply_form = (f'<details class="model-action-panel"><summary>Update memory setting</summary>'
@@ -262,20 +271,21 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
                           f'<input type="hidden" name="candidate" value="{esc(item["candidate_id"])}">'
                           f'{override}<button type="submit">Apply saved preference</button></form></details>')
         installed_rows.append(f'<tr><td>{installed_model_identity(item, hardware, engine_images)}</td>'
-                              f'<td>{"STRATA / GPU" if item.get("format") == "strata-pack" else esc(item.get("format", "gguf").upper()) + " / " + esc(item.get("runtime", "gpu").upper())}</td>'
+                              f'<td>{"Gufo / AMD" if item.get("engine") == "gufo" else "STRATA / GPU" if item.get("format") == "strata-pack" else esc(item.get("format", "gguf").upper()) + " / " + esc(item.get("runtime", "gpu").upper())}</td>'
                               f'<td>{esc(assistance)}</td>'
                               f'<td><div class="model-actions">{activate_form(item, csrf, hardware)}'
                               f'{apply_form}{rename_form(item, csrf, installed, active_models)}'
                               f'{uninstall_form(item, csrf, active_models)}</div></td></tr>')
     return (f'<section class="card" id="specific-search"><h2>Search Hugging Face models by name or engine</h2>'
             '<p>Search by model name, publisher, exact owner/repository ID, or a Hugging Face repository URL. '
-            'Choose Basalt to browse .basalt files or filter by filename, model, or publisher. Choose Strata and leave the text box blank to browse its recognized model families, including Qwen4 native packs; enter Qwen or unsloth to refine that list. '
-            'The engine filter shows candidates the switcher can stage on detected hardware, not a successful engine load test. '
-            'Broad Strata searches inspect up to 120 popular GGUF repositories and show up to 200 verified variants; use a name or publisher to find others. '
-            'Without an engine filter, search lists complete GGUF shard sets, single-file GGUF, verified Qwen4 Strata packs, and Safetensors repositories with standard tokenizer and configuration files. '
+            'Leave the query blank with Gufo, Strata or Basalt to browse supported variants. '
+            'On AMD Strix and Gorgon, choose Gufo to install with that engine or refine by publisher, model or quantization. '
+            'Any engine prioritizes Gufo matches on those hosts and stages ordinary GGUF downloads with llama.cpp. '
+            'The installed row lets you switch compatible files between engines. '
+            'Compatibility is an estimate until you activate the model. '
             'A model is downloaded only after you choose Install. The memory estimate reserves space for serving and the host; '
             'you can explicitly try a model that exceeds this estimate. Disk capacity and SHA256 verification still apply. '
-            'NVIDIA uses CUDA, AMD and Intel use Vulkan for GGUF where render devices are available, and CPU inference remains available. '
+            'llama.cpp supports CUDA, Vulkan and CPU. Gufo uses AMD unified memory. Strata also supports native Qwen4 packs. Basalt needs a compatible Blackwell GPU and a version 2 pack. '
             'Safetensors uses vLLM on NVIDIA or CPU; AWQ and GPTQ support depends on the engine and model architecture. '
             'Loading, context, and speed are unverified until the model runs. Try anyway overrides the memory estimate only; '
             'it cannot make an unsupported engine or missing files work. Gated models and projector files are excluded. '
@@ -389,7 +399,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                   'For NVIDIA Safetensors, vLLM receives an estimated CPU weight offload budget. '
                   'This can make larger models load, but each request may move weights across the GPU connection and run much slower. '
                   'The switcher reserves RAM for Ubuntu and GPU memory for serving; actual fit and speed are verified only when you activate and test a model. '
-                  'Disabling this preference selects CPU inference for models estimated too large for GPU memory. '
+                  'For discrete GPUs, disabling assistance selects CPU inference if the model exceeds the GPU budget. Gufo uses unified memory and Basalt manages its own placement. '
                   'This preference affects new installs. Apply it to an installed model using the control in that model’s row below.</p>'
                   f'<form method="post" action="/models/hybrid"><input type="hidden" name="token" value="{esc(csrf)}">'
                   f'<label><input type="checkbox" name="enabled" value="1"{" checked" if hybrid_enabled else ""}> '
@@ -420,7 +430,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                   'The previous image is restored if the active model does not become ready. '
                   'Models installed from discoveries use the updated engine when next activated after switching away. '
                   'This check is for llama.cpp CUDA 13 regardless of which engine is active. '
-                  'Strata, vLLM, and ComfyUI are not changed by this button.</p>'
+                  'This button updates only the llama.cpp CUDA 13 image.</p>'
                   f'<form method="post" action="/models/engine/check"><input type="hidden" name="token" value="{esc(csrf)}">'
                   '<button type="submit">Check engine updates now</button></form>' + engine_action
                   + (f'<p>Latest update job: <strong>{esc(engine_job.get("status"))}</strong> · {esc(engine_job.get("stage"))}'
@@ -449,6 +459,12 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                    '<button type="submit">Check Strata updates</button></form>' + strata_action +
                    (f'<p>Latest Strata update: <strong>{esc(strata_job.get("status"))}</strong> · '
                     f'{esc(strata_job.get("stage"))} · {esc(strata_job.get("error"))}</p>' if strata_job else '') + '</div>')
+    if not gufo_blocker(hardware):
+        status = "Installed" if GUFO_IMAGE in engine_images else "Downloads on first activation"
+        engine_box += (f'<div class="strata-updates"><h3>Gufo · AMD Ryzen AI</h3><p>{status} · {esc(GUFO_IMAGE)} · '
+                       f'{esc(", ".join(hardware["gufo_devices"].values()))}</p>'
+                       '<p>Choose Gufo under Language to install compatible GGUF files. This release pins the Gufo version and provides no separate update button. '
+                       'The GPU shares system memory. Allow space for the host and context.</p></div>')
     basalt = basalt or {}
     reason = basalt_blocker(hardware)
     installed_tag = next((ref.split(":", 1)[1] for ref in engine_images if ref.startswith("basalt-version:")), "")
@@ -483,7 +499,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                    'Applying an update can briefly interrupt an active installer vLLM model; readiness is checked and the previous image is restored if it fails. '
                    'Switcher-installed Safetensors models use the updated image when next activated. '
                    'An active switcher-installed model continues on its current image until you switch away and back. '
-                   'This does not update llama.cpp, Strata, or ComfyUI.</p>'
+                   'Other engines retain their current images.</p>'
                    f'<form method="post" action="/models/vllm/check"><input type="hidden" name="token" value="{esc(csrf)}">'
                    '<button type="submit">Check vLLM updates</button></form>' + vllm_action +
                    (f'<p>Latest vLLM update: <strong>{esc(vllm_job.get("status"))}</strong> · '

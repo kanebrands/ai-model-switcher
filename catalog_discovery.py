@@ -11,7 +11,7 @@ import urllib.request
 import uuid
 from model_artifacts import artifact_sets, SAFE_PATH
 from hybrid_memory import memory_plan
-from engine_runtime import strata_family, strata_image
+from engine_runtime import GUFO_MODELS, gufo_supports, gufo_blocker, strata_family, strata_image
 
 
 AUTHORS = ("bartowski", "unsloth", "mradermacher")
@@ -20,7 +20,7 @@ MAX_RESULTS = 10
 SEARCH_RESULTS = 200
 STRATA_REPO_LIMIT = 120
 STRATA_SEARCH_TERMS = ("Qwen4-35B-A3B-Strata", "Qwen3.6-35B-A3B", "Qwen3.8-Flash-Next", "Inkling-2-Mini")
-SEARCH_ENGINES = ("any", "basalt", "llama_cpp", "strata", "vllm")
+SEARCH_ENGINES = ("any", "gufo", "basalt", "llama_cpp", "strata", "vllm")
 REPO_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}"
 MIN_ENGINE_BUILD = {"inkling-2-mini": 12600}
 
@@ -38,6 +38,16 @@ def candidate_id(repo, filename):
     return "discovered-" + hashlib.sha256((repo + "/" + filename).encode()).hexdigest()[:16]
 
 
+def gufo_matches(repo, filename, query):
+    """Match publisher, model and quantization, including punctuation-free names."""
+    if re.fullmatch(REPO_PATTERN, query):
+        return repo.casefold() == query.casefold()
+    def compact(text):
+        return re.sub(r"[^a-z0-9]", "", text.casefold())
+    target = compact(repo + " " + filename)
+    return all(compact(term) in target for term in query.split())
+
+
 def normalize_search(value):
     value = value.strip()
     if value.startswith("https://huggingface.co/"):
@@ -50,7 +60,7 @@ def normalize_search(value):
 
 
 def verified_ggufs(siblings):
-    """Only standalone GGUF weights with a verifiable Hub LFS digest are installable."""
+    """List standalone GGUF files with Hub LFS digests. Full search uses artifact_sets for bundles."""
     files = []
     for row in siblings:
         name = row.get("rfilename", "")
@@ -147,8 +157,8 @@ class CatalogDiscovery:
         if engine not in SEARCH_ENGINES:
             raise ValueError("Choose a supported engine filter")
         query = normalize_search(query) if query.strip() else ""
-        if not query and engine not in ("strata", "basalt"):
-            raise ValueError("Enter a model or repository, or choose Strata or Basalt to browse compatible families")
+        if not query and engine not in ("gufo", "strata", "basalt"):
+            raise ValueError("Enter a model or repository, or choose Gufo, Strata or Basalt to browse compatible families")
         with self.lock:
             if self.busy:
                 raise RuntimeError("Another Hugging Face search is running")
@@ -166,7 +176,12 @@ class CatalogDiscovery:
             hybrid_enabled = self.model_manager.hybrid_enabled()
             if engine == "strata":
                 strata_image(hardware)  # No Strata container is available for some GPUs and CPU-only hosts.
-            if query and re.fullmatch(REPO_PATTERN, query):
+            if engine == "gufo":
+                if gufo_blocker(hardware):
+                    raise ValueError(gufo_blocker(hardware))
+                repos = [{"id": repo} for repo, names in GUFO_MODELS.items()
+                         if any(gufo_matches(repo, name, query) for name in names)]
+            elif query and re.fullmatch(REPO_PATTERN, query):
                 repos = [{"id": query}]
             elif engine == "basalt":
                 repos = fetch_json("https://huggingface.co/api/models?search=basalt&sort=downloads&direction=-1&limit=100")
@@ -198,6 +213,14 @@ class CatalogDiscovery:
                 repos = fetch_json(url)
                 if not isinstance(repos, list):
                     raise ValueError("Hugging Face search returned an unexpected response")
+            # Preserve Gufo matches even when the Hub ranks the repository below
+            # our inspection limit or lists other quantizations first.
+            prefer_gufo = engine == "any" and not gufo_blocker(hardware)
+            if prefer_gufo and not re.fullmatch(REPO_PATTERN, query):
+                preferred = [repo for repo, names in GUFO_MODELS.items()
+                             if any(gufo_matches(repo, name, query) for name in names)]
+                repos = [{"id": repo} for repo in preferred] + [r for r in repos if r.get("id") not in preferred]
+
             def inspect(summary):
                 repo = summary.get("id", "")
                 if not isinstance(repo, str) or not re.fullmatch(REPO_PATTERN, repo):
@@ -215,9 +238,13 @@ class CatalogDiscovery:
                 lower = repo.lower()
                 minimum = max((build for family, build in MIN_ENGINE_BUILD.items() if family in lower), default=0)
                 artifacts = artifact_sets(info.get("siblings", []), info.get("config"))
+                if prefer_gufo and repo in GUFO_MODELS:
+                    artifacts.sort(key=lambda entry: not (
+                        gufo_supports(repo, entry["file"], entry["format"]) and gufo_matches(repo, entry["file"], query)))
                 if repo != "strata-engine/Qwen4-35B-A3B-Strata" or hardware.get("gpu_provider") == "intel":
                     artifacts = [entry for entry in artifacts if entry["format"] != "strata-pack"]
                 return [{"id": candidate_id(repo, entry["file"]), "name": repo.split("/", 1)[1],
+                         "preferred_engine": "gufo" if engine == "gufo" else None,
                          "repo": repo, "file": entry["file"], "files": entry["files"],
                          "format": entry["format"], "quantization": entry.get("quantization", ""),
                          "revision": info["sha"], "sha256": entry["sha256"],
@@ -229,6 +256,8 @@ class CatalogDiscovery:
                          }
                         for entry in artifacts
                         if ((engine == "any") or
+                            (engine == "gufo" and gufo_supports(repo, entry["file"], entry["format"]) and
+                             gufo_matches(repo, entry["file"], query)) or
                             (engine == "basalt" and entry["format"] == "basalt" and
                              all(word in (lower + " " + entry["file"].lower()) for word in query.lower().split())) or
                             (engine == "llama_cpp" and entry["format"].startswith("gguf")) or

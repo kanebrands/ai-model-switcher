@@ -389,6 +389,16 @@ document.querySelectorAll('.adapter-list').forEach(list => {
     }
     list.querySelector('summary').textContent = 'LoRA adapters · ' + count + ' enabled';
   }
+  list.querySelectorAll('[data-pair-base]').forEach(button => {
+    button.addEventListener('click', () => {
+      if (!base) return;
+      base.value = button.dataset.pairBase;
+      const toggle = button.closest('.adapter-row').querySelector('input[type=checkbox]');
+      toggle.checked = true;
+      base.dispatchEvent(new Event('change', {bubbles: true}));
+      toggle.focus();
+    });
+  });
   base?.addEventListener('change', refresh);
   list.addEventListener('change', refresh);
   refresh();

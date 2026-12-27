@@ -17,6 +17,7 @@ import urllib.request
 import uuid
 from model_artifacts import artifact_sets, SAFE_PATH
 from hybrid_memory import memory_plan
+from engine_runtime import GUFO_IMAGE, gufo_blocker, gufo_config, gufo_devices, gufo_supports
 from engine_runtime import BASALT_IMAGE, basalt_blocker, drm_name, STRATA_VERSION, strata_family, strata_image
 
 from benchmarks import MODELS, docker_api, docker_exec, docker_stream_text
@@ -597,9 +598,12 @@ class ModelManager:
                 avx2 = "avx2" in stream.read().split()
         except OSError:
             pass
+        gufo_nodes = gufo_devices(render_devices)
         signature = {"gpu": gpu_name, "gpu_uuid": gpu_uuid, "driver_version": driver_version, "gpu_provider": provider,
                      "render_devices": render_devices, "vram_mib": vram_mib,
                      "ram_bytes": ram, "cpu_model": cpu_model, "cpu_threads": info.get("NCPU")}
+        if gufo_nodes:
+            signature["gufo_devices"] = gufo_nodes
         fingerprint = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:16]
         with self.connect() as db:
             row = db.execute("SELECT fingerprint,changed_at FROM hardware_state WHERE id=1").fetchone()
@@ -607,7 +611,7 @@ class ModelManager:
             db.execute("INSERT INTO hardware_state(id,fingerprint,changed_at) VALUES(1,?,?) "
                        "ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,changed_at=excluded.changed_at",
                        (fingerprint, changed_at))
-        return {"compute_cap": compute_cap, "architecture": info.get("Architecture"), "avx2": avx2, "gpu": gpu_name, "gpu_uuid": gpu_uuid, "driver_version": driver_version, "gpu_provider": provider,
+        return {"gufo_devices": gufo_nodes, "compute_cap": compute_cap, "architecture": info.get("Architecture"), "avx2": avx2, "gpu": gpu_name, "gpu_uuid": gpu_uuid, "driver_version": driver_version, "gpu_provider": provider,
                 "render_devices": render_devices, "vram_mib": vram_mib,
                 "cpu_model": cpu_model, "cpu_threads": info.get("NCPU"),
                 "ram_gib": round(ram / 2**30, 1), "fingerprint": fingerprint,
@@ -725,6 +729,9 @@ class ModelManager:
             model_format = metadata.get("format", "gguf")
             plan = self.plan(hardware, metadata["size"], model_format)
             runtime = plan["runtime"]
+            if candidate.get("preferred_engine") == "gufo":
+                if gufo_blocker(hardware) or not gufo_supports(candidate["repo"], candidate["file"], model_format):
+                    raise ValueError(gufo_blocker(hardware) or "Unsupported Gufo model")
             if model_format == "basalt":
                 if basalt_blocker(hardware) or runtime != "gpu":
                     raise ValueError(basalt_blocker(hardware) or "Basalt requires GPU placement")
@@ -738,7 +745,8 @@ class ModelManager:
                 self.selected_strata_image(hardware)
                 if runtime != "gpu" and runtime != "vulkan":
                     raise ValueError("A supported GPU is required for this Strata pack")
-            if runtime == "gpu" and model_format.startswith("gguf") and candidate.get("min_engine_build", 0) and (engine_build or 0) < candidate["min_engine_build"]:
+            if (candidate.get("preferred_engine") != "gufo" and runtime == "gpu" and model_format.startswith("gguf")
+                    and (engine_build or 0) < candidate.get("min_engine_build", 0)):
                 raise ValueError(f"This model requires llama.cpp build {candidate['min_engine_build']} or newer; update the engine first")
             if runtime == "gpu" and hardware.get("gpu_provider", "nvidia") != "nvidia":
                 raise ValueError("CUDA runtime requires an NVIDIA GPU")
@@ -810,7 +818,9 @@ class ModelManager:
         try:
             self._job(job_id, status="running", stage="preparing engine")
             image = self.runtime_image(row.get("format", "gguf"), plan["runtime"])
-            if row.get("engine") == "strata":
+            if row.get("engine") == "gufo":
+                image = GUFO_IMAGE
+            elif row.get("engine") == "strata":
                 image = self.selected_strata_image(hardware)
             self._ensure_image(image)
             old = docker_api("GET", "/containers/" + name + "/json")
@@ -962,19 +972,22 @@ class ModelManager:
             self._job(job_id, stage="creating serving container")
             container = "local-ai-hf-" + candidate["id"]
             alias = preferred_alias(candidate, {item["alias"] for item in self.installed()})
-            image = (self.selected_strata_image(hardware) if model_format == "strata-pack" else
+            engine = ("gufo" if candidate.get("preferred_engine") == "gufo" else
+                      {"basalt": "basalt", "strata-pack": "strata", "safetensors": "vllm"}.get(model_format, "llama_cpp"))
+            image = (GUFO_IMAGE if engine == "gufo" else
+                     self.selected_strata_image(hardware) if model_format == "strata-pack" else
                      self.runtime_image(model_format, runtime))
             self._ensure_image(image)
             serving_config = self.serving_config(filename, alias, context_tokens, runtime=runtime,
                                                  model_format=model_format, hardware=hardware,
-                                                 engine="basalt" if model_format == "basalt" else "strata" if model_format == "strata-pack" else "llama_cpp",
+                                                 engine=engine,
                                                  repo=candidate["repo"],
                                                  cpu_offload_gb=(plan or {}).get("offload_gb", 0),
                                                  hybrid_enabled=(plan or {}).get("hybrid_enabled", True))
             serving = docker_api("POST", "/containers/create?name=" + container, serving_config)["Id"]
             with self.connect() as db:
                 db.execute("INSERT INTO installed_models(candidate_id,repo,filename,revision,sha256,size,installed_at,alias,container,context_tokens,runtime,format,files_json,hybrid_enabled,cpu_offload_gb,engine) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                           (candidate["id"], candidate["repo"], filename, metadata["revision"], metadata["sha256"], metadata["size"], now(), alias, container, context_tokens, runtime, model_format, json.dumps(files), int((plan or {}).get("hybrid_enabled", True)), (plan or {}).get("offload_gb", 0), "basalt" if model_format == "basalt" else "strata" if model_format == "strata-pack" else "vllm" if model_format == "safetensors" else "llama_cpp"))
+                           (candidate["id"], candidate["repo"], filename, metadata["revision"], metadata["sha256"], metadata["size"], now(), alias, container, context_tokens, runtime, model_format, json.dumps(files), int((plan or {}).get("hybrid_enabled", True)), (plan or {}).get("offload_gb", 0), engine))
             MODELS["hf-" + candidate["id"]] = (alias, container)
             serving = None
             self._job(job_id, status="completed", stage="installed; ready to select", ended_at=now())
@@ -1071,6 +1084,9 @@ class ModelManager:
     def serving_config(self, filename, alias, context_tokens, image=None, parallel_slots=1,
                        runtime="gpu", model_format="gguf", hardware=None, cpu_offload_gb=0,
                        hybrid_enabled=True, engine="llama_cpp", repo=""):
+        if engine == "gufo":
+            return gufo_config(hardware or self.hardware(), repo, filename, model_format, alias,
+                               context_tokens, parallel_slots, self.host_dir, self.network, image)
         if model_format == "basalt":
             hardware = hardware or self.hardware()
             if basalt_blocker(hardware) or runtime != "gpu" or not filename.endswith(".basalt"):
@@ -1117,11 +1133,30 @@ class ModelManager:
                    "MODEL_PATH=" + model_path, "CONTEXT=" + str(context_tokens or 4096),
                    "PARALLEL=" + str(parallel_slots), "TUNE=skip", "VISION=off"]
             if model_format == "strata-pack":
+                # New engines convert legacy packs beside their source weights.
+                # Keep generated files out of the read-only download manifest.
+                if not re.fullmatch(r"hf-[a-zA-Z0-9_-]+", filename):
+                    raise ValueError("Invalid Strata pack directory")
+                pack = os.path.join(self.model_dir, filename)
+                cache = os.path.join(self.model_dir, ".strata-data", suffix, "main")
+                for path in (pack, os.path.join(pack, "main"), cache):
+                    if os.path.realpath(path) != os.path.join(os.path.realpath(self.model_dir),
+                                                            os.path.relpath(path, self.model_dir)):
+                        raise ValueError("Unsafe Strata conversion directory")
+                os.makedirs(cache, mode=0o700, exist_ok=True)
+                os.makedirs(os.path.join(pack, "main"), exist_ok=True)
+                host["Binds"].append(data_dir + "/main:" + model_path + "/main:rw")
+                # Opt in per pack. Never force a draft download on other installations.
+                state_dir = os.path.dirname(cache)
+                draft = os.path.join(state_dir, "Strata-data", "models", family, "Qwen4-35B-A3B-MTP.strata")
+                use_mtp = (os.path.isfile(os.path.join(state_dir, "enable-mtp"))
+                           and os.path.isfile(draft) and not os.path.islink(draft)
+                           and os.path.getsize(draft) > 0)
                 # Strata chooses the Q4 or Q8 PLE table from detected RAM.
                 env.extend(["MODEL=" + next(tier for tier in ("Compact", "Balanced", "Ultra")
                                               if os.path.exists(os.path.join(self.model_dir, filename,
                                                   f"Qwen4-35B-A3B-{tier}.strata"))),
-                            "DRAFTING=off"])
+                            "DRAFTING=mtp" if use_mtp else "DRAFTING=off"])
             return {"Image": image, "Env": env,
                     "Labels": {"local-ai.model-manager": "1", "local-ai.engine": "strata"},
                     "StopTimeout": 120, "HostConfig": host}
@@ -1170,8 +1205,11 @@ class ModelManager:
         inspect = docker_api("GET", "/containers/" + name + "/json")
         if inspect["State"].get("Running"):
             return None
-        image_name = (self.selected_strata_image(self.hardware()) if row.get("engine") == "strata" else
+        image_name = (GUFO_IMAGE if row.get("engine") == "gufo" else
+                      self.selected_strata_image(self.hardware()) if row.get("engine") == "strata" else
                       self.runtime_image(row.get("format", "gguf"), row.get("runtime", "gpu")))
+        if row.get("engine") == "gufo":
+            self._ensure_image(image_name)
         image = docker_api("GET", "/images/" + urllib.parse.quote(image_name, safe="") + "/json")["Id"]
         needs_metrics = (row.get("engine") == "llama_cpp" and
                          "--metrics" not in (inspect.get("Config", {}).get("Cmd") or []))
@@ -1194,16 +1232,19 @@ class ModelManager:
 
     def prepare_engine_change(self, mode, engine):
         """Stage a new managed container, leaving the old one for rollback."""
-        if not mode.startswith("hf-") or engine not in ("llama_cpp", "strata"):
+        if not mode.startswith("hf-") or engine not in ("llama_cpp", "strata", "gufo"):
             raise ValueError("Choose an installed GGUF model and a supported engine")
         row = next((item for item in self.installed() if item["candidate_id"] == mode[3:]), None)
-        if not row or row["format"] != "gguf":
-            raise ValueError("Engine switching requires an installed single-file GGUF")
+        if not row or row["format"] not in ("gguf", "gguf-sharded"):
+            raise ValueError("Engine switching requires an installed GGUF")
+        if engine == "gufo" and not gufo_supports(row["repo"], row["filename"], row["format"]):
+            raise ValueError("Unsupported Gufo model or quantization")
         if engine == "strata" and not strata_family(row["repo"], row["filename"], row["format"]):
             raise ValueError("Strata does not list this model family as supported")
         if row["engine"] == engine:
             return None
-        image = (self.selected_strata_image(self.hardware()) if engine == "strata" else
+        image = (GUFO_IMAGE if engine == "gufo" else
+                 self.selected_strata_image(self.hardware()) if engine == "strata" else
                  self.runtime_image(row["format"], row["runtime"]))
         self._ensure_image(image)
         name = row["container"]

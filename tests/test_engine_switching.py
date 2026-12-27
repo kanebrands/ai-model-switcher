@@ -47,7 +47,22 @@ class EngineSwitchingTests(unittest.TestCase):
             open(folder + "/hf-discovered-example/Qwen4-35B-A3B-Balanced.strata", "wb").close()
             config = manager.serving_config("hf-discovered-example", "local-qwen4", 32768,
                 engine="strata", repo=item["repo"], model_format="strata-pack", hardware=hardware)
+            self.assertIn("DRAFTING=off", config["Env"])
+            state_dir = config["HostConfig"]["Binds"][1].split(":")[0]
+            open(os.path.join(state_dir, "enable-mtp"), "w").close()
+            def draft_config():
+                return manager.serving_config("hf-discovered-example", "local-qwen4", 32768,
+                    engine="strata", repo=item["repo"], model_format="strata-pack", hardware=hardware)["Env"]
+            self.assertIn("DRAFTING=off", draft_config())
+            directory = os.path.join(state_dir, "Strata-data", "models", "qwen4-35b-a3b")
+            os.makedirs(directory)
+            with open(os.path.join(directory, "Qwen4-35B-A3B-MTP.strata"), "wb") as f:
+                f.write(b"test")
+            self.assertIn("DRAFTING=mtp", draft_config())
         self.assertIn("MODEL_PATH=/models/hf-discovered-example", config["Env"])
+        binds = config["HostConfig"]["Binds"]
+        self.assertIn(folder + ":/models:ro", binds)
+        self.assertIn(binds[1].split(":")[0] + "/main:/models/hf-discovered-example/main:rw", binds)
         self.assertIn("MODEL=Balanced", config["Env"])
         self.assertIn("FAMILY=qwen4-35b-a3b", config["Env"])
 

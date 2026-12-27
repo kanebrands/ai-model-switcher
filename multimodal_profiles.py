@@ -213,6 +213,11 @@ def adapter_controls(row, role):
         match = item["matches"].get(row.get(key), "Choose a base model")
         hints = "".join(f'<small>{esc(label)} · {esc(filename)}</small>'
                         for filename, label in item.get("workflows", {}).items())
+        targets = {"image": "checkpoints", "inpainting": "image_edit_checkpoints", "video": "video_models"}
+        for filename in row.get(targets[role], []):
+            if item["matches"].get(filename, "").startswith("Likely"):
+                hints += (f'<button type="button" data-pair-base="{esc(filename)}">'
+                          f'Use {esc(filename)} with this adapter</button>')
         controls.append(f'<div class="adapter-row" data-matches="{esc(json.dumps(item["matches"]))}">'
                         f'<label><input type="checkbox" name="enable_{suffix}"{enabled}> {esc(name)}</label>'
                         f'<label>Strength <input type="number" name="strength_{suffix}" min="-2" max="2" step="0.05" '
@@ -220,7 +225,7 @@ def adapter_controls(row, role):
                         f'<small role="status">{esc(match)}</small>{hints}</div>')
     count = sum(bool(x.get("enabled")) for x in selected.values())
     return (f'<details class="adapter-list" data-base="{field}"><summary>LoRA adapters · {count} enabled</summary>'
-            '<p class="note">Enable up to eight. They apply in the order shown. Start at 1, lower for less effect, '
+            '<p class="note">Choose a compatible base in this row, then use Load profile to apply changes. Save choices only updates the saved profile. Enable up to eight. They apply in the order shown. Start at 1, lower for less effect, '
             'or use a negative value to reverse the effect. Higher strengths can introduce artifacts. '
             'Family matches are estimates. Known mismatches cannot be enabled.</p>' +
             "".join(controls) + f'<a href="/models?tab={role}">Find adapters and base models</a></details>')
@@ -407,6 +412,9 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
                      '<a href="/benchmarks">Compare benchmarks</a></p></section>')
     current = (f'Active profile: {esc(active["name"])}; language model: {esc(active["text_mode"])}.'
                if active else 'No multimodal profile is active.')
+    if active and active.get("video_model"):
+        names = [esc(item["name"]) for item in active.get("loras", {}).get("video", []) if item.get("enabled")]
+        current += f' Active video model: {esc(active["video_model"])}. Video adapters: {", ".join(names) or "none"}.'
     planner_install = ('' if planner_installed else
                        f'<form method="post" action="/models/install"><input type="hidden" name="token" value="{esc(csrf)}">'
                        '<input type="hidden" name="candidate" value="qwen3-06b-planner">'
@@ -463,7 +471,7 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
         f'tabindex="{0 if row["id"] == selected_id else -1}" '
         f'data-profile-tab="{esc(row["id"])}">{esc(row["name"])}</button>'
         for row in rows)
-    tab_script = '<script src="/assets/operation_poll.js?v=profiles-3" defer></script>'
+    tab_script = '<script src="/assets/operation_poll.js?v=profiles-4" defer></script>'
     tab_style = '''<style>.profile-tab-list{display:flex;gap:.45rem;overflow-x:auto;padding:.25rem 0 .8rem;
       border-bottom:1px solid #3b5558}.profile-tab-list button{flex:0 0 auto;background:#203438;color:#d9e8e4;
       border:1px solid #49636a}.profile-tab-list button[aria-selected="true"]{background:#e9b977;

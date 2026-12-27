@@ -153,6 +153,7 @@ class ParallelTuner:
                            self.model_manager.serving_config(row["filename"], row["alias"],
                                                              row["context_tokens"], old["Image"], slots,
                                                              row.get("runtime", "gpu"), row.get("format", "gguf"),
+                                                             engine=row.get("engine", "llama_cpp"), repo=row.get("repo", ""),
                                                              cpu_offload_gb=row.get("cpu_offload_gb", 0),
                                                              hybrid_enabled=bool(row.get("hybrid_enabled", 1))))
                 docker_api("POST", "/containers/" + current["container"] + "/start")

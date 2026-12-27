@@ -19,6 +19,11 @@ def memory_plan(hardware, weight_bytes, model_format="gguf", enabled=True):
     gguf = model_format.startswith("gguf") or model_format == "strata-pack"
     gpu_runtime = ("gpu" if provider == "nvidia" and vram else
                    "vulkan" if gguf and provider in ("amd", "intel") and hardware.get("render_devices") else None)
+    if gguf and hardware.get("gufo_devices") and provider == "amd":
+        # On Ryzen AI, GPU memory belongs to the same physical pool.
+        return {"runtime": "vulkan", "fits": demand <= ram_budget,
+                "ram_needed_gib": math.ceil(demand / GIB), "offload_gb": 0,
+                "hybrid_used": False, "hybrid_enabled": bool(enabled)}
     if not gpu_runtime:
         return {"runtime": "cpu", "fits": demand <= ram_budget, "ram_needed_gib": math.ceil(demand / GIB),
                 "offload_gb": 0, "hybrid_used": False, "hybrid_enabled": bool(enabled)}

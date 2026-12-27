@@ -1,6 +1,8 @@
 # Multimodal task profiles
 
-The switcher can run a language model and CPU document/audio workers together. Image jobs temporarily reserve the GPU for ComfyUI, then restore the prior language model. Text clients keep using the same `/v1` base URL and the `local-llm-api` model ID. During an image job, text requests may receive a temporary backend-unavailable response until the language model is ready again.
+The switcher can run a language model and CPU document/audio workers together. Image and video jobs temporarily reserve the GPU for ComfyUI, then restore the prior language model. Text clients keep using the same `/v1` base URL and the `local-llm-api` model ID. During a ComfyUI job, text requests may receive a temporary backend-unavailable response until the language model is ready again.
+
+The language specialist uses its saved [inference engine](OPERATIONS.md#language-engines) from llama.cpp, Gufo, Strata, vLLM or Basalt. Select the engine on the home page or installed model row. Task profiles assign models to roles. Gufo integration serves text only. ComfyUI handles images and video, and CPU workers handle documents and audio.
 
 ## Install and configure
 
@@ -36,7 +38,7 @@ The image route uses the loaded profile's selected checkpoint, falling back to s
 
 The video route uses the loaded profile's selected video model, falling back to saved Video studio choices for older profiles. For Wan 2.1 T2V, it produces a short silent WebM clip. Defaults are 512×512, 33 frames, 16 fps, and 30 sampling steps (about two seconds). Supported sizes are 512×512 and 832×480; frame counts are 17, 33, 49, or 81; rates are 8, 16, or 24 fps. Render time and available memory depend on the host. Download the completed clip from the job result URL. This route does not yet support image-to-video, audio, or 30-second generation.
 
-For MiniMax H3 text-to-video, search **Find models → Video** for `Comfy-Org/MiniMax-H3`. Choose an FL2VA safetensors model. The switcher includes the NVFP4 H3 text encoder and INT8 video VAE. A complete bundle appears under **Task profiles → Video model**. Enable compatible adapters under that row and load the profile. The ComfyUI runtime must include native H3 and joint audio/video latent nodes.
+For MiniMax H3 text-to-video, search **Find models → Video** for `Comfy-Org/MiniMax-H3`. Choose an FL2VA safetensors model. The switcher includes the NVFP4 H3 text encoder and INT8 video VAE. A complete bundle appears under **Task profiles → Video model**. Expand **LoRA adapters** in the **Video model** row. Use the pairing button to select a compatible base and enable the adapter together. **Save choices** stores a preset. **Load profile** applies it to new jobs. Check the active video model and adapters at the top of Task profiles. The language model selector lists text engines only. The ComfyUI runtime must include native H3 and joint audio/video latent nodes.
 
 H3 produces silent WebM at 24 fps. Defaults are 512×512, 56 frames and 20 steps. Other sizes are 320×192 and 832×480. Frame counts from 5 through 175 round up to 5 plus a multiple of 17. Use 22 frames for a short diagnostic clip. The first render can take several minutes when the model files are on network storage.
 

@@ -4,7 +4,7 @@
 
 - Ubuntu 24.04 on x86_64.
 - At least 4 GiB RAM for the smallest CPU model; more RAM unlocks additional options.
-- An NVIDIA GPU is optional. GPU model choices require a compatible NVIDIA GPU, driver, and enough VRAM; CUDA 13 profiles require compute capability 7.5 or newer.
+- A GPU is optional. Initial GPU presets use NVIDIA CUDA. CUDA 13 presets require compute capability 7.5 or newer. For AMD or Intel start with a CPU preset and add compatible models from **Find models** after setup.
 - `sudo` access and internet access for packages, images, and model downloads.
 - Enough free disk space for your chosen model files and container images. ComfyUI assets need more space only when selected.
 
@@ -44,7 +44,13 @@ The installer creates `.env` in the installation root and generates credentials.
 | Benchmark and switcher database | `~/ai_setup/gpu_control/results/benchmarks.sqlite3` |
 | Open WebUI data | Docker volume `local-ai_webui_data` |
 
-Download progress for selected GGUF models is visible in the installer output and the model directory; in-progress files end in `.part`. Hugging Face repository models use the cache in `AI_MODEL_CACHE`. ComfyUI model downloads use `.part` files until complete. After setup, the switcher's **Find models** page can search Hugging Face and install a verified standalone GGUF on a GPU or CPU host. The controller verifies its SHA256 before creating the stopped serving container. The installer selection still controls the built-in workload choices; rerun with `AI_MODEL_SELECTION` to change those.
+The installer displays GGUF download progress. Partial files use `.part` and Hugging Face snapshots use `AI_MODEL_CACHE`. Switcher downloads stage under `gguf/.catalog_downloads`. Keep free space on both the model volume and the Docker filesystem.
+
+## Additional inference engines
+
+The initial menu covers CPU and NVIDIA workloads. After setup, use **Find models → System → Rescan hardware**, then **Language → Compatible engine**. Choose llama.cpp for general GGUF, Gufo for supported AMD Ryzen AI variants, Strata for recognized GGUF or native packs, vLLM for supported Safetensors snapshots, or Basalt for version 2 packs. Build Basalt from the System tab first. [Engine requirements](OPERATIONS.md#language-engines) lists host and model restrictions. The installer does not install AMD kernel drivers or configure GPU memory limits.
+
+A download creates a stopped container. Activate it from the installed row or the home page and check readiness. To change built-in presets, rerun the installer with `AI_MODEL_SELECTION`.
 
 ## Upgrading an existing host
 

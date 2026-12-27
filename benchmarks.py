@@ -235,7 +235,7 @@ def hardware_snapshot(container):
     except (RuntimeError, IndexError, OSError, ValueError):
         pass
     args = inspect.get("Config", {}).get("Cmd") or []
-    safe_flags = ("--model", "--alias", "--served-model-name", "--ctx-size", "--max-model-len",
+    safe_flags = ("--context", "--sessions", "--model", "--alias", "--served-model-name", "--ctx-size", "--max-model-len",
                   "--n-gpu-layers", "--fit-target", "--flash-attn", "--cache-type-k", "--cache-type-v",
                   "--parallel", "--gpu-memory-utilization")
     config = {}
@@ -248,6 +248,8 @@ def hardware_snapshot(container):
         image = inspect.get("Config", {}).get("Image", "").lower()
         engine = "strata" if "strata" in image else "llama_cpp" if "llama.cpp" in image else \
                  "vllm" if "vllm" in image else "comfyui" if "comfyui" in image else "unknown"
+    if engine == "gufo":
+        gpu = {"name": inspect["Config"]["Labels"].get("local-ai.gfx", "AMD Ryzen AI")}
     if engine in ("strata", "basalt"):
         config.update({key: environment[key] for key in ("CONTEXT", "PARALLEL", "FAMILY", "MODEL_PATH") if key in environment})
     return {
@@ -268,7 +270,7 @@ def run_engine(run):
         system = json.loads(run.get("system_json") or "{}")
     except (TypeError, ValueError):
         return "unknown"
-    if system.get("engine") in ("strata", "basalt", "llama_cpp", "vllm", "comfyui"):
+    if system.get("engine") in ("gufo", "strata", "basalt", "llama_cpp", "vllm", "comfyui"):
         return system["engine"]
     image = str(system.get("container_image") or "").lower()
     return "strata" if "strata" in image else "llama_cpp" if "llama.cpp" in image else \

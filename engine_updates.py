@@ -446,8 +446,13 @@ class StrataUpdates:
         return job_id
 
     def _wait_ready(self, name):
-        for _ in range(120):
-            state = docker_api("GET", "/containers/" + name + "/json")["State"]
+        # Large packs on network storage may need conversion and full verification.
+        deadline = time.monotonic() + 1200
+        while time.monotonic() < deadline:
+            container = docker_api("GET", "/containers/" + name + "/json")
+            if container.get("RestartCount", 0) >= 3:
+                raise RuntimeError("Updated Strata repeatedly restarted during model preparation")
+            state = container["State"]
             if state.get("Status") in ("exited", "dead"):
                 raise RuntimeError("Updated Strata container exited while loading")
             try:
@@ -460,7 +465,7 @@ class StrataUpdates:
             except (OSError, ValueError, KeyError):
                 pass
             time.sleep(3)
-        raise TimeoutError("Updated Strata model did not become ready within six minutes")
+        raise TimeoutError("Updated Strata model did not become ready within twenty minutes")
 
     def _update(self, job_id, hardware, old, new):
         name = backup = None

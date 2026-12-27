@@ -10,9 +10,17 @@ from media_catalog import MediaManager, H3_ASSETS, h3_models
 from multimodal_task_profile import select_task_models
 from multimodal_workers import apply_loras, h3_workflow, video
 from model_views import engine_progress
+from multimodal_profiles import adapter_controls
 
 
 class VideoEngineTests(unittest.TestCase):
+    def test_pairing_only_offers_matching_video_models(self):
+        row = {"video_models": ["v1", "v2"], "adapters": [{"name": "test.safetensors",
+               "matches": {"v1": "Mismatch", "v2": "Likely compatible", "image": "Likely compatible"}}]}
+        html = adapter_controls(row, "video")
+        self.assertIn('data-pair-base="v2"', html)
+        self.assertEqual(html.count("data-pair-base"), 1)
+
     def test_bundle_resolution_and_adapter_graph(self):
         name = "minimax_h3_fl2va_example.safetensors"
         info = {"siblings": [{"rfilename": "diffusion_models/" + name}]}

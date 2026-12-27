@@ -986,7 +986,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from benchmarks import BenchmarkManager, MODELS
 import benchmark_views
 from model_catalog import BY_ID, ModelManager, model_display_name
-from engine_runtime import parse_prometheus, strata_image
+from engine_runtime import GUFO_IMAGE, parse_prometheus, strata_image
 from media_catalog import MediaManager, MEDIA_BY_ID, H3_ASSETS, h3_models
 from catalog_discovery import CatalogDiscovery
 from civitai_catalog import CivitaiCatalog
@@ -1347,15 +1347,16 @@ def switch(target, internal=False, engine=None):
         backup = None
         change_requested = False
         started_here = False
-        if engine is None and target.startswith("hf-") and active_engine(target) == "basalt":
-            engine = "basalt"
+        if engine is None and target.startswith("hf-") and active_engine(target) in ("basalt", "gufo"):
+            engine = active_engine(target)
         if engine is not None and target.startswith("hf-"):
             row = next((item for item in MODEL_MANAGER.installed() if item["candidate_id"] == target[3:]), None)
             if not row or engine not in model_views.selectable_engines(row, MODEL_MANAGER.hardware()):
                 raise ValueError("The selected model does not support that engine on this host")
             change_requested = row["engine"] != engine
             if row["engine"] != engine:
-                image = (MODEL_MANAGER.selected_strata_image(MODEL_MANAGER.hardware()) if engine == "strata" else
+                image = (GUFO_IMAGE if engine == "gufo" else
+                         MODEL_MANAGER.selected_strata_image(MODEL_MANAGER.hardware()) if engine == "strata" else
                          MODEL_MANAGER.runtime_image(row["format"], row["runtime"]))
                 MODEL_MANAGER._ensure_image(image)
         elif engine is not None and engine != active_engine(target):
@@ -1382,12 +1383,16 @@ def switch(target, internal=False, engine=None):
             if not running(start_name):
                 docker("POST", f"/containers/{start_name}/start")
                 started_here = True
-            if change or (started_here and target.startswith("hf-") and active_engine(target) in ("strata", "basalt")):
+            if change or (started_here and target.startswith("hf-") and active_engine(target) in ("gufo", "strata", "basalt")):
                 for _ in range(180):
                     state = workload_state(start_name)
                     if state.startswith(("exited", "dead")):
                         raise RuntimeError("Selected engine exited while loading the model")
                     try:
+                        if engine == "gufo":
+                            with urllib.request.urlopen("http://" + start_name + ":8080/ready", timeout=4) as response:
+                                if json.load(response).get("status") != "ready":
+                                    raise ValueError("Gufo is loading")
                         if active_engine(target) == "basalt":
                             health = urllib.request.Request("http://" + start_name + ":8080/health",
                                 headers={"Authorization": "Bearer " + MODEL_MANAGER.api_key})
@@ -1398,7 +1403,9 @@ def switch(target, internal=False, engine=None):
                                                          headers={"Authorization": "Bearer " + MODEL_MANAGER.api_key})
                         with urllib.request.urlopen(request, timeout=4) as response:
                             data = json.load(response)
-                        if any(isinstance(item, dict) and item.get("id") for item in data.get("data", [])):
+                        if any(isinstance(item, dict) and item.get("id") and
+                               (engine != "gufo" or item["id"] == MODELS[target][0])
+                               for item in data.get("data", [])):
                             break
                     except (OSError, ValueError, KeyError):
                         pass
@@ -1472,7 +1479,7 @@ def active_engine(mode=None):
 def engine_metrics_snapshot():
     mode = active_mode()
     engine = active_engine(mode)
-    if engine not in ("strata", "llama_cpp", "vllm"):
+    if engine not in ("gufo", "strata", "llama_cpp", "vllm"):
         return {"engine": None, "metrics": {}, "status": "No active language engine"}
     name = MODELS[mode][1]
     port = "8000" if engine == "vllm" else "8080"
@@ -1614,7 +1621,7 @@ def active_server_slots():
             env = dict(item.split("=", 1) for item in config.get("Env", []) if "=" in item)
             return max(1, int(env["PARALLEL"]))
         command = config["Cmd"]
-        for flag in ("--parallel", "--max-num-seqs"):
+        for flag in ("--parallel", "--max-num-seqs", "--sessions"):
             if flag in command:
                 return max(1, int(command[command.index(flag) + 1]))
     except (RuntimeError, KeyError, ValueError, IndexError):
@@ -1782,7 +1789,7 @@ class Handler(BaseHTTPRequestHandler):
                               '<span><a href="/profiles">Choose a profile</a> to assign models for text, image, video, and audio tasks.</span></div>')
         selected_mode = snapshot.get("mode") if snapshot.get("mode") in model_labels else next(iter(model_labels), None)
         managed_by_mode = {"hf-" + item["candidate_id"]: item for item in managed}
-        engine_labels = {"basalt": "Basalt", "llama_cpp": "llama.cpp", "strata": "Strata", "vllm": "vLLM"}
+        engine_labels = {"gufo": "Gufo", "basalt": "Basalt", "llama_cpp": "llama.cpp", "strata": "Strata", "vllm": "vLLM"}
         def engine_choice(which):
             item = managed_by_mode.get(which)
             if item:
@@ -1790,7 +1797,7 @@ class Handler(BaseHTTPRequestHandler):
                 return choices, item.get("engine") or choices[0]
             current = active_engine(which)
             return (current,), current
-        available_engines = tuple(name for name in ("llama_cpp", "strata", "basalt", "vllm")
+        available_engines = tuple(name for name in ("llama_cpp", "gufo", "strata", "basalt", "vllm")
                                   if any(name in engine_choice(which)[0] for which in model_labels))
         selected_engine = engine_choice(selected_mode)[1] if selected_mode else (available_engines[0] if available_engines else "")
         model_options = "".join(
@@ -1890,9 +1897,9 @@ class Handler(BaseHTTPRequestHandler):
             all_usage_panel = sharing_views.usage_panel(all_usage, "all API keys", embedded=True, action="/")
         gpu_present = any(available_builtin(item) for item in ('llm','qwen4b','huihui','flint-iq4','flint-q3','deepseek','qwen38','gemma4','vision','media'))
         engine_name = active_engine()
-        engine_panel = (f'<div class="engine-metrics" data-engine-metrics data-engine="{h(engine_name)}"><h2>{h({"strata": "Strata", "llama_cpp": "llama.cpp", "vllm": "vLLM"}.get(engine_name))} engine metrics</h2>'
+        engine_panel = (f'<div class="engine-metrics" data-engine-metrics data-engine="{h(engine_name)}"><h2>{h({"gufo": "Gufo", "strata": "Strata", "llama_cpp": "llama.cpp", "vllm": "vLLM"}.get(engine_name))} engine metrics</h2>'
                         '<p class="note" data-engine-status>Reading engine metrics…</p><div class="engine-metric-grid" data-engine-values></div></div>'
-                        if engine_name in ("strata", "llama_cpp", "vllm") else '')
+                        if engine_name in ("gufo", "strata", "llama_cpp", "vllm") else '')
         gpu_card = ('<section class="card">' +
                     ('<h2>Live GPU status</h2><p class="gpu-note">GPU use and VRAM use over recent samples. Temperature and power are current readings. This panel refreshes every five seconds without reloading the switcher controls.</p><iframe class="gpu-frame" src="/gpu/graph" title="Live GPU utilization and memory graph" loading="lazy"></iframe>' if gpu_present else '<h2>API usage</h2>')
                     + engine_panel + all_usage_panel + '</section>')
@@ -2309,7 +2316,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(model_id) != 1 or not 1 <= len(model_id[0]) <= 256:
                 self.send_error(400, "Invalid model")
                 return
-            if selected_engine and (len(selected_engine) != 1 or selected_engine[0] not in ("llama_cpp", "strata", "basalt", "vllm", "comfyui", "unknown")):
+            if selected_engine and (len(selected_engine) != 1 or selected_engine[0] not in ("llama_cpp", "gufo", "strata", "basalt", "vllm", "comfyui", "unknown")):
                 self.send_error(400, "Invalid engine")
                 return
             runs = BENCHMARKS.model_runs(model_id[0], selected_engine[0] if selected_engine else None)
@@ -3164,7 +3171,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("Invalid model")
                     selected_engine = fields.get("engine", [])
                     if selected_engine and (len(selected_engine) != 1 or selected_engine[0] not in
-                                            ("llama_cpp", "strata", "basalt", "vllm", "comfyui", "unknown")):
+                                            ("llama_cpp", "gufo", "strata", "basalt", "vllm", "comfyui", "unknown")):
                         raise ValueError("Invalid engine")
                     deleted = BENCHMARKS.delete_model(model_id[0], selected_engine[0] if selected_engine else None)
                 else:
@@ -3349,8 +3356,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             choice = fields.get("engine", [])
-            if choice and (len(choice) != 1 or choice[0] not in ("llama_cpp", "strata", "basalt", "vllm")):
-                raise ValueError("Choose llama.cpp, Strata, or vLLM")
+            if choice and (len(choice) != 1 or choice[0] not in ("llama_cpp", "gufo", "strata", "basalt", "vllm")):
+                raise ValueError("Choose llama.cpp, Gufo, Basalt, Strata, or vLLM")
             switch(mode, engine=choice[0] if choice else None)
             self._page(f"Start requested for {mode}. Refresh status before opening the service.")
         except Exception as exc:
@@ -3599,7 +3606,7 @@ def hardware_snapshot(container):
     except (RuntimeError, IndexError, OSError, ValueError):
         pass
     args = inspect.get("Config", {}).get("Cmd") or []
-    safe_flags = ("--model", "--alias", "--served-model-name", "--ctx-size", "--max-model-len",
+    safe_flags = ("--context", "--sessions", "--model", "--alias", "--served-model-name", "--ctx-size", "--max-model-len",
                   "--n-gpu-layers", "--fit-target", "--flash-attn", "--cache-type-k", "--cache-type-v",
                   "--parallel", "--gpu-memory-utilization")
     config = {}
@@ -3612,6 +3619,8 @@ def hardware_snapshot(container):
         image = inspect.get("Config", {}).get("Image", "").lower()
         engine = "strata" if "strata" in image else "llama_cpp" if "llama.cpp" in image else \
                  "vllm" if "vllm" in image else "comfyui" if "comfyui" in image else "unknown"
+    if engine == "gufo":
+        gpu = {"name": inspect["Config"]["Labels"].get("local-ai.gfx", "AMD Ryzen AI")}
     if engine in ("strata", "basalt"):
         config.update({key: environment[key] for key in ("CONTEXT", "PARALLEL", "FAMILY", "MODEL_PATH") if key in environment})
     return {
@@ -3632,7 +3641,7 @@ def run_engine(run):
         system = json.loads(run.get("system_json") or "{}")
     except (TypeError, ValueError):
         return "unknown"
-    if system.get("engine") in ("strata", "basalt", "llama_cpp", "vllm", "comfyui"):
+    if system.get("engine") in ("gufo", "strata", "basalt", "llama_cpp", "vllm", "comfyui"):
         return system["engine"]
     image = str(system.get("container_image") or "").lower()
     return "strata" if "strata" in image else "llama_cpp" if "llama.cpp" in image else \
@@ -3887,7 +3896,7 @@ def esc(value):
 
 
 def engine_label(run):
-    return {"llama_cpp": "llama.cpp", "strata": "Strata", "basalt": "Basalt", "vllm": "vLLM",
+    return {"gufo": "Gufo", "llama_cpp": "llama.cpp", "strata": "Strata", "basalt": "Basalt", "vllm": "vLLM",
             "comfyui": "ComfyUI"}.get(run_engine(run), "Unknown")
 
 
@@ -4618,6 +4627,16 @@ document.querySelectorAll('.adapter-list').forEach(list => {
     }
     list.querySelector('summary').textContent = 'LoRA adapters · ' + count + ' enabled';
   }
+  list.querySelectorAll('[data-pair-base]').forEach(button => {
+    button.addEventListener('click', () => {
+      if (!base) return;
+      base.value = button.dataset.pairBase;
+      const toggle = button.closest('.adapter-row').querySelector('input[type=checkbox]');
+      toggle.checked = true;
+      base.dispatchEvent(new Event('change', {bubbles: true}));
+      toggle.focus();
+    });
+  });
   base?.addEventListener('change', refresh);
   list.addEventListener('change', refresh);
   refresh();
@@ -4758,6 +4777,7 @@ import urllib.request
 import uuid
 from model_artifacts import artifact_sets, SAFE_PATH
 from hybrid_memory import memory_plan
+from engine_runtime import GUFO_IMAGE, gufo_blocker, gufo_config, gufo_devices, gufo_supports
 from engine_runtime import BASALT_IMAGE, basalt_blocker, drm_name, STRATA_VERSION, strata_family, strata_image
 
 from benchmarks import MODELS, docker_api, docker_exec, docker_stream_text
@@ -5338,9 +5358,12 @@ class ModelManager:
                 avx2 = "avx2" in stream.read().split()
         except OSError:
             pass
+        gufo_nodes = gufo_devices(render_devices)
         signature = {"gpu": gpu_name, "gpu_uuid": gpu_uuid, "driver_version": driver_version, "gpu_provider": provider,
                      "render_devices": render_devices, "vram_mib": vram_mib,
                      "ram_bytes": ram, "cpu_model": cpu_model, "cpu_threads": info.get("NCPU")}
+        if gufo_nodes:
+            signature["gufo_devices"] = gufo_nodes
         fingerprint = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:16]
         with self.connect() as db:
             row = db.execute("SELECT fingerprint,changed_at FROM hardware_state WHERE id=1").fetchone()
@@ -5348,7 +5371,7 @@ class ModelManager:
             db.execute("INSERT INTO hardware_state(id,fingerprint,changed_at) VALUES(1,?,?) "
                        "ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,changed_at=excluded.changed_at",
                        (fingerprint, changed_at))
-        return {"compute_cap": compute_cap, "architecture": info.get("Architecture"), "avx2": avx2, "gpu": gpu_name, "gpu_uuid": gpu_uuid, "driver_version": driver_version, "gpu_provider": provider,
+        return {"gufo_devices": gufo_nodes, "compute_cap": compute_cap, "architecture": info.get("Architecture"), "avx2": avx2, "gpu": gpu_name, "gpu_uuid": gpu_uuid, "driver_version": driver_version, "gpu_provider": provider,
                 "render_devices": render_devices, "vram_mib": vram_mib,
                 "cpu_model": cpu_model, "cpu_threads": info.get("NCPU"),
                 "ram_gib": round(ram / 2**30, 1), "fingerprint": fingerprint,
@@ -5466,6 +5489,9 @@ class ModelManager:
             model_format = metadata.get("format", "gguf")
             plan = self.plan(hardware, metadata["size"], model_format)
             runtime = plan["runtime"]
+            if candidate.get("preferred_engine") == "gufo":
+                if gufo_blocker(hardware) or not gufo_supports(candidate["repo"], candidate["file"], model_format):
+                    raise ValueError(gufo_blocker(hardware) or "Unsupported Gufo model")
             if model_format == "basalt":
                 if basalt_blocker(hardware) or runtime != "gpu":
                     raise ValueError(basalt_blocker(hardware) or "Basalt requires GPU placement")
@@ -5479,7 +5505,8 @@ class ModelManager:
                 self.selected_strata_image(hardware)
                 if runtime != "gpu" and runtime != "vulkan":
                     raise ValueError("A supported GPU is required for this Strata pack")
-            if runtime == "gpu" and model_format.startswith("gguf") and candidate.get("min_engine_build", 0) and (engine_build or 0) < candidate["min_engine_build"]:
+            if (candidate.get("preferred_engine") != "gufo" and runtime == "gpu" and model_format.startswith("gguf")
+                    and (engine_build or 0) < candidate.get("min_engine_build", 0)):
                 raise ValueError(f"This model requires llama.cpp build {candidate['min_engine_build']} or newer; update the engine first")
             if runtime == "gpu" and hardware.get("gpu_provider", "nvidia") != "nvidia":
                 raise ValueError("CUDA runtime requires an NVIDIA GPU")
@@ -5551,7 +5578,9 @@ class ModelManager:
         try:
             self._job(job_id, status="running", stage="preparing engine")
             image = self.runtime_image(row.get("format", "gguf"), plan["runtime"])
-            if row.get("engine") == "strata":
+            if row.get("engine") == "gufo":
+                image = GUFO_IMAGE
+            elif row.get("engine") == "strata":
                 image = self.selected_strata_image(hardware)
             self._ensure_image(image)
             old = docker_api("GET", "/containers/" + name + "/json")
@@ -5703,19 +5732,22 @@ class ModelManager:
             self._job(job_id, stage="creating serving container")
             container = "local-ai-hf-" + candidate["id"]
             alias = preferred_alias(candidate, {item["alias"] for item in self.installed()})
-            image = (self.selected_strata_image(hardware) if model_format == "strata-pack" else
+            engine = ("gufo" if candidate.get("preferred_engine") == "gufo" else
+                      {"basalt": "basalt", "strata-pack": "strata", "safetensors": "vllm"}.get(model_format, "llama_cpp"))
+            image = (GUFO_IMAGE if engine == "gufo" else
+                     self.selected_strata_image(hardware) if model_format == "strata-pack" else
                      self.runtime_image(model_format, runtime))
             self._ensure_image(image)
             serving_config = self.serving_config(filename, alias, context_tokens, runtime=runtime,
                                                  model_format=model_format, hardware=hardware,
-                                                 engine="basalt" if model_format == "basalt" else "strata" if model_format == "strata-pack" else "llama_cpp",
+                                                 engine=engine,
                                                  repo=candidate["repo"],
                                                  cpu_offload_gb=(plan or {}).get("offload_gb", 0),
                                                  hybrid_enabled=(plan or {}).get("hybrid_enabled", True))
             serving = docker_api("POST", "/containers/create?name=" + container, serving_config)["Id"]
             with self.connect() as db:
                 db.execute("INSERT INTO installed_models(candidate_id,repo,filename,revision,sha256,size,installed_at,alias,container,context_tokens,runtime,format,files_json,hybrid_enabled,cpu_offload_gb,engine) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                           (candidate["id"], candidate["repo"], filename, metadata["revision"], metadata["sha256"], metadata["size"], now(), alias, container, context_tokens, runtime, model_format, json.dumps(files), int((plan or {}).get("hybrid_enabled", True)), (plan or {}).get("offload_gb", 0), "basalt" if model_format == "basalt" else "strata" if model_format == "strata-pack" else "vllm" if model_format == "safetensors" else "llama_cpp"))
+                           (candidate["id"], candidate["repo"], filename, metadata["revision"], metadata["sha256"], metadata["size"], now(), alias, container, context_tokens, runtime, model_format, json.dumps(files), int((plan or {}).get("hybrid_enabled", True)), (plan or {}).get("offload_gb", 0), engine))
             MODELS["hf-" + candidate["id"]] = (alias, container)
             serving = None
             self._job(job_id, status="completed", stage="installed; ready to select", ended_at=now())
@@ -5812,6 +5844,9 @@ class ModelManager:
     def serving_config(self, filename, alias, context_tokens, image=None, parallel_slots=1,
                        runtime="gpu", model_format="gguf", hardware=None, cpu_offload_gb=0,
                        hybrid_enabled=True, engine="llama_cpp", repo=""):
+        if engine == "gufo":
+            return gufo_config(hardware or self.hardware(), repo, filename, model_format, alias,
+                               context_tokens, parallel_slots, self.host_dir, self.network, image)
         if model_format == "basalt":
             hardware = hardware or self.hardware()
             if basalt_blocker(hardware) or runtime != "gpu" or not filename.endswith(".basalt"):
@@ -5858,11 +5893,30 @@ class ModelManager:
                    "MODEL_PATH=" + model_path, "CONTEXT=" + str(context_tokens or 4096),
                    "PARALLEL=" + str(parallel_slots), "TUNE=skip", "VISION=off"]
             if model_format == "strata-pack":
+                # New engines convert legacy packs beside their source weights.
+                # Keep generated files out of the read-only download manifest.
+                if not re.fullmatch(r"hf-[a-zA-Z0-9_-]+", filename):
+                    raise ValueError("Invalid Strata pack directory")
+                pack = os.path.join(self.model_dir, filename)
+                cache = os.path.join(self.model_dir, ".strata-data", suffix, "main")
+                for path in (pack, os.path.join(pack, "main"), cache):
+                    if os.path.realpath(path) != os.path.join(os.path.realpath(self.model_dir),
+                                                            os.path.relpath(path, self.model_dir)):
+                        raise ValueError("Unsafe Strata conversion directory")
+                os.makedirs(cache, mode=0o700, exist_ok=True)
+                os.makedirs(os.path.join(pack, "main"), exist_ok=True)
+                host["Binds"].append(data_dir + "/main:" + model_path + "/main:rw")
+                # Opt in per pack. Never force a draft download on other installations.
+                state_dir = os.path.dirname(cache)
+                draft = os.path.join(state_dir, "Strata-data", "models", family, "Qwen4-35B-A3B-MTP.strata")
+                use_mtp = (os.path.isfile(os.path.join(state_dir, "enable-mtp"))
+                           and os.path.isfile(draft) and not os.path.islink(draft)
+                           and os.path.getsize(draft) > 0)
                 # Strata chooses the Q4 or Q8 PLE table from detected RAM.
                 env.extend(["MODEL=" + next(tier for tier in ("Compact", "Balanced", "Ultra")
                                               if os.path.exists(os.path.join(self.model_dir, filename,
                                                   f"Qwen4-35B-A3B-{tier}.strata"))),
-                            "DRAFTING=off"])
+                            "DRAFTING=mtp" if use_mtp else "DRAFTING=off"])
             return {"Image": image, "Env": env,
                     "Labels": {"local-ai.model-manager": "1", "local-ai.engine": "strata"},
                     "StopTimeout": 120, "HostConfig": host}
@@ -5911,8 +5965,11 @@ class ModelManager:
         inspect = docker_api("GET", "/containers/" + name + "/json")
         if inspect["State"].get("Running"):
             return None
-        image_name = (self.selected_strata_image(self.hardware()) if row.get("engine") == "strata" else
+        image_name = (GUFO_IMAGE if row.get("engine") == "gufo" else
+                      self.selected_strata_image(self.hardware()) if row.get("engine") == "strata" else
                       self.runtime_image(row.get("format", "gguf"), row.get("runtime", "gpu")))
+        if row.get("engine") == "gufo":
+            self._ensure_image(image_name)
         image = docker_api("GET", "/images/" + urllib.parse.quote(image_name, safe="") + "/json")["Id"]
         needs_metrics = (row.get("engine") == "llama_cpp" and
                          "--metrics" not in (inspect.get("Config", {}).get("Cmd") or []))
@@ -5935,16 +5992,19 @@ class ModelManager:
 
     def prepare_engine_change(self, mode, engine):
         """Stage a new managed container, leaving the old one for rollback."""
-        if not mode.startswith("hf-") or engine not in ("llama_cpp", "strata"):
+        if not mode.startswith("hf-") or engine not in ("llama_cpp", "strata", "gufo"):
             raise ValueError("Choose an installed GGUF model and a supported engine")
         row = next((item for item in self.installed() if item["candidate_id"] == mode[3:]), None)
-        if not row or row["format"] != "gguf":
-            raise ValueError("Engine switching requires an installed single-file GGUF")
+        if not row or row["format"] not in ("gguf", "gguf-sharded"):
+            raise ValueError("Engine switching requires an installed GGUF")
+        if engine == "gufo" and not gufo_supports(row["repo"], row["filename"], row["format"]):
+            raise ValueError("Unsupported Gufo model or quantization")
         if engine == "strata" and not strata_family(row["repo"], row["filename"], row["format"]):
             raise ValueError("Strata does not list this model family as supported")
         if row["engine"] == engine:
             return None
-        image = (self.selected_strata_image(self.hardware()) if engine == "strata" else
+        image = (GUFO_IMAGE if engine == "gufo" else
+                 self.selected_strata_image(self.hardware()) if engine == "strata" else
                  self.runtime_image(row["format"], row["runtime"]))
         self._ensure_image(image)
         name = row["container"]
@@ -6042,6 +6102,27 @@ def strata_image(hardware):
 
 
 def parse_prometheus(raw, engine):
+    if engine == "gufo":
+        names = {"gufo_slot_generated_tokens_total": "Generated tokens",
+                 "gufo_slot_decode_seconds_total": "Decode seconds",
+                 "gufo_slot_draft_tokens_total": "Draft tokens",
+                 "gufo_slot_draft_accepted_tokens_total": "Accepted draft tokens",
+                 "gufo_device_lost_total": "GPU losses"}
+        totals = {}
+        for line in raw.splitlines():
+            fields = line.split()
+            if len(fields) < 2:
+                continue
+            key = fields[0].split("{", 1)[0]
+            if key not in names:
+                continue
+            try:
+                value = float(fields[1])
+            except ValueError:
+                continue
+            if math.isfinite(value):
+                totals[key] = totals.get(key, 0) + value
+        return {k: {"label": names[k], "value": v} for k, v in totals.items()}
     names = ({
         "llamacpp:prompt_tokens_total": "Prompt tokens",
         "llamacpp:tokens_predicted_total": "Generated tokens",
@@ -6097,6 +6178,81 @@ def drm_name(provider, device):
     if provider == "intel" and device in {"0x56a0", "0x56a1", "0x56a5", "0xe20b", "0xe20c"}:
         return "Intel Arc " + device
     return ("AMD" if provider == "amd" else "Intel") + " GPU (Vulkan)"
+
+
+GUFO_IMAGE = "ghcr.io/gufo-org/toolboxes/gufo-runtime:0.45.0"
+# Official text targets. Only the first shard is passed to Gufo.
+GUFO_MODELS = {
+    "unsloth/Inkling-2-Mini-GGUF": ("Inkling-2-Mini-UD-Q4_K_XL.gguf",),
+    "unsloth/Qwen3.8-27B-GGUF": tuple(f"Qwen3.8-27B-UD-Q{bits}_K_XL.gguf" for bits in (4, 8)),
+    "unsloth/Qwen4-35B-A3B-GGUF": tuple(
+        f"Qwen4-35B-A3B-UD-Q{bits}_K_XL-00001-of-00002.gguf" for bits in (4, 8)),
+    "unsloth/Qwen3.8-Flash-Next-GGUF": ("Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",),
+}
+
+
+def gufo_devices(render_devices, sys_root="/host_sys"):
+    """Match KFD GPU nodes to their DRM minors, avoiding CPU and discrete nodes."""
+    from pathlib import Path
+    nodes = Path(sys_root) / "class/kfd/kfd/topology/nodes"
+    found = {}
+    for path in sorted(nodes.glob("*/properties")):
+        try:
+            fields = dict(line.split() for line in path.read_text().splitlines() if len(line.split()) == 2)
+            target = {"110500": "gfx1150", "110501": "gfx1151"}.get(fields.get("gfx_target_version"))
+            device = "/dev/dri/renderD" + fields["drm_render_minor"]
+            if target and device in render_devices:
+                found[device] = target
+        except (OSError, KeyError, UnicodeError):
+            continue
+    return found
+
+
+def gufo_blocker(hw):
+    if hw.get("architecture") not in ("x86_64", "amd64"):
+        return "Gufo requires an x86-64 Linux host"
+    if not any(node in hw.get("render_devices", []) and re.fullmatch(r"/dev/dri/renderD[0-9]+", node)
+               and target in ("gfx1150", "gfx1151") for node, target in hw.get("gufo_devices", {}).items()):
+        return "Gufo requires a Strix or Gorgon Point/Halo GPU with AMD KFD and a matching render device"
+    return ""
+
+
+def gufo_supports(repo, filename, fmt):
+    name = re.sub(r"^discovered-[0-9a-f]{16}--", "", filename.rsplit("/", 1)[-1])
+    expected = "gguf-sharded" if "-00001-of-" in name else "gguf"
+    return fmt == expected and name in GUFO_MODELS.get(repo, ())
+
+
+def gufo_config(hw, repo, filename, fmt, alias, context, slots, host_dir, network, image=None):
+    import os
+    if gufo_blocker(hw):
+        raise ValueError(gufo_blocker(hw))
+    if (not gufo_supports(repo, filename, fmt) or filename.startswith("/") or
+            any(part in ("", ".", "..") for part in filename.split("/")) or ":" in filename):
+        raise ValueError("Choose a supported Gufo GGUF or complete shard set")
+    render = next(node for node, target in hw["gufo_devices"].items()
+                  if target in ("gfx1150", "gfx1151") and node in hw["render_devices"]
+                  and re.fullmatch(r"/dev/dri/renderD[0-9]+", node))
+    # Expose just this file or its shard directory. Gufo ignores bearer keys.
+    if fmt == "gguf-sharded" and "/" not in filename:
+        raise ValueError("Gufo shards must have a dedicated model directory")
+    source = os.path.join(host_dir, filename)
+    target = "/weights/" + os.path.basename(filename)
+    bind = (os.path.dirname(source) + ":/weights:ro" if fmt == "gguf-sharded"
+            else source + ":" + target + ":ro")
+    return {"Image": image or GUFO_IMAGE, "User": "0:0",
+            "Labels": {"local-ai.engine": "gufo", "local-ai.model-manager": "1",
+                       "local-ai.gfx": hw["gufo_devices"][render]},
+            "Env": [f"CONTEXT={context}", f"PARALLEL={slots}"],
+            "Cmd": ["gufo", "serve", "--host", "0.0.0.0", "--port", "8080", "--no-download",
+                    "llm", "--model", target, "--served-model-name", alias, "--context", str(context),
+                    "--sessions", str(slots), "--speculative", "off"],
+            "HostConfig": {"Binds": [bind], "NetworkMode": network,
+                           "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges:true"],
+                           "Devices": [{"PathOnHost": dev, "PathInContainer": dev, "CgroupPermissions": "rw"}
+                                       for dev in ("/dev/kfd", render)],
+                           "Ulimits": [{"Name": "memlock", "Soft": -1, "Hard": -1}],
+                           "RestartPolicy": {"Name": "unless-stopped"}}}
 ENGINE_RUNTIME
 
 cat > "$INSTALL_DIR/gpu_control/engine_metrics.js" <<'ENGINE_METRICS_JS'
@@ -6188,6 +6344,11 @@ def memory_plan(hardware, weight_bytes, model_format="gguf", enabled=True):
     gguf = model_format.startswith("gguf") or model_format == "strata-pack"
     gpu_runtime = ("gpu" if provider == "nvidia" and vram else
                    "vulkan" if gguf and provider in ("amd", "intel") and hardware.get("render_devices") else None)
+    if gguf and hardware.get("gufo_devices") and provider == "amd":
+        # On Ryzen AI, GPU memory belongs to the same physical pool.
+        return {"runtime": "vulkan", "fits": demand <= ram_budget,
+                "ram_needed_gib": math.ceil(demand / GIB), "offload_gb": 0,
+                "hybrid_used": False, "hybrid_enabled": bool(enabled)}
     if not gpu_runtime:
         return {"runtime": "cpu", "fits": demand <= ram_budget, "ram_needed_gib": math.ceil(demand / GIB),
                 "offload_gb": 0, "hybrid_used": False, "hybrid_enabled": bool(enabled)}
@@ -6302,7 +6463,7 @@ from benchmark_views import shell
 from media_catalog import family
 from hybrid_memory import memory_plan
 from model_catalog import BY_ID, ModelManager, model_display_name, preferred_alias
-from engine_runtime import BASALT_IMAGE, basalt_blocker, strata_family, strata_image
+from engine_runtime import GUFO_IMAGE, gufo_supports, gufo_blocker, BASALT_IMAGE, basalt_blocker, strata_family, strata_image
 
 MODEL_TABS = ("system", "language", "image", "inpainting", "video", "transcription", "speech")
 MODEL_TAB_LABELS = ("System", "Language", "Image", "Inpainting", "Video", "Transcription", "Speech")
@@ -6363,6 +6524,8 @@ def compatible_engines(item, hardware=None, engine_images=()):
         names = ("vLLM",)
     elif fmt.startswith("gguf"):
         names = ("llama.cpp",)
+        if "gufo" in selectable_engines(item, hardware):
+            names += ("Gufo",)
         filename = item.get("filename") or item.get("file") or ""
         if fmt == "gguf" and strata_family(item.get("repo", ""), filename, fmt):
             try:
@@ -6374,7 +6537,7 @@ def compatible_engines(item, hardware=None, engine_images=()):
     else:
         return "Engine compatibility unknown"
     runtime = item.get("runtime", "gpu")
-    expected = {"llama.cpp": ModelManager.runtime_image("gguf", runtime),
+    expected = {"Gufo": GUFO_IMAGE, "llama.cpp": ModelManager.runtime_image("gguf", runtime),
                 "vLLM": ModelManager.runtime_image("safetensors", runtime)}
     def present(name):
         return ("strata-selected" in engine_images if name == "Strata" else
@@ -6408,6 +6571,8 @@ def selectable_engines(item, hardware=None):
     if not model_format.startswith("gguf"):
         return ()
     choices = ["llama_cpp"]
+    if not gufo_blocker(hardware or {}) and gufo_supports(item.get("repo", ""), item.get("filename") or item.get("file", ""), model_format):
+        choices.append("gufo")
     if model_format == "gguf" and strata_family(item.get("repo", ""), item.get("filename", ""), "gguf"):
         try:
             strata_image(hardware or {})
@@ -6490,7 +6655,8 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
     rows = []
     for item in search["items"][(search_page - 1) * page_size:search_page * page_size]:
         installed_here = item["id"] in installed_ids or (item["repo"], item["sha256"]) in installed_files
-        needs_engine = (item.get("runtime") == "gpu" and item.get("format", "gguf").startswith("gguf") and
+        gufo_install = item.get("preferred_engine") == "gufo"
+        needs_engine = (not gufo_install and item.get("runtime") == "gpu" and item.get("format", "gguf").startswith("gguf") and
                         item.get("min_engine_build", 0) > engine_build)
         busy = item["id"] in installing
         fit = bool(item.get("fits"))
@@ -6503,6 +6669,9 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
         override = ('' if fit else
                     '<label class="note"><input type="checkbox" name="override_fit" value="1" required> '
                     'Try anyway; loading may fail or use swap and run slowly</label><br>')
+        if gufo_install and "gufo" not in selectable_engines(item, hardware):
+            disabled, override = " disabled", ""
+            state = gufo_blocker(hardware or {}) or "Gufo compatibility changed. Search again."
         if item.get("format") == "basalt":
             reason = basalt_blocker(hardware or {}) or ("Build Basalt on System first" if BASALT_IMAGE not in engine_images else
                      "GPU placement required" if item.get("runtime") != "gpu" else "")
@@ -6516,9 +6685,10 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
         if item.get("quantization"):
             variant += " / " + item["quantization"].upper()
         file_label = item["file"] + (f' ({len(item["files"])} files)' if len(item.get("files", [])) > 1 else "")
-        runtime_label = ("Basalt GPU" if item.get("format") == "basalt" else "Strata GPU" if item.get("format") == "strata-pack" else
+        runtime_label = ("Gufo · shared RAM" if gufo_install else
+                         "Basalt GPU" if item.get("format") == "basalt" else "Strata GPU" if item.get("format") == "strata-pack" else
                          item.get("runtime", "gpu").upper())
-        if item.get("hybrid_used"):
+        if item.get("hybrid_used") and not gufo_install:
             runtime_label += f' + RAM (est. {item.get("ram_needed_gib", "?")} GiB)'
         rows.append(f'<tr><td><a href="https://huggingface.co/{esc(item["repo"])}" target="_blank" rel="noopener noreferrer">'
                     f'{esc(item["repo"])}</a><small class="note model-meta">Compatible engines: {esc(compatible_engines(item, hardware, engine_images))}</small></td><td>{esc(variant)}<br>{esc(file_label)}</td><td>{esc(item["size_gb"])} GB</td>'
@@ -6537,10 +6707,10 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
     search_engine = search.get("engine") or "any"
     engine_options = ''.join(f'<option value="{value}"{" selected" if search_engine == value else ""}>{label}</option>'
                              for value, label in (("any", "Any engine"), ("llama_cpp", "llama.cpp"),
-                                                  ("strata", "Strata"), ("basalt", "Basalt"), ("vllm", "vLLM")))
+                                                  ("gufo", "Gufo"), ("strata", "Strata"), ("basalt", "Basalt"), ("vllm", "vLLM")))
     installed_rows = []
     for item in installed:
-        assistance = "Managed by Basalt" if item.get("format") == "basalt" else "Enabled" if item.get("hybrid_enabled", 1) else "Disabled"
+        assistance = "Unified memory" if item.get("engine") == "gufo" else "Managed by Basalt" if item.get("format") == "basalt" else "Enabled" if item.get("hybrid_enabled", 1) else "Disabled"
         if item.get("cpu_offload_gb"):
             assistance += f' · {item["cpu_offload_gb"]} GiB vLLM offload'
         plan = memory_plan(hardware or {}, item["size"], item.get("format", "gguf"), hybrid_enabled)
@@ -6548,7 +6718,7 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
                    plan["hybrid_enabled"] != bool(item.get("hybrid_enabled", 1)) or
                    plan["offload_gb"] != item.get("cpu_offload_gb", 0))
         apply_form = ""
-        if differs and item.get("format") != "basalt":
+        if differs and item.get("format") != "basalt" and item.get("engine") != "gufo":
             override = ('' if plan["fits"] else
                         '<label class="note"><input type="checkbox" name="override_fit" value="1" required> Try anyway</label> ')
             apply_form = (f'<details class="model-action-panel"><summary>Update memory setting</summary>'
@@ -6557,20 +6727,21 @@ def specific_search_section(search, installed, jobs, csrf, engine=None, hardware
                           f'<input type="hidden" name="candidate" value="{esc(item["candidate_id"])}">'
                           f'{override}<button type="submit">Apply saved preference</button></form></details>')
         installed_rows.append(f'<tr><td>{installed_model_identity(item, hardware, engine_images)}</td>'
-                              f'<td>{"STRATA / GPU" if item.get("format") == "strata-pack" else esc(item.get("format", "gguf").upper()) + " / " + esc(item.get("runtime", "gpu").upper())}</td>'
+                              f'<td>{"Gufo / AMD" if item.get("engine") == "gufo" else "STRATA / GPU" if item.get("format") == "strata-pack" else esc(item.get("format", "gguf").upper()) + " / " + esc(item.get("runtime", "gpu").upper())}</td>'
                               f'<td>{esc(assistance)}</td>'
                               f'<td><div class="model-actions">{activate_form(item, csrf, hardware)}'
                               f'{apply_form}{rename_form(item, csrf, installed, active_models)}'
                               f'{uninstall_form(item, csrf, active_models)}</div></td></tr>')
     return (f'<section class="card" id="specific-search"><h2>Search Hugging Face models by name or engine</h2>'
             '<p>Search by model name, publisher, exact owner/repository ID, or a Hugging Face repository URL. '
-            'Choose Basalt to browse .basalt files or filter by filename, model, or publisher. Choose Strata and leave the text box blank to browse its recognized model families, including Qwen4 native packs; enter Qwen or unsloth to refine that list. '
-            'The engine filter shows candidates the switcher can stage on detected hardware, not a successful engine load test. '
-            'Broad Strata searches inspect up to 120 popular GGUF repositories and show up to 200 verified variants; use a name or publisher to find others. '
-            'Without an engine filter, search lists complete GGUF shard sets, single-file GGUF, verified Qwen4 Strata packs, and Safetensors repositories with standard tokenizer and configuration files. '
+            'Leave the query blank with Gufo, Strata or Basalt to browse supported variants. '
+            'On AMD Strix and Gorgon, choose Gufo to install with that engine or refine by publisher, model or quantization. '
+            'Any engine prioritizes Gufo matches on those hosts and stages ordinary GGUF downloads with llama.cpp. '
+            'The installed row lets you switch compatible files between engines. '
+            'Compatibility is an estimate until you activate the model. '
             'A model is downloaded only after you choose Install. The memory estimate reserves space for serving and the host; '
             'you can explicitly try a model that exceeds this estimate. Disk capacity and SHA256 verification still apply. '
-            'NVIDIA uses CUDA, AMD and Intel use Vulkan for GGUF where render devices are available, and CPU inference remains available. '
+            'llama.cpp supports CUDA, Vulkan and CPU. Gufo uses AMD unified memory. Strata also supports native Qwen4 packs. Basalt needs a compatible Blackwell GPU and a version 2 pack. '
             'Safetensors uses vLLM on NVIDIA or CPU; AWQ and GPTQ support depends on the engine and model architecture. '
             'Loading, context, and speed are unverified until the model runs. Try anyway overrides the memory estimate only; '
             'it cannot make an unsupported engine or missing files work. Gated models and projector files are excluded. '
@@ -6684,7 +6855,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                   'For NVIDIA Safetensors, vLLM receives an estimated CPU weight offload budget. '
                   'This can make larger models load, but each request may move weights across the GPU connection and run much slower. '
                   'The switcher reserves RAM for Ubuntu and GPU memory for serving; actual fit and speed are verified only when you activate and test a model. '
-                  'Disabling this preference selects CPU inference for models estimated too large for GPU memory. '
+                  'For discrete GPUs, disabling assistance selects CPU inference if the model exceeds the GPU budget. Gufo uses unified memory and Basalt manages its own placement. '
                   'This preference affects new installs. Apply it to an installed model using the control in that model’s row below.</p>'
                   f'<form method="post" action="/models/hybrid"><input type="hidden" name="token" value="{esc(csrf)}">'
                   f'<label><input type="checkbox" name="enabled" value="1"{" checked" if hybrid_enabled else ""}> '
@@ -6715,7 +6886,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                   'The previous image is restored if the active model does not become ready. '
                   'Models installed from discoveries use the updated engine when next activated after switching away. '
                   'This check is for llama.cpp CUDA 13 regardless of which engine is active. '
-                  'Strata, vLLM, and ComfyUI are not changed by this button.</p>'
+                  'This button updates only the llama.cpp CUDA 13 image.</p>'
                   f'<form method="post" action="/models/engine/check"><input type="hidden" name="token" value="{esc(csrf)}">'
                   '<button type="submit">Check engine updates now</button></form>' + engine_action
                   + (f'<p>Latest update job: <strong>{esc(engine_job.get("status"))}</strong> · {esc(engine_job.get("stage"))}'
@@ -6744,6 +6915,12 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                    '<button type="submit">Check Strata updates</button></form>' + strata_action +
                    (f'<p>Latest Strata update: <strong>{esc(strata_job.get("status"))}</strong> · '
                     f'{esc(strata_job.get("stage"))} · {esc(strata_job.get("error"))}</p>' if strata_job else '') + '</div>')
+    if not gufo_blocker(hardware):
+        status = "Installed" if GUFO_IMAGE in engine_images else "Downloads on first activation"
+        engine_box += (f'<div class="strata-updates"><h3>Gufo · AMD Ryzen AI</h3><p>{status} · {esc(GUFO_IMAGE)} · '
+                       f'{esc(", ".join(hardware["gufo_devices"].values()))}</p>'
+                       '<p>Choose Gufo under Language to install compatible GGUF files. This release pins the Gufo version and provides no separate update button. '
+                       'The GPU shares system memory. Allow space for the host and context.</p></div>')
     basalt = basalt or {}
     reason = basalt_blocker(hardware)
     installed_tag = next((ref.split(":", 1)[1] for ref in engine_images if ref.startswith("basalt-version:")), "")
@@ -6778,7 +6955,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                    'Applying an update can briefly interrupt an active installer vLLM model; readiness is checked and the previous image is restored if it fails. '
                    'Switcher-installed Safetensors models use the updated image when next activated. '
                    'An active switcher-installed model continues on its current image until you switch away and back. '
-                   'This does not update llama.cpp, Strata, or ComfyUI.</p>'
+                   'Other engines retain their current images.</p>'
                    f'<form method="post" action="/models/vllm/check"><input type="hidden" name="token" value="{esc(csrf)}">'
                    '<button type="submit">Check vLLM updates</button></form>' + vllm_action +
                    (f'<p>Latest vLLM update: <strong>{esc(vllm_job.get("status"))}</strong> · '
@@ -7143,7 +7320,7 @@ import urllib.request
 import uuid
 from model_artifacts import artifact_sets, SAFE_PATH
 from hybrid_memory import memory_plan
-from engine_runtime import strata_family, strata_image
+from engine_runtime import GUFO_MODELS, gufo_supports, gufo_blocker, strata_family, strata_image
 
 
 AUTHORS = ("bartowski", "unsloth", "mradermacher")
@@ -7152,7 +7329,7 @@ MAX_RESULTS = 10
 SEARCH_RESULTS = 200
 STRATA_REPO_LIMIT = 120
 STRATA_SEARCH_TERMS = ("Qwen4-35B-A3B-Strata", "Qwen3.6-35B-A3B", "Qwen3.8-Flash-Next", "Inkling-2-Mini")
-SEARCH_ENGINES = ("any", "basalt", "llama_cpp", "strata", "vllm")
+SEARCH_ENGINES = ("any", "gufo", "basalt", "llama_cpp", "strata", "vllm")
 REPO_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}"
 MIN_ENGINE_BUILD = {"inkling-2-mini": 12600}
 
@@ -7170,6 +7347,16 @@ def candidate_id(repo, filename):
     return "discovered-" + hashlib.sha256((repo + "/" + filename).encode()).hexdigest()[:16]
 
 
+def gufo_matches(repo, filename, query):
+    """Match publisher, model and quantization, including punctuation-free names."""
+    if re.fullmatch(REPO_PATTERN, query):
+        return repo.casefold() == query.casefold()
+    def compact(text):
+        return re.sub(r"[^a-z0-9]", "", text.casefold())
+    target = compact(repo + " " + filename)
+    return all(compact(term) in target for term in query.split())
+
+
 def normalize_search(value):
     value = value.strip()
     if value.startswith("https://huggingface.co/"):
@@ -7182,7 +7369,7 @@ def normalize_search(value):
 
 
 def verified_ggufs(siblings):
-    """Only standalone GGUF weights with a verifiable Hub LFS digest are installable."""
+    """List standalone GGUF files with Hub LFS digests. Full search uses artifact_sets for bundles."""
     files = []
     for row in siblings:
         name = row.get("rfilename", "")
@@ -7279,8 +7466,8 @@ class CatalogDiscovery:
         if engine not in SEARCH_ENGINES:
             raise ValueError("Choose a supported engine filter")
         query = normalize_search(query) if query.strip() else ""
-        if not query and engine not in ("strata", "basalt"):
-            raise ValueError("Enter a model or repository, or choose Strata or Basalt to browse compatible families")
+        if not query and engine not in ("gufo", "strata", "basalt"):
+            raise ValueError("Enter a model or repository, or choose Gufo, Strata or Basalt to browse compatible families")
         with self.lock:
             if self.busy:
                 raise RuntimeError("Another Hugging Face search is running")
@@ -7298,7 +7485,12 @@ class CatalogDiscovery:
             hybrid_enabled = self.model_manager.hybrid_enabled()
             if engine == "strata":
                 strata_image(hardware)  # No Strata container is available for some GPUs and CPU-only hosts.
-            if query and re.fullmatch(REPO_PATTERN, query):
+            if engine == "gufo":
+                if gufo_blocker(hardware):
+                    raise ValueError(gufo_blocker(hardware))
+                repos = [{"id": repo} for repo, names in GUFO_MODELS.items()
+                         if any(gufo_matches(repo, name, query) for name in names)]
+            elif query and re.fullmatch(REPO_PATTERN, query):
                 repos = [{"id": query}]
             elif engine == "basalt":
                 repos = fetch_json("https://huggingface.co/api/models?search=basalt&sort=downloads&direction=-1&limit=100")
@@ -7330,6 +7522,14 @@ class CatalogDiscovery:
                 repos = fetch_json(url)
                 if not isinstance(repos, list):
                     raise ValueError("Hugging Face search returned an unexpected response")
+            # Preserve Gufo matches even when the Hub ranks the repository below
+            # our inspection limit or lists other quantizations first.
+            prefer_gufo = engine == "any" and not gufo_blocker(hardware)
+            if prefer_gufo and not re.fullmatch(REPO_PATTERN, query):
+                preferred = [repo for repo, names in GUFO_MODELS.items()
+                             if any(gufo_matches(repo, name, query) for name in names)]
+                repos = [{"id": repo} for repo in preferred] + [r for r in repos if r.get("id") not in preferred]
+
             def inspect(summary):
                 repo = summary.get("id", "")
                 if not isinstance(repo, str) or not re.fullmatch(REPO_PATTERN, repo):
@@ -7347,9 +7547,13 @@ class CatalogDiscovery:
                 lower = repo.lower()
                 minimum = max((build for family, build in MIN_ENGINE_BUILD.items() if family in lower), default=0)
                 artifacts = artifact_sets(info.get("siblings", []), info.get("config"))
+                if prefer_gufo and repo in GUFO_MODELS:
+                    artifacts.sort(key=lambda entry: not (
+                        gufo_supports(repo, entry["file"], entry["format"]) and gufo_matches(repo, entry["file"], query)))
                 if repo != "strata-engine/Qwen4-35B-A3B-Strata" or hardware.get("gpu_provider") == "intel":
                     artifacts = [entry for entry in artifacts if entry["format"] != "strata-pack"]
                 return [{"id": candidate_id(repo, entry["file"]), "name": repo.split("/", 1)[1],
+                         "preferred_engine": "gufo" if engine == "gufo" else None,
                          "repo": repo, "file": entry["file"], "files": entry["files"],
                          "format": entry["format"], "quantization": entry.get("quantization", ""),
                          "revision": info["sha"], "sha256": entry["sha256"],
@@ -7361,6 +7565,8 @@ class CatalogDiscovery:
                          }
                         for entry in artifacts
                         if ((engine == "any") or
+                            (engine == "gufo" and gufo_supports(repo, entry["file"], entry["format"]) and
+                             gufo_matches(repo, entry["file"], query)) or
                             (engine == "basalt" and entry["format"] == "basalt" and
                              all(word in (lower + " " + entry["file"].lower()) for word in query.lower().split())) or
                             (engine == "llama_cpp" and entry["format"].startswith("gguf")) or
@@ -7957,8 +8163,13 @@ class StrataUpdates:
         return job_id
 
     def _wait_ready(self, name):
-        for _ in range(120):
-            state = docker_api("GET", "/containers/" + name + "/json")["State"]
+        # Large packs on network storage may need conversion and full verification.
+        deadline = time.monotonic() + 1200
+        while time.monotonic() < deadline:
+            container = docker_api("GET", "/containers/" + name + "/json")
+            if container.get("RestartCount", 0) >= 3:
+                raise RuntimeError("Updated Strata repeatedly restarted during model preparation")
+            state = container["State"]
             if state.get("Status") in ("exited", "dead"):
                 raise RuntimeError("Updated Strata container exited while loading")
             try:
@@ -7971,7 +8182,7 @@ class StrataUpdates:
             except (OSError, ValueError, KeyError):
                 pass
             time.sleep(3)
-        raise TimeoutError("Updated Strata model did not become ready within six minutes")
+        raise TimeoutError("Updated Strata model did not become ready within twenty minutes")
 
     def _update(self, job_id, hardware, old, new):
         name = backup = None
@@ -9986,6 +10197,7 @@ class ParallelTuner:
                            self.model_manager.serving_config(row["filename"], row["alias"],
                                                              row["context_tokens"], old["Image"], slots,
                                                              row.get("runtime", "gpu"), row.get("format", "gguf"),
+                                                             engine=row.get("engine", "llama_cpp"), repo=row.get("repo", ""),
                                                              cpu_offload_gb=row.get("cpu_offload_gb", 0),
                                                              hybrid_enabled=bool(row.get("hybrid_enabled", 1))))
                 docker_api("POST", "/containers/" + current["container"] + "/start")
@@ -10183,7 +10395,7 @@ def context_flag(command):
 
 
 def parallel_slots(command):
-    for flag in ("--parallel", "--max-num-seqs"):
+    for flag in ("--parallel", "--max-num-seqs", "--sessions"):
         if flag in command:
             return int(command[command.index(flag) + 1])
     return 1
@@ -10239,7 +10451,7 @@ class ContextTuner:
                 continue
             try:
                 inspect = docker_api("GET", "/containers/" + container + "/json")
-                if inspect["Config"].get("Labels", {}).get("local-ai.engine") in ("strata", "basalt"):
+                if inspect["Config"].get("Labels", {}).get("local-ai.engine") in ("gufo", "strata", "basalt"):
                     env = dict(item.split("=", 1) for item in inspect["Config"].get("Env", []) if "=" in item)
                     tokens, slots = int(env["CONTEXT"]), int(env["PARALLEL"])
                 else:
@@ -10267,7 +10479,7 @@ class ContextTuner:
         if not inspect["State"].get("Running"):
             return None
         engine = inspect["Config"].get("Labels", {}).get("local-ai.engine")
-        if engine in ("strata", "basalt"):
+        if engine in ("gufo", "strata", "basalt"):
             env = dict(item.split("=", 1) for item in inspect["Config"].get("Env", []) if "=" in item)
             tokens = int(env["CONTEXT"])
             slots = int(env.get("PARALLEL", 1))
@@ -10338,7 +10550,7 @@ class ContextTuner:
             try:
                 inspect = docker_api("GET", "/containers/" + current["container"] + "/json")
                 health = (inspect["State"].get("Health") or {}).get("Status")
-                if current.get("engine") in ("strata", "basalt"):
+                if current.get("engine") in ("gufo", "strata", "basalt"):
                     env = dict(item.split("=", 1) for item in inspect["Config"].get("Env", []) if "=" in item)
                     actual = int(env["CONTEXT"])
                 else:
@@ -12975,6 +13187,11 @@ def adapter_controls(row, role):
         match = item["matches"].get(row.get(key), "Choose a base model")
         hints = "".join(f'<small>{esc(label)} · {esc(filename)}</small>'
                         for filename, label in item.get("workflows", {}).items())
+        targets = {"image": "checkpoints", "inpainting": "image_edit_checkpoints", "video": "video_models"}
+        for filename in row.get(targets[role], []):
+            if item["matches"].get(filename, "").startswith("Likely"):
+                hints += (f'<button type="button" data-pair-base="{esc(filename)}">'
+                          f'Use {esc(filename)} with this adapter</button>')
         controls.append(f'<div class="adapter-row" data-matches="{esc(json.dumps(item["matches"]))}">'
                         f'<label><input type="checkbox" name="enable_{suffix}"{enabled}> {esc(name)}</label>'
                         f'<label>Strength <input type="number" name="strength_{suffix}" min="-2" max="2" step="0.05" '
@@ -12982,7 +13199,7 @@ def adapter_controls(row, role):
                         f'<small role="status">{esc(match)}</small>{hints}</div>')
     count = sum(bool(x.get("enabled")) for x in selected.values())
     return (f'<details class="adapter-list" data-base="{field}"><summary>LoRA adapters · {count} enabled</summary>'
-            '<p class="note">Enable up to eight. They apply in the order shown. Start at 1, lower for less effect, '
+            '<p class="note">Choose a compatible base in this row, then use Load profile to apply changes. Save choices only updates the saved profile. Enable up to eight. They apply in the order shown. Start at 1, lower for less effect, '
             'or use a negative value to reverse the effect. Higher strengths can introduce artifacts. '
             'Family matches are estimates. Known mismatches cannot be enabled.</p>' +
             "".join(controls) + f'<a href="/models?tab={role}">Find adapters and base models</a></details>')
@@ -13169,6 +13386,9 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
                      '<a href="/benchmarks">Compare benchmarks</a></p></section>')
     current = (f'Active profile: {esc(active["name"])}; language model: {esc(active["text_mode"])}.'
                if active else 'No multimodal profile is active.')
+    if active and active.get("video_model"):
+        names = [esc(item["name"]) for item in active.get("loras", {}).get("video", []) if item.get("enabled")]
+        current += f' Active video model: {esc(active["video_model"])}. Video adapters: {", ".join(names) or "none"}.'
     planner_install = ('' if planner_installed else
                        f'<form method="post" action="/models/install"><input type="hidden" name="token" value="{esc(csrf)}">'
                        '<input type="hidden" name="candidate" value="qwen3-06b-planner">'
@@ -13225,7 +13445,7 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
         f'tabindex="{0 if row["id"] == selected_id else -1}" '
         f'data-profile-tab="{esc(row["id"])}">{esc(row["name"])}</button>'
         for row in rows)
-    tab_script = '<script src="/assets/operation_poll.js?v=profiles-3" defer></script>'
+    tab_script = '<script src="/assets/operation_poll.js?v=profiles-4" defer></script>'
     tab_style = '''<style>.profile-tab-list{display:flex;gap:.45rem;overflow-x:auto;padding:.25rem 0 .8rem;
       border-bottom:1px solid #3b5558}.profile-tab-list button{flex:0 0 auto;background:#203438;color:#d9e8e4;
       border:1px solid #49636a}.profile-tab-list button[aria-selected="true"]{background:#e9b977;
