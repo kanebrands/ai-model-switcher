@@ -48,6 +48,10 @@ for old, new in updates:
         config = config.replace(old, new, 1)
     elif new not in config:
         raise SystemExit("Existing nginx API routing differs from the installed template; cannot safely enable client limits")
+route = "proxy_pass http://$switcher_upstream;"
+location = config.split(route, 1)[1].split("}", 1)[0]
+if "proxy_read_timeout" not in location:
+    config = config.replace(route, route + "\\n            proxy_read_timeout 180s;", 1)
 if config != original:
     path.write_text(config)
 PY_NGINX_GATEWAY

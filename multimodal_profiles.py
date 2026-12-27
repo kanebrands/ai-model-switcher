@@ -2,6 +2,7 @@
 import html
 import hashlib
 import json
+import re
 from pathlib import Path
 import sqlite3
 import urllib.parse
@@ -14,6 +15,7 @@ RECIPES = (
     ("general", "General assistant", "Chat, coding, documents, audio, images, and video when installed", "base"),
     ("documents", "Document desk", "PDF extraction, OCR, and spoken transcription", "small"),
     ("code", "Code desk", "Code generation and repository work", "tiny"),
+    ("cad", "CAD / 3D Modeling", "Design parametric parts and download editable OpenSCAD source", "tiny"),
     ("creative", "Creative studio", "Text assistance and queued ComfyUI images", "base"),
     ("video", "Video studio", "Text-to-video clips through ComfyUI", "base"),
     ("audio", "Audio desk", "Speech transcription and speech generation", "small"),
@@ -103,7 +105,7 @@ def recommend(hardware, modes, media_ready, worker_enabled, checkpoints=(), curr
     for ident, label, use, asr in RECIPES:
         video = bool(worker_enabled and media_ready and video_choices)
         image = bool(worker_enabled and media_ready and image_checkpoints)
-        available = bool((worker_enabled or ident in ("general", "code")) and (ident not in ("creative", "video") or
+        available = bool((worker_enabled or ident in ("general", "code", "cad")) and (ident not in ("creative", "video") or
                                              (image if ident == "creative" else video)))
         rows.append({"id": ident, "name": label, "use": use, "text_mode": chosen,
                      "text_modes": sorted(modes),
@@ -270,8 +272,10 @@ def text_fit(info, role, prefer_ablit=False):
     features = (info.get("features") or "").lower()
     context = int(info.get("context_tokens") or 0)
     ablit = bool(info.get("ablit"))
-    score = (2 if context >= 32768 and role in ("documents", "code") else 0)
-    score += 3 if role == "code" and ("coder" in name or "coding" in features) else 0
+    score = (2 if context >= 32768 and role in ("documents", "code", "cad") else 0)
+    score += 3 if role in ("code", "cad") and ("coder" in name or "coding" in features) else 0
+    if role == "cad" and any(word in name + " " + features for word in ("openscad", "cadquery", "text-to-cad")):
+        score += 5
     score += 2 if role == "documents" and ("document" in features or "reasoning" in features) else 0
     score += 2 if role in ("creative", "video") and ablit else 0
     score += 3 if prefer_ablit and ablit else 0
@@ -325,6 +329,45 @@ def live_queue_card(items, csrf, error=None):
             + '</tbody></table></div></section>')
 
 
+def cad_source(profile, ident, mode, prompt, snapshot, chat):
+    """Ask the loaded specialist directly. Never execute generated geometry on the host."""
+    if not profile or profile.get("base") != "cad" or profile.get("id") != ident or profile.get("text_mode") != mode:
+        raise RuntimeError("Load this CAD profile with your chosen model first.")
+    if snapshot.get("state") != "ready" or snapshot.get("mode") != mode or not snapshot.get("api_id"):
+        raise RuntimeError("Wait for the selected CAD model to become ready or reload the profile.")
+    if not 1 <= len(prompt.strip()) <= 4000:
+        raise ValueError("Describe the part in 1 to 4,000 characters.")
+    messages = [{"role": "system", "content": (
+        "Return only complete, standalone OpenSCAD source for the described 3D model. "
+        "Use millimeters, named parameters at the top, and comments for assumptions. "
+        "Instantiate the geometry. No external files, libraries, Markdown or prose.")},
+        {"role": "user", "content": prompt.strip()}]
+    result, _ = chat(mode, snapshot["api_id"], messages, 4096, 0.2)
+    choice = (result.get("choices") or [{}])[0]
+    source = (choice.get("message", {}).get("content") or "").strip()
+    fence = re.fullmatch(r"`{3}(?:openscad|scad)?\s*\n(.*?)\n`{3}", source, re.S | re.I)
+    if fence:
+        source = fence[1].strip()
+    if (choice.get("finish_reason") == "length" or "```" in source or
+            re.search(r"\b(?:include|use|import|surface)\s*[<(]", source, re.I) or
+            not re.search(r"\b(?:cube|cylinder|sphere|polyhedron|linear_extrude|rotate_extrude|text|polygon)\s*\(", source)):
+        raise ValueError("The model did not return complete standalone OpenSCAD. Simplify the part or try a coding model.")
+    return (source + "\n").encode("utf-8")
+
+
+def cad_controls(row, active):
+    if row["base"] != "cad":
+        return ""
+    if not active or active.get("id") != row["id"] or active.get("text_mode") != row["text_mode"]:
+        return '<p>Choose a CAD model and click Load profile to enable OpenSCAD generation.</p>'
+    return ('<label>Describe your part and dimensions in millimeters'
+            '<textarea style="display:block;width:100%;margin:.7rem 0" name="prompt" rows="5" maxlength="4000" '
+            'placeholder="A 60 × 30 × 4 mm plate with four 4 mm through holes, each centered 6 mm from both adjacent edges."></textarea></label>'
+            '<button type="submit" formaction="/profiles/cad">Generate and download .scad</button>'
+            '<p class="note">Load the profile again after changing models. Review the source, dimensions and clearances '
+            'in OpenSCAD before rendering or exporting STL. The switcher does not execute the file.</p>')
+
+
 def page(rows, active, hardware, csrf, jobs=(), model_info=None,
          planner_installed=False, planner_state="not created", live_jobs=(), queue_error=None):
     esc = lambda value: html.escape(str(value), quote=True)
@@ -335,7 +378,8 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
     for row in rows:
         state = "Available" if row["available"] else "Unavailable"
         models = (
-            ("Language model", "Chat, coding, document analysis", "text_mode", row["text_modes"],
+            ("CAD model" if row["base"] == "cad" else "Language model",
+             "Parametric OpenSCAD generation" if row["base"] == "cad" else "Chat, coding, document analysis", "text_mode", row["text_modes"],
              row["text_mode"], lambda mode: model_info.get("text", {}).get(mode, {}).get("name", mode),
              "Install a language model"),
             ("Image checkpoint", "Image generation and full-frame edits", "checkpoint", row["checkpoints"],
@@ -380,7 +424,7 @@ def page(rows, active, hardware, csrf, jobs=(), model_info=None,
                   f'<input type="hidden" name="token" value="{esc(csrf)}">'
                   f'<input type="hidden" name="profile" value="{esc(row["id"])}">{model_table}'
                   f'<div class="profile-options">{orchestration}{preference}</div>'
-                  f'<div class="profile-actions">{custom_name}{buttons}</div></form>')
+                  f'<div class="profile-actions">{custom_name}{buttons}</div>{cad_controls(row, active)}</form>')
         comparisons = _comparison(esc, "Language models", row["text_modes"], model_info.get("text", {}),
                                   row["text_mode"], row["base"], row["prefer_ablit"])
         if row["image"]:

@@ -349,7 +349,7 @@ def base_options(meta, tab, csrf, suggestions, media_jobs, installed_id=None):
     return "".join(result)
 
 
-def engine_progress(engine, strata, vllm, basalt):
+def engine_progress(engine, strata, vllm, basalt, batch=None):
     rows = []
     for name, info in (("llama.cpp", engine), ("Strata", strata), ("vLLM", vllm), ("Basalt", basalt)):
         job = info.get("job") or {}
@@ -368,7 +368,12 @@ def engine_progress(engine, strata, vllm, basalt):
         rows.append(f'<tr><th>{name}</th><td>{stamp(info.get("checked_at"))}</td>'
                     f'<td>{stamp(info.get("updated_at"))}</td><td>{stamp(started)}</td>'
                     f'<td><strong>{esc(state)}</strong> · {esc(stage)}</td></tr>')
-    return ('<div class="scroll" id="engine-progress" role="status"><table><thead><tr><th>Engine</th>'
+    summary = ""
+    if batch and batch["started"]:
+        summary = ('<strong>Update All · ' + ('Running' if batch['busy'] else 'Finished') +
+                   ' · ' + stamp(batch["started"]) + ' UTC</strong><ul>' +
+                   ''.join(f'<li>{esc(name)} · {esc(result)}</li>' for name, result in batch["results"].items()) + '</ul>')
+    return ('<div class="scroll" id="engine-progress" role="status">' + summary + '<table><thead><tr><th>Engine</th>'
             '<th>Checked UTC</th><th>Last successful update UTC</th><th>Started UTC</th><th>Activity</th>'
             '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>')
 
@@ -377,7 +382,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
           media_suggestions=(), media_jobs=(), comfy_url="", discovery=None, engine=None, search=None,
           hybrid_enabled=True, active_models=(), message="", media_query="", civitai=None,
           civitai_installed=(), civitai_jobs=(), civitai_token_set=False, media_search=None,
-          audio_search=None, audio_jobs=(), media_owned=(), strata=None, vllm=None, engine_images=(), search_page=1, basalt=None, adapters=()):
+          audio_search=None, audio_jobs=(), media_owned=(), strata=None, vllm=None, engine_images=(), search_page=1, basalt=None, adapters=(), batch=None):
     selected_on = " selected" if prefer_ablit else ""
     selected_off = "" if prefer_ablit else " selected"
     hardware_line = (f'<h2>Detected hardware</h2><p>GPU: <strong>{esc(hardware["gpu"] or "unavailable")}</strong> · '
@@ -591,7 +596,16 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
     for job in media_jobs:
         media_job_rows.append(f'<tr data-job-row="{esc(job.get("id"))}"><td>{esc(job["candidate_id"])}</td><td>{esc(job["status"])}</td>'
                               f'<td>{esc(job["stage"])}</td><td>{esc(job["error"])}</td></tr>')
-    refreshing = (refreshing or vllm.get("busy") or vllm.get("checking") or bool(media_installing) or discovery["status"] == "running"
+    updating_all = bool(batch and batch["busy"])
+    disabled = ' disabled' if updating_all else ''
+    bulk = (f'<form method="post" action="/models/engines/update"><input type="hidden" name="token" value="{esc(csrf)}">'
+            f'<button type="submit"{disabled}>Update All</button></form>'
+            '<p class="note">Checks installed, compatible engines and applies available updates in parallel. '
+            'Downloads can use substantial disk space and briefly interrupt the active model. '
+            'Each engine reports its own result. Pinned versions stay unchanged.</p>')
+    if updating_all:
+        engine_box = '<fieldset disabled style="border:0;padding:0;min-width:0">' + engine_box + '</fieldset>'
+    refreshing = (refreshing or updating_all or vllm.get("busy") or vllm.get("checking") or bool(media_installing) or discovery["status"] == "running"
                   or bool(engine.get("checking")) or bool(engine.get("busy")) or
                   bool(strata.get("checking")) or bool(strata.get("busy")) or bool(basalt.get("busy")))
     comfy_link = f'<a href="{esc(comfy_url)}">Open ComfyUI</a>' if comfy_url else "Open ComfyUI from the switcher"
@@ -629,7 +643,7 @@ def index(hardware, suggestions, installed, jobs, csrf, prefer_ablit=True,
                              f'data-recent-target="{tab}">{label}</button>'
                              for tab, label in zip(('all',) + MODEL_TABS[1:], ('All',) + MODEL_TAB_LABELS[1:]))
     system_panel = (hybrid_box + '<div class="overview-grid"><section class="card" id="hardware">' + hardware_line +
-                    '</section><section class="card" id="engine">' + '<h2>Model engine updates</h2>' + engine_progress(engine, strata, vllm, basalt) + engine_box + '</section></div>' + cpu_note +
+                    '</section><section class="card" id="engine">' + '<h2>Model engine updates</h2>' + bulk + engine_progress(engine, strata, vllm, basalt, batch) + engine_box + '</section></div>' + cpu_note +
                     '<section class="card"><h2>Recently installed</h2><div class="recent-tab-list" aria-label="Installed model types">' + recent_buttons + '</div>'
                     '<div class="scroll"><table class="recent-install-table"><thead><tr><th>Type</th><th>Model</th><th>Installed</th><th>Status</th></tr></thead><tbody>' +
                     (''.join(recent_rows) if recent_rows else '<tr><td colspan="4">No switcher-managed models installed yet.</td></tr>') + '</tbody></table></div></section>' +

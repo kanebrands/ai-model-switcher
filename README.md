@@ -21,6 +21,8 @@ It runs on CPU-only systems and supports NVIDIA, AMD, and Intel GPUs where the s
 | vLLM | Supported Safetensors snapshots and installer presets | NVIDIA CUDA or CPU, depending on the model |
 | [Basalt](docs/OPERATIONS.md#gpu-support-and-basalt) | Version 2 `.basalt` packs | Supported NVIDIA Blackwell systems |
 
+**Find models → System → Update All** checks installed engines and applies supported updates in parallel. **Task profiles → CAD / 3D Modeling** turns a description into an editable OpenSCAD file.
+
 Under **Find models → Language**, choose **Compatible engine**. Gufo, Strata and Basalt accept a blank query. [Engine selection and updates](docs/OPERATIONS.md#language-engines) explains hardware checks and which files can switch engines.
 
 ## Screenshots

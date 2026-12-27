@@ -546,10 +546,11 @@ class BasaltUpdates:
         self.busy = False
         self.checked = 0
         self.latest = ""
+        self.error = None
         self.message = "Check for a Basalt release."
 
     def status(self):
-        return dict(busy=self.busy, message=self.message, latest=self.latest,
+        return dict(busy=self.busy, message=self.message, error=self.error, latest=self.latest,
                     checked_at=self.checked_at, updated_at=self.updated_at, started_at=self.started_at)
 
     def start(self, hardware, action):
@@ -568,6 +569,7 @@ class BasaltUpdates:
                 raise ValueError("Check Basalt releases first")
             self.busy = True
             self.started_at = utc_now()
+            self.error = None
             self.message = "Building and testing Basalt…" if action == "update" else "Checking releases…"
             threading.Thread(target=self._run, args=(action,), daemon=True).start()
 
@@ -589,6 +591,7 @@ class BasaltUpdates:
                         db.execute("INSERT OR REPLACE INTO basalt_history VALUES(1,?)", (self.updated_at,))
                 self.message = "Built and checked " + self.latest + ". Switch away and back to load the update."
         except Exception as exc:
+            self.error = str(exc)[:350] or type(exc).__name__
             self.message = "Basalt operation failed. " + str(exc)[:350]
         finally:
             self.checked = time.monotonic() + 21600
@@ -617,3 +620,95 @@ class BasaltUpdates:
             raise TimeoutError("Build exceeded 90 minutes")
         finally:
             docker_api("DELETE", path + "?force=1")
+
+
+class UpdateAll:
+    """Coordinate independent engine jobs, keeping their existing recovery logic."""
+    def __init__(self, llama, strata, vllm, basalt):
+        self.engines = {"llama.cpp": llama, "Strata": strata, "vLLM": vllm, "Basalt": basalt}
+        self.lock = threading.Lock()
+        self.busy = False
+        self.results = {}
+        self.started = None
+
+    def status(self):
+        with self.lock:
+            return dict(busy=self.busy, results=self.results.copy(), started=self.started)
+
+    def start(self, hardware, images):
+        from engine_runtime import basalt_blocker, gufo_blocker
+        from vllm_updates import image_for, GPU_COMPOSE_IMAGE
+        variant, image = image_for(hardware)
+        installed = {
+            "llama.cpp": IMAGE in images and hardware.get("gpu_provider") == "nvidia",
+            "Strata": "strata-selected" in images,
+            "vLLM": image in images or (variant == "cuda" and GPU_COMPOSE_IMAGE in images),
+            "Basalt": "local-ai/basalt:current" in images and not basalt_blocker(hardware),
+        }
+        with self.lock:
+            if self.busy or any(engine.busy for engine in self.engines.values()):
+                raise RuntimeError("An engine operation is already running")
+            self.started = utc_now()
+            self.results = {name: "Checking" if eligible else "Skipped (missing or incompatible)"
+                            for name, eligible in installed.items()}
+            if not gufo_blocker(hardware):
+                self.results["Gufo"] = "Skipped (version pinned)"
+            self.busy = True
+        try:
+            threading.Thread(target=self._run, args=(hardware, images, installed), daemon=True).start()
+        except Exception:
+            self.busy = False
+            raise
+
+    def _run(self, hardware, images, installed):
+        from concurrent.futures import ThreadPoolExecutor
+        try:
+            with ThreadPoolExecutor(max_workers=len(self.engines)) as pool:
+                for name, eligible in installed.items():
+                    if eligible:
+                        pool.submit(self._one, name, hardware, images)
+        finally:
+            with self.lock:
+                self.busy = False
+
+    def _one(self, name, hardware, images):
+        engine = self.engines[name]
+        def record(value):
+            with self.lock:
+                self.results[name] = value
+        try:
+            if name == "Basalt":
+                engine.start(hardware, "check")
+            else:
+                engine.check_async(force=True)
+            while engine.busy or getattr(engine, "checking", False):
+                time.sleep(0.25)
+            state = engine.status()
+            if state.get("error"):
+                raise RuntimeError(state["error"])
+            if name == "Basalt":
+                available = "basalt-version:" + state["latest"] not in images
+            else:
+                available = state["update_available"]
+            if available is None:
+                raise RuntimeError("No registry result")
+            if not available:
+                record("Current")
+                return
+            record("Updating")
+            if name == "Basalt":
+                engine.start(hardware, "update")
+            else:
+                ident = engine.start_update()
+            while engine.busy:
+                time.sleep(0.5)
+            if name == "Basalt":
+                if engine.error:
+                    raise RuntimeError(engine.error)
+            else:
+                job = engine.status().get("job") or {}
+                if job.get("id") != ident or job.get("status") != "completed":
+                    raise RuntimeError(job.get("error") or "Update could not be verified")
+            record("Updated")
+        except Exception as exc:
+            record("Failed · " + str(exc)[:350])

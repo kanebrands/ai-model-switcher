@@ -29,7 +29,7 @@ from engine_runtime import GUFO_IMAGE, parse_prometheus, strata_image
 from media_catalog import MediaManager, MEDIA_BY_ID, H3_ASSETS, h3_models
 from catalog_discovery import CatalogDiscovery
 from civitai_catalog import CivitaiCatalog
-from engine_updates import BasaltUpdates, EngineUpdates, StrataUpdates
+from engine_updates import BasaltUpdates, EngineUpdates, StrataUpdates, UpdateAll
 from vllm_updates import VllmUpdates
 from context_tuning import ContextTuner, context_presets
 from webui_updates import WebUIUpdates
@@ -207,6 +207,21 @@ def adapter_inventory(owned_media, video_bundles, image_checkpoints, edit_checkp
     return adapters
 
 
+def installed_images(hardware):
+    images = docker("GET", "/images/json")
+    engine_images = {ref for image in images for ref in
+                     (image.get("RepoTags") or []) + (image.get("RepoDigests") or [])}
+    for image in images:
+        if "local-ai/basalt:current" in (image.get("RepoTags") or []):
+            engine_images.add("basalt-version:" + (image.get("Labels") or {}).get("local-ai.basalt", ""))
+    try:
+        if MODEL_MANAGER.selected_strata_image(hardware) in engine_images:
+            engine_images.add("strata-selected")
+    except ValueError:
+        pass
+    return engine_images
+
+
 def profile_recommendations():
     hardware = MODEL_MANAGER.hardware()
     available = {mode for mode, (_, container) in MODELS.items()
@@ -378,6 +393,8 @@ def switch(target, internal=False, engine=None):
     if ENGINE_UPDATES.busy or STRATA_UPDATES.busy or VLLM_UPDATES.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or MODEL_MANAGER.busy:
         raise RuntimeError("Wait for the model operation or context change to finish before switching models")
     with LOCK:
+        if ALL_UPDATES.busy:
+            raise RuntimeError("Wait for Update All to finish")
         if MEDIA_LEASE and not internal:
             raise RuntimeError("An image job is using the GPU; wait for it to finish")
         old_mode = LAST_SWITCH_MODE
@@ -490,6 +507,7 @@ ENGINE_UPDATES = EngineUpdates(BENCHMARKS.path, os.environ["BENCHMARK_API_KEY"])
 BASALT = BasaltUpdates(BENCHMARKS.path)
 STRATA_UPDATES = StrataUpdates(BENCHMARKS.path, MODEL_MANAGER)
 VLLM_UPDATES = VllmUpdates(BENCHMARKS.path, MODEL_MANAGER)
+ALL_UPDATES = UpdateAll(ENGINE_UPDATES, STRATA_UPDATES, VLLM_UPDATES, BASALT)
 CONTEXT_TUNER = ContextTuner(BENCHMARKS.path, MODEL_MANAGER, os.environ["BENCHMARK_API_KEY"])
 WEBUI_UPDATES = WebUIUpdates(BENCHMARKS.path)
 SHARING = SharingManager(BENCHMARKS.path)
@@ -579,6 +597,8 @@ def media_lease(action, job_id):
     global MEDIA_LEASE
     with LOCK:
         if action == "acquire":
+            if ALL_UPDATES.busy:
+                raise RuntimeError("Wait for Update All to finish")
             if MEDIA_LEASE:
                 if MEDIA_LEASE["job_id"] == job_id:
                     if active_mode() != "media":
@@ -954,7 +974,7 @@ class Handler(BaseHTTPRequestHandler):
         home_style += ".profile-summary{display:grid;gap:.2rem;margin:.8rem 0;padding:.7rem .9rem;border:1px solid #466066;border-radius:.6rem;background:#102024c9;color:#dce9e4}.profile-summary span{font-size:.88rem;overflow-wrap:anywhere}.profile-summary small{color:#b6c9c3;font-size:.78rem}.engine-picker-row{display:grid;grid-template-columns:minmax(0,1fr);gap:.8rem}.engine-picker-row label{display:grid;gap:.3rem;margin:0}.engine-picker-row select{width:100%}.engine-picker-row button{justify-self:start}.engine-picker-note{display:block;margin:.25rem 0 .75rem;color:#b6c9c3;font-size:.86rem}"
         page = f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AI Model Switcher</title><style>{benchmark_views.STYLE}{home_style}{sharing_views.USAGE_STYLE}</style>
-<main><nav aria-label="Main navigation"><a href="/">AI Model Switcher</a><a href="/models">Find models</a><a href="/benchmarks">Benchmarks</a><a href="/profiles">Task profiles</a><a href="/image-edit">Image editor</a><a href="/sharing">Client sharing</a><a href="/harnesses">Coding harnesses</a></nav>
+<main>{benchmark_views.MAIN_NAV}
 <header class="hero"><div class="hero-copy"><div class="eyebrow">Local AI / Control desk</div><h1>AI Model Switcher</h1><p>Manage local workloads and model context from one place.</p><div class="active-line"><span class="active-caption">Active workload</span><span class="active-badge {'is-ready' if snapshot['state'] == 'ready' else 'is-failed' if snapshot['state'] == 'failed' else ''}" data-workload-badge>{h(badge_label)}</span><strong data-workload-label>{h(mode)}</strong></div><p class="active-detail" role="status" data-workload-detail>{h(snapshot['detail'])}</p>{running_engine_note}{profile_banner}<div class="api-connection"><label>Stable API model ID<input type="text" readonly value="local-llm-api" data-copy-field aria-label="Copyable stable API model ID"></label><label>OpenAI API base URL<input type="text" class="api-base" readonly value="{h(PUBLIC_API_URL)}" data-copy-field aria-label="Copyable OpenAI API base URL">{api_port_note}</label></div><p class="api-note">Use <code>local-llm-api</code> as the model in your harness to reach the currently loaded language model. Wait for “Ready to use” before sending requests.</p></div></header>
 <script src="/assets/operation_poll.js?v=queue-2" defer></script>
 <script src="/assets/engine_metrics.js?v=3" defer></script>
@@ -1176,7 +1196,7 @@ class Handler(BaseHTTPRequestHandler):
                     job_names.update({item["id"]: item["name"] for item in BY_ID.values()})
                     active = (any(job["status"] in ("queued", "running", "finalizing", "cancel_requested") for job in jobs + media) or
                               catalog["status"] == "running" or search["status"] == "running" or
-                              engine["checking"] or engine["busy"] or strata["checking"] or strata["busy"] or BASALT.busy or
+                              ALL_UPDATES.busy or engine["checking"] or engine["busy"] or strata["checking"] or strata["busy"] or BASALT.busy or
                               vllm["checking"] or vllm["busy"])
                     lines = [f'Text {job_names.get(job["candidate_id"], "Hugging Face model")}: {job["status"]} · {job["stage"]}'
                              for job in jobs if job["status"] in ("queued", "running")][:5]
@@ -1186,6 +1206,8 @@ class Handler(BaseHTTPRequestHandler):
                         lines.append("Catalog refresh running")
                     if search["status"] == "running":
                         lines.append("Hugging Face search running")
+                    if ALL_UPDATES.busy:
+                        lines.append("Update All running")
                     if engine["checking"] or engine["busy"]:
                         lines.append("Engine check or update running")
                     if BASALT.busy:
@@ -1226,7 +1248,7 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, KeyError):
                 self.send_error(400, "Invalid operation status request")
                 return
-            progress = model_views.engine_progress(engine, strata, vllm, BASALT.status()) if scope == "models" else ""
+            progress = model_views.engine_progress(engine, strata, vllm, BASALT.status(), ALL_UPDATES.status()) if scope == "models" else ""
             data = json.dumps({"engineProgress": progress, "active": bool(active), "downloads": [{k: job[k] for k in ("id", "status", "stage", "error")} for job in jobs + media] if scope == "models" else [], "searchRunning": scope == "models" and DISCOVERY.busy, "message": " | ".join(lines) or "Operation finished"}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1294,22 +1316,14 @@ class Handler(BaseHTTPRequestHandler):
                 hardware = MODEL_MANAGER.hardware()
                 if hardware.get("vram_mib"):
                     DISCOVERY.maybe_refresh(hardware)
-                    ENGINE_UPDATES.check_async()
-                STRATA_UPDATES.check_async()
-                BASALT.start(hardware, "auto")
-                VLLM_UPDATES.check_async()
+                if not ALL_UPDATES.busy:
+                    if hardware.get("vram_mib"):
+                        ENGINE_UPDATES.check_async()
+                    STRATA_UPDATES.check_async()
+                    BASALT.start(hardware, "auto")
+                    VLLM_UPDATES.check_async()
                 try:
-                    images = docker("GET", "/images/json")
-                    engine_images = {ref for image in images for ref in
-                                     (image.get("RepoTags") or []) + (image.get("RepoDigests") or [])}
-                    for image in images:
-                        if "local-ai/basalt:current" in (image.get("RepoTags") or []):
-                            engine_images.add("basalt-version:" + (image.get("Labels") or {}).get("local-ai.basalt", ""))
-                    try:
-                        if MODEL_MANAGER.selected_strata_image(hardware) in engine_images:
-                            engine_images.add("strata-selected")
-                    except ValueError:
-                        pass
+                    engine_images = installed_images(hardware)
                 except RuntimeError:
                     engine_images = set()
                 hardware, suggestions = MODEL_MANAGER.recommendations(prefer_ablit, hardware)
@@ -1333,7 +1347,7 @@ class Handler(BaseHTTPRequestHandler):
                                                   media_owned=owned_media,
                                                   adapters=adapter_inventory(owned_media, *profile_media(hardware, owned_media)[2:]),
                                                   audio_search=AUDIO_SEARCH, audio_jobs=audio_install_jobs(),
-                                                  basalt=BASALT.status(), strata=STRATA_UPDATES.status(), vllm=VLLM_UPDATES.status(), engine_images=engine_images,
+                                                  batch=ALL_UPDATES.status(), basalt=BASALT.status(), strata=STRATA_UPDATES.status(), vllm=VLLM_UPDATES.status(), engine_images=engine_images,
                                                   search_page=search_page))
             except Exception as exc:
                 self.send_error(503, f"Recommendations unavailable: {type(exc).__name__}")
@@ -1725,10 +1739,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
-        if self.path not in ("/switch", "/benchmark", "/context/tune", "/benchmarks/delete", "/profiles/apply", "/profiles/cancel", "/models/install", "/models/uninstall", "/models/rename",
+        if self.path not in ("/switch", "/benchmark", "/context/tune", "/benchmarks/delete", "/profiles/apply", "/profiles/cad", "/profiles/cancel", "/models/install", "/models/uninstall", "/models/rename",
                              "/models/media/install", "/models/media/search", "/models/media/uninstall", "/models/audio/search", "/models/audio/install", "/models/audio/uninstall", "/models/refresh", "/models/search", "/models/hardware/rescan", "/models/discovered/install", "/models/hybrid", "/models/hybrid/apply",
                              "/models/civitai/search", "/models/civitai/install", "/models/civitai/token", "/models/civitai/uninstall",
-                             "/models/engine/check", "/models/engine/update", "/models/basalt/check", "/models/basalt/update", "/models/strata/check", "/models/strata/update",
+                             "/models/engines/update", "/models/engine/check", "/models/engine/update", "/models/basalt/check", "/models/basalt/update", "/models/strata/check", "/models/strata/update",
                              "/models/vllm/check", "/models/vllm/update", "/webui/update", "/webui/update/dismiss",
                              "/sharing/save", "/sharing/reset", "/sharing/client", "/sharing/revoke",
                              "/sharing/parallel"):
@@ -1742,13 +1756,41 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.send_error(400)
             return
-        limit = 262144 if self.path == "/profiles/apply" else 1024
+        limit = 262144 if self.path in ("/profiles/apply", "/profiles/cad") else 1024
         if not 1 <= length <= limit or self.headers.get("Content-Type", "").split(";", 1)[0] != "application/x-www-form-urlencoded":
             self.send_error(400)
             return
         fields = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"), strict_parsing=True)
         if fields.get("token") != [CSRF]:
             self.send_error(403, "Invalid request")
+            return
+        if ALL_UPDATES.busy and self.path in ("/switch", "/profiles/apply", "/benchmark", "/context/tune",
+                "/sharing/parallel", "/models/hardware/rescan", "/models/hybrid/apply", "/models/uninstall"):
+            self.send_error(409, "Wait for Update All to finish")
+            return
+        if self.path == "/profiles/cad":
+            try:
+                if any(len(fields.get(k, [])) != 1 for k in ("profile", "text_mode", "prompt")):
+                    raise ValueError("Choose a CAD profile and describe a part.")
+                with LOCK:
+                    if ALL_UPDATES.busy or MEDIA_LEASE or BENCHMARKS.busy:
+                        raise RuntimeError("Wait for the current operation to finish.")
+                    data = multimodal_profiles.cad_source(
+                        multimodal_profiles.load(PROFILE_PATH), fields["profile"][0], fields["text_mode"][0],
+                        fields["prompt"][0], workload_snapshot(), BENCHMARKS._chat)
+            except urllib.error.HTTPError as exc:
+                return self.send_error(422, f"CAD model returned HTTP {exc.code}. Check the model and context size.")
+            except (OSError, KeyError, TypeError, AttributeError):
+                return self.send_error(422, "CAD model unavailable or incompatible. Check readiness and retry.")
+            except (RuntimeError, ValueError) as exc:
+                return self.send_error(409, str(exc))
+            self.send_response(200)
+            self.send_header("Content-Disposition", 'attachment; filename="part.scad"')
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
             return
         if self.path == "/profiles/cancel":
             source = fields.get("source", [""])[0]
@@ -2130,12 +2172,30 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return
-        if self.path in ("/models/refresh", "/models/search", "/models/hardware/rescan", "/models/engine/check", "/models/engine/update", "/models/basalt/check", "/models/basalt/update", "/models/strata/check", "/models/strata/update", "/models/vllm/check", "/models/vllm/update", "/models/discovered/install"):
+        if self.path in ("/models/refresh", "/models/search", "/models/hardware/rescan", "/models/engines/update", "/models/engine/check", "/models/engine/update", "/models/basalt/check", "/models/basalt/update", "/models/strata/check", "/models/strata/update", "/models/vllm/check", "/models/vllm/update", "/models/discovered/install"):
             try:
-                if self.path.endswith("/update") and (MEDIA_LEASE or any(
-                        updater.status().get("busy") for updater in (ENGINE_UPDATES, STRATA_UPDATES, VLLM_UPDATES, BASALT))):
-                    raise RuntimeError("Finish the current engine operation or GPU task before updating")
-                if self.path == "/models/refresh":
+                if self.path.endswith(("/update", "/check")):
+                    with LOCK:
+                        if ALL_UPDATES.busy:
+                            raise RuntimeError("Update All is already running")
+                        if self.path.endswith("/update") and (MEDIA_LEASE or ENGINE_SWITCHING or
+                                BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or
+                                CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or
+                                any(u.status().get("busy") for u in ALL_UPDATES.engines.values())):
+                            raise RuntimeError("Finish the current engine operation, GPU task, benchmark, download or tuning first")
+                        if self.path == "/models/engines/update":
+                            hardware = MODEL_MANAGER.hardware()
+                            ALL_UPDATES.start(hardware, installed_images(hardware))
+                        elif self.path.startswith("/models/basalt/"):
+                            BASALT.start(MODEL_MANAGER.hardware(), self.path.split("/")[-1])
+                        else:
+                            updater = {"engine": ENGINE_UPDATES, "strata": STRATA_UPDATES,
+                                       "vllm": VLLM_UPDATES}[self.path.split("/")[2]]
+                            if self.path.endswith("/check"):
+                                updater.check_async(force=True)
+                            else:
+                                updater.start_update()
+                elif self.path == "/models/refresh":
                     DISCOVERY.start_refresh(fields.get("search", [""])[0])
                 elif self.path == "/models/search":
                     values = fields.get("query", [""])
@@ -2147,26 +2207,6 @@ class Handler(BaseHTTPRequestHandler):
                     hardware = MODEL_MANAGER.hardware(force=True)
                     SHARING.settings(hardware, active_server_slots())
                     DISCOVERY.maybe_refresh(hardware)
-                elif self.path == "/models/engine/check":
-                    ENGINE_UPDATES.check_async(force=True)
-                elif self.path == "/models/engine/update":
-                    if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or STRATA_UPDATES.busy or VLLM_UPDATES.busy:
-                        raise RuntimeError("Finish the active benchmark, download or context test first")
-                    ENGINE_UPDATES.start_update()
-                elif self.path.startswith("/models/basalt/"):
-                    BASALT.start(MODEL_MANAGER.hardware(), self.path.split("/")[-1])
-                elif self.path == "/models/strata/check":
-                    STRATA_UPDATES.check_async(force=True)
-                elif self.path == "/models/strata/update":
-                    if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or ENGINE_UPDATES.busy or VLLM_UPDATES.busy:
-                        raise RuntimeError("Finish the active benchmark, download or context test first")
-                    STRATA_UPDATES.start_update()
-                elif self.path == "/models/vllm/check":
-                    VLLM_UPDATES.check_async(force=True)
-                elif self.path == "/models/vllm/update":
-                    if BENCHMARKS.busy or MODEL_MANAGER.busy or MEDIA_MANAGER.busy or CONTEXT_TUNER.busy or PARALLEL_TUNER.busy or ENGINE_UPDATES.busy or STRATA_UPDATES.busy:
-                        raise RuntimeError("Finish the active benchmark, download or context test first")
-                    VLLM_UPDATES.start_update()
                 else:
                     selected = fields.get("candidate", [])
                     if len(selected) != 1:
